@@ -32,18 +32,9 @@ pub(crate) async fn update_with_frontend(
     diff: bool,
     run_generators: bool,
 ) -> Result<bool> {
-    let inputs = query::collect_update(&mut service, run_generators).await?;
-    render::update(config, service, inputs, diff, run_generators).await
-}
-
-pub async fn handle_status_list(config: &Config, diff: bool, run_generators: bool) -> Result<()> {
-    let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
-    let service = if run_generators {
-        crate::core_runtime::frontend_with_overlay(config, overlay).await?
-    } else {
-        crate::core_runtime::inventory_frontend(config, overlay).await?
-    };
-    status_with_frontend(config, service, diff, run_generators).await
+    let inputs = query::collect_update(config, diff, &mut service, run_generators).await?;
+    let attention = inputs.sys.attention;
+    Ok(render::update(config, service, inputs, diff, run_generators).await? || attention)
 }
 
 pub(crate) async fn status_with_frontend(
@@ -54,7 +45,8 @@ pub(crate) async fn status_with_frontend(
 ) -> Result<()> {
     let shell_rows = inspect_shell_rows(&service).await?;
     render::status_shell_attention(&shell_rows);
-    let inputs = query::collect_status(&mut service, shell_rows, run_generators).await?;
+    let inputs =
+        query::collect_status(config, diff, &mut service, shell_rows, run_generators).await?;
     render::status(config, service, inputs, diff, run_generators).await
 }
 
@@ -114,8 +106,10 @@ mod tests {
         .unwrap();
         let mut service = frontend_from_config(&config).await.unwrap();
         std::fs::write(category.join("shine.toml"), "invalid = [").unwrap();
-        let update = query::collect_update(&mut service, false).await.unwrap();
-        let status = query::collect_status(&mut service, update.shell_rows, false)
+        let update = query::collect_update(&config, false, &mut service, false)
+            .await
+            .unwrap();
+        let status = query::collect_status(&config, false, &mut service, update.shell_rows, false)
             .await
             .unwrap();
         for files in [&update.app_inspections, &status.app_inspections] {

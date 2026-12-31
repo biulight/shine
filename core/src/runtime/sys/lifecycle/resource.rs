@@ -36,25 +36,15 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                             approval,
                             prepared.action_ir,
                             prepared.receipt,
-                            prepared.desired_content.as_deref(),
                         )
                         .await?;
                     (Ok(prepared.outcome), Some(execution))
                 }
-                Ok(None) => {
-                    let unchanged = if item.driver == SysDriverKind::ManagedFile {
-                        match previous {
-                            Some(SystemReceipt::ManagedFile(file)) => {
-                                Ok(file.with_desired_privilege(item.requires_admin))
-                            }
-                            _ => bail!("unchanged managed file requires an installed receipt"),
-                        }
-                    } else {
-                        self.apply_system_item(&request.os_id, item, previous, request.dry_run)
-                            .await
-                    };
-                    (unchanged, None)
-                }
+                Ok(None) => (
+                    self.apply_system_item(&request.os_id, item, previous, request.dry_run)
+                        .await,
+                    None,
+                ),
                 Err(error) => (Err(error), None),
             }
         } else {

@@ -1,10 +1,47 @@
 # Lessons Learned
 
+## 2026-12-31 — Test preview flags against conflicting arguments
+
+Clap can waive an argument requirement when another flag conflicts with the required
+argument. Reject file-group-only options directly in ordinary run and seal modes.
+[Exercise both orders](../../tests/workspace_secret_files.rs) and check child and backend
+calls, file contents, permissions and locks. Arguments after `--` belong to the child.
+
+## 2026-12-30 — Check cross-item destinations before filtering
+
+Two enabled settings can move to one new destination. Planning each separately let
+one move before the other failed. Exercise the same conflict with and without
+`--skip-admin` and verify both originals survive. Include targeted info, upgrade and reapplication.
+Removing the old record must still use its recorded destination ([ADR 0236](decisions/0236-sys-refresh-and-migration.md)).
+
+## 2026-12-30 — Test both sides of login activation
+
+After a successful disable, bootstrap could reattach the loader while a failed
+manifest save left the previous disabled receipt intact. Checking the writer
+alone missed this case. [Inject failures](../../core/src/runtime/planner/tests/sys.rs)
+at both the manifest and startup writes. A failed save must leave the loader
+detached. A later delivery failure must allow refresh to apply the saved intent
+without another installer run ([ADR 0235](decisions/0235-login-bootstrap-receipt-order.md)).
+
+## 2026-12-30 — Disabled receipts cannot prove a loader is gone
+
+A failed login write followed by a linked startup file can leave an older script
+active. Check the [single owner](decisions/0234-macos-login-profile-owner.md) and
+every applicable loader. Never release ownership while cleanup is uncertain.
+
+## 2026-12-30 — A cleared Sys journal can leave stale shell integrations
+
+After a failed Homebrew toggle, recovery restored the receipt and login loader while
+the interactive script still reflected the attempted change. A retry can finish with
+zero new rollbacks. Use the [executor's](../../core/src/runtime/sys_action_executor.rs)
+profile action and commit boundary to recommend reviewing Sys refresh. Counting
+restored files misses retries and can misidentify unrelated managed operations.
+
 ## 2026-12-30 — Check the previous login owner and the approved startup paths
 
 An incoming configuration with no enabled items could claim a shared profile while the
 previous owner's linked login loader still ran. Consult the owner recorded beside the
-script before accepting the switch. Separately, restoring a loader during bootstrap caused
+script and require detach before switching. Separately, restoring a loader during bootstrap caused
 recomposition to remove it outside the reviewed write set. A fresh file snapshot guards
 against later edits only. Check the actual destinations against the original approval
 before publication. The [regressions](../../core/src/runtime/planner/tests/sys.rs) share

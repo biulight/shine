@@ -21,6 +21,9 @@ write predicted before comparison. Switching automatic decryption off retains ex
 
 ## Workspace secret file groups
 
+Only explicit groups allow a run or seal preview. Reject ordinary run with `--dry-run`
+and ordinary seal with any group-only option before dispatch (ADR 0110).
+
 Version 3 workspace + explicit groups + mode → root-constrained mappings → metadata/Git preflight
 → shared path locks → captured workspace and file bytes → existing tagged binary crypto.
 Overlap checks and lock hashes share Unicode canonical-decomposition and case-folded path keys;
@@ -157,9 +160,9 @@ capture current source/state → regenerate Plan → match approved fingerprint 
 ```
 
 App, Shell, managed Sys install/upgrade/uninstall, exact Sys bootstrap, App refresh/artifact, and
-Sys profile enable/disable route through this flow. Untargeted `shine upgrade` plans all three
-lifecycles, displays only scopes needing review by default, confirms once when there are actions,
-and prevalidates all three before protected mutation starts. `lifecycle_plan/prepared.rs` first
+Sys profile enable/disable route through this flow. Untargeted `shine upgrade` plans the three
+lifecycles plus changed, attached Sys startup phases, displays only scopes needing review by default, confirms once when there are actions,
+and prevalidates the batch before protected mutation starts. `lifecycle_plan/prepared.rs` first
 checks the complete Shell/App/managed-Sys upgrade batch shape, then captures and validates each
 runtime in that same order. Named one-shot domain handoffs replace positional vector extraction;
 adapters consume them and receive their domain's typed Core report. The shared managed-Sys adapter
@@ -366,6 +369,14 @@ trusted explicit generator evaluation feeds the same report projection through i
 execution-capable entry. `runtime/sys/inspect.rs` reads managed receipts and compares desired
 snapshot inputs without live resource/provider probes. Preset parsing and desired Sys builders
 need no Host; manifest version/error rules and read order remain unchanged (ADR 0129).
+
+The CLI's dedicated Sys queries add the managed plan and attached startup check
+(ADR 0236). List and update observe the entire batch. Both info routes narrow the
+resource reads to one ID while comparing enabled sibling destination declarations.
+Removal uses the old receipt even when the new declaration conflicts. Per-item
+observation errors leave independent rows visible and block approval of the batch.
+Upgrade and refresh retain the complete claims set through
+administrator filtering and approval revalidation. Never diff personal startup text.
 
 The generic runtime harness now enters these Frontend inspection paths: App assertions use a
 receipt and actual destination, and Shell assertions use declared command availability. Both
@@ -1157,6 +1168,8 @@ Global update validates the captured App catalog, then limits content inspection
 evaluation to categories in the installed inventory (ordinary and private secret receipts).
 Installed alias resolution uses that same inventory. Explicit `app info` and the available-target
 fallback of `info` can still inspect uninstalled categories. Missing sources are queried separately.
+A missing installed static destination remains visible even with an unchanged source.
+Suggest upgrade only with available desired content and no known category blocker.
 The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
 projects into `LifecycleOutcomeV1`. Ordinary inspection never runs generators; explicit evaluation
 assesses each file once without a second run solely to build the structured result. No independent
@@ -1187,20 +1200,13 @@ binds separate old/new managed-key sets and restores/removes only those keys, pr
 current values at both objects. A modified owned resource or occupied new destination blocks
 relocation without creating a duplicate manifest entry.
 
-Managed sys resources participate in the same flow. `shine update` compares the desired built-in
-resource receipt derived from the active env against `sys-manifest.toml`; `shine upgrade` then
-re-applies only recorded managed resources and replaces the receipt after convergence.
-Both bulk apply and upgrade intersect the current OS's managed records with its active Managed
-items. The same eligibility check runs for `upgrade sys/<ITEM>` during planning and locked
-revalidation. First installation requires `sys apply <ITEM>`. Uninstall selects records directly
-so removal still works when the preset disappears.
-Aggregate upgrade does not implicitly compose the Sys shell profile; use explicit
-`sys profile enable/disable` for that state. For split DNS,
-the receipt comparison includes the normalized domain, DNS servers, and platform resource path.
-Update and sys-info output render those receipt differences field by field (`old -> new`) so the
-user can inspect the pending system change before granting administrator access to upgrade.
-The managed-file driver compares only its desired destination and content hash with the recorded
-receipt and emits safe field labels rather than paths or content.
+Untargeted update checks each enabled managed setting against the effective preset,
+receipt and actual resource through observation-only planning. Missing resources,
+user modifications, ambiguous ownership and failed queries have distinct outcomes.
+Ordinary inventory does not query DNS. Explicit refresh and upgrade filter actual
+administrator work before review when requested. First activation requires
+`sys enable <ITEM>`. Disable can use a saved record when the source disappears.
+Profile comparisons include generated files and only the managed startup blocks.
 
 Windows NRPT lookup uses the item's marker. A domain migration updates the existing rule by its
 Windows rule ID. Apply and recovery treat the namespace and ordered servers as mutable rule
@@ -1224,8 +1230,8 @@ disabled after its integration is removed from the preset. Composition requires 
 all other enabled integrations. Profile writers revalidate the approved
 plan under the account's Sys profile lock. Each OS records its owning configuration alongside the
 phase files. App and managed Sys file operations reserve those records even before creation.
-Explicit Sys init composes the selected configuration and updates ownership after a successful
-refresh. Implicit profile changes and journal recovery still check ownership. Self-uninstall
+Explicit refresh can establish an owner. A different runtime must first detach.
+Untargeted upgrade requires live attachment again under approval. Self-uninstall
 defers startup edits to the final review and checks known programs independently of Sys ownership
 ([ADR 0184](../decisions/0184-account-startup-cleanup.md)).
 
@@ -1434,37 +1440,46 @@ invocation, then executes or sources the atomically refreshed file under `render
 
 ## Managed Sys apply and recovery
 
+Before migration, capture the affected paths and journal identities, run fresh
+`RecoveryChecks::inspect` and verify the evidence. Report each domain. Block incomplete
+or conflicting evidence and all external edits with pending operations. Independent verified
+journals can survive a runtime-only change. Recovery requires a separate reviewed command.
+Revalidate the migration inputs before publishing startup changes and commit schema 3 last.
+
 Approved managed operations, bootstrap, independent initialization, profile changes, and recovery acquire `sys-lifecycle.lock`
 before fresh approval validation, retaining it through shared manifest persistence and cleanup.
 Managed execution, profile switches, initialization, bootstrap and Sys recovery take the App lifecycle lock before the Sys lock. Each domain checks the other's
 file receipts and outstanding transaction paths before acting on the same directory entry.
-Sys prepares all applicable phase writes and removals before publishing any. Ownership checks include
-active files, merge bases and conflict artifacts that the operation will change, against both App
-claims and file-backed Sys receipts. Planning and preparation require regular active and base files when present and reject
-directories at conflict-artifact paths before any phase writes. Removing an obsolete artifact counts as a change. An explicit
-profile switch also requires every rollback path it will use to be absent at preview and apply.
-Profile synchronization uses the Sys lock. Managed-file roundtrip tests enter through
-`plan_managed_sys` and `run_managed_sys_approved`; the former test-only standalone mutation path
-has been removed (ADR 0133). The privileged transaction lock is acquired afterward; a manifest
+Sys prepares all applicable phase writes and removals before publication. The one-time
+migration checks historical bases and preserves possible customizations. Ordinary refresh
+compares active scripts directly. Only DNS can produce new managed resource writes.
+Legacy file declarations supply diagnostic IDs only. Removal and composition of applicable
+enabled integrations require a unique OS and item ID across software and managed settings.
+Disable follows the saved intent even if the ID now declares a retired driver. File removal matches recovery ownership
+checks for the destination, rollback path and any **recorded** backup (ADR 0237).
+The privileged transaction lock is acquired afterward. A manifest
 change while waiting invalidates an approval that observes it (ADR 0106).
 
 `sys/lifecycle` selects current preset items or a distinct receipt-only removal, then performs input
 and administrator preflight, resource execution, and outcome persistence. Batch items retain their
-original order; a later failure leaves earlier committed resources intact. Transaction preparation
-uses fresh observations under the approved facade's existing lifecycle lock (ADR 0116).
+original order. A later failure leaves earlier committed resources intact (ADR 0116).
+Legacy file status, preview and removal use the same uninstall Plan. A pending Sys journal,
+linked file or occupied rollback path blocks removal. Capture the regular target and backup
+hashes and modes while regenerating the Plan under the lifecycle lock. Recheck the batch after
+administrator consent and validate the reviewed identities under the transaction lock before
+journaling.
 
 Preserved Sys resources report a conflict without requesting administrator access.
 When a managed file is absent and has no recorded backup, the reviewed
 `SysMissingFileReceiptRemoval` step permits only removal of the receipt. Under the
 privileged transaction lock, recheck the manifest, pending journal and absence of
-the file. Even a matching file that reappears needs fresh review. Changing the
-privilege recorded for a current file still requires authorization.
+both the target and rollback file. Even a matching file that reappears needs fresh review. Removed drivers cannot change the recorded privilege.
 
-Managed-file and split-DNS apply/update/uninstall first derive typed actions and an exact previous
+Legacy file removal and split-DNS changes first derive typed actions and an exact previous
 and desired `SysRunEntry`. Core writes `sys-operation-journal.toml` before the first resource
 mutation, persists the desired receipt, records receipt commit, and then removes exact rollback
-material and the journal. Managed files reuse the create/update/relocate/remove state machines;
-split DNS binds the previous and desired typed state. On Ubuntu a file change precedes
+material and the journal. Recovery can still read old create, update, relocate and remove actions.
+Split DNS binds the previous and desired typed state. On Ubuntu a file change precedes
 the restart of `systemd-resolved`. Failure at that point leaves the journal for review.
 An uncommitted recovery that finds the previous file state already in place reports
 that active DNS rules need manual verification. It neither restarts the service nor
@@ -1487,7 +1502,7 @@ Profile recovery compares per-file decisions and identities, including files alr
 restored during an earlier attempt ([ADR 0229](../decisions/0229-reviewed-recovery-operations.md)).
 Disabling an item without a bootstrap receipt completes without profile writes. Profile
 previews use the approval planner, including detection, ownership and recovery diagnostics. Explicit
-`sys profile enable/disable` also journals its shell rc changes, but owns only per-phase Shine
+`sys enable/disable` also journals its shell rc changes, but owns only per-phase Shine
 sentinel blocks; recovery preserves unrelated current file content. Profile repair/shell switching
 can retain the exact previous receipt, including within the same captured second. Only that typed
 operation admits an unchanged non-managed receipt; the durable commit marker still distinguishes
@@ -1495,6 +1510,9 @@ rollback from cleanup. Committed cleanup permits already-removed rollback files,
 owned blocks, remaining rollback material, or receipts block recovery (ADR 0168).
 During explicit profile rollback, Core persists the previous receipt, records rollback intent,
 restores every startup file, and records completion before discarding any exact backup (ADR 0178).
+After journal removal, the local Sys report sets `review_profile_scripts` for an uncommitted
+profile action, including a retry that only finished cleanup. The CLI suggests a separate
+`sys refresh --dry-run` because generated scripts can still reflect the interrupted change.
 Sys pre and post surround user commands. Moving intact blocks across user lines preserves their
 bytes and records a position-sensitive identity; rollback keeps the backup if later edits make
 the old insertion points ambiguous. A repeated profile toggle with no state or file change
@@ -1503,16 +1521,11 @@ prepared effects only. Disabling an integration reviews the code that remains en
 remaining integration, external base delivery uses the snapshot-bound `sys/profile/<os>` identity.
 Bootstrap preview checks whether the selected shell supports composition before reporting readiness.
 
-Profile active/base/new/merge file reconciliation retains the established three-way merge and is
-marked non-transactional in its Plan. Bootstrap profile composition, package/provider calls, and
-bootstrap scripts are likewise outside managed Sys recovery and retain their explicit opaque or
-unsupported-rollback classification.
-
-`sys init` independently refreshes the same profile using the recorded enabled set without
-detection or receipt writes. Its `sys-init` Plan observes the full manifest and profile inputs;
-external base code uses `sys/profile/<os>` trust separately from enabled item code. All code and
-composition preflight precedes publication. Both files and loading blocks use bootstrap's
-non-transactional boundary, with fresh review/retry after interruption (ADR 0172).
+Schema 3 replaces changed generated phases in place and removes obsolete loaders
+before deleting scripts. External base code retains `sys/profile/<os>` trust.
+Delivery remains outside managed recovery. During state migration only, preserve
+divergent and unbased originals before publication, verify the resulting files and
+loaders, then remove disposable baselines and advance the runtime schema (ADR 0236).
 
 ## Workspace environment export
 
@@ -1627,32 +1640,13 @@ It never refreshes sync databases or upgrades the system. Root execution bypasse
 users retain the same administrator approval and proxy forwarding as APT. Users must complete
 normal Arch full-system maintenance before installing missing packages (ADR 0167).
 
-Successful bootstrap items set `profile_enabled` in `sys-manifest.toml`.
-`core/src/runtime/sys_profile/compose.rs` combines base pre/post content with all enabled item
-integrations in phase, priority and declaration order. On macOS Zsh, enabled login integrations
-also produce `macos-sys.login.sh` without a base template. Core reconciles the generated files
-before updating the interactive pre/post loaders and the optional login loader at the end of
-`~/.zprofile`. Detaching the last login integration leaves its script dormant for rollback and
-future merges ([ADR 0233](../decisions/0233-macos-zsh-login-integrations.md)). Composition
-happens once after item execution, and render failure leaves the last installed profile intact.
-`sys_profile/files.rs` reads phase inputs and normalizes comparisons; `reconcile.rs` retains the
-ordered active/base writes and pending-artifact cleanup. The planner and executor both use
-the in-memory three-way merge on the composed snapshot. Without a base, an extra generated
-section in the active file requires manual reconciliation. The preview reports the same outcome.
-Conflicts write only `.new` and `.merge`, preserving active/base bytes. A later write failure can
-leave an earlier phase/file write applied; this remains ordered reconciliation, not a transaction
-(ADR 0124).
-Init and bootstrap check each prepared startup destination against the approved write
-permissions before publishing any phase. A loader restored during installation can require
-a fresh review. Partial success can still reduce the set of startup files to update.
-For a linked macOS login file, a configuration switch checks retained login sections
-against the previous owner's receipts without opening the link target.
-Only changes that pass the file ownership check proceed.
-Each write first rechecks the original file's presence, bytes and Unix mode where available.
-A mismatch stops publication and requires a fresh review. Files that needed no change at
-preparation stay outside the write set. Sentinel regressions exercise preparation and publication
-with an explicit Host, including BOM, CRLF and legacy blocks (ADR 0140).
-`sys profile enable/disable` changes only this activation state and generated profile content.
+Pure software selection skips profile composition and locking. A successful or
+already detected integration contributes to the retained enabled set. Recheck
+startup snapshots and permissions after installation and save intent before
+publishing the owner, generated phases or loaders (ADR 0235). Compose by phase,
+priority and declaration order. Login runs at the end of macOS Zsh `~/.zprofile`.
+Retain the current owner through removal of every loader and script (ADR 0234).
+Review current bytes and permissions before each replacement.
 
 Shine does not run update checks for bootstrap software. Homebrew, APT, pacman, Winget, mise, rustup, or
 the applicable upstream tool owns package versions and upgrades. Global `shine update` / `shine
@@ -1795,6 +1789,9 @@ Trust listing and revocation run before initialization and release checks. Listi
 grants against user sources. Revocation needs only the selected store and its lock. App,
 Shell and Sys recovery load user settings without initializing directories or resolving Env
 sidecars. Missing preset roots remain permissible through review and execution.
+Standalone Sys recovery and targeted legacy file removal bind configuration and paths
+without capturing preset contents. App, Shell and mixed reviews retain source checks.
+Legacy item info can read the winning metadata for a diagnostic but plans removal by receipt.
 
 Project-dependent loaders, initialization and migration share the same fallible ancestor
 lookup. A selected project that disappears before capture requires a retry. Completion and
@@ -1878,6 +1875,8 @@ reports an existing Env sidecar without reading or changing it. It may create th
 directory and configuration lock, without initializing user settings or presets.
 
 Env list/get/explain and directed writes load without runtime initialization or advisory workers.
+Explain uses captured user layers for the shared source when the project overrides a value.
+Only a change to the effective user value prompts a preset check.
 Runtime assembly copies the already resolved `Config.env` exactly once. Read adapters use
 `EnvConfig::from_config` synchronously; they do not reload or initialize env configuration after
 capture. Core exposes no general mutable Context to CLI adapters. Sys bootstrap may supply an

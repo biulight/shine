@@ -7,7 +7,6 @@ mod selected;
 mod selection;
 use super::*;
 use crate::plan::{PlanActionV1, PlanStepKindV1, PlanStepV1, PlanV1};
-use selection::ManagedSysSelection;
 
 fn reviewed_step<'a>(plan: Option<&'a PlanV1>, id: &str) -> Option<&'a PlanStepV1> {
     let target = format!("sys/{id}");
@@ -35,45 +34,31 @@ struct ManagedSysPorts<'a, I, O> {
     approval: Option<(&'a crate::plan::PlanV1, &'a crate::plan::PlanApprovalV1)>,
 }
 impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H> {
-    pub(crate) async fn run_managed_sys(
+    pub(in crate::runtime) async fn run_managed_sys(
         &self,
         request: SysManagedRequest,
         interaction: &mut impl RuntimeInteraction,
         observer: &mut impl RuntimeObserver,
-    ) -> Result<SysManagedReport> {
-        self.run_managed_sys_with_approval(request, interaction, observer, None)
-            .await
-    }
-
-    pub(crate) async fn run_managed_sys_with_approval(
-        &self,
-        request: SysManagedRequest,
-        interaction: &mut impl RuntimeInteraction,
-        observer: &mut impl RuntimeObserver,
-        approval: Option<(&crate::plan::PlanV1, &crate::plan::PlanApprovalV1)>,
+        plan: Option<&PlanV1>,
+        approval: Option<&crate::plan::PlanApprovalV1>,
+        files: &ReviewedSysFiles,
     ) -> Result<SysManagedReport> {
         let manifest = load_manifest_with_host(&self.host, &self.context.shine_dir).await?;
-        let selected = self.select_managed_sys(&request, &manifest).await?;
-        let items = match &selected {
-            ManagedSysSelection::Current(items) => items.as_slice(),
-            ManagedSysSelection::Removal(_) => &[],
-        };
-        let claims = self
-            .sys_file_claims(
+        let selection = self
+            .select_managed_sys(
+                request.operation,
                 &request.os_id,
-                &manifest,
-                items.iter(),
                 request.target.as_deref(),
+                &manifest,
             )
             .await?;
-        let conflict = match &selected {
-            ManagedSysSelection::Current(items) => items
-                .iter()
-                .find_map(|item| claims.conflict(&request.os_id, &item.id)),
-            ManagedSysSelection::Removal(entries) => entries
-                .iter()
-                .find_map(|entry| claims.conflict(&request.os_id, &entry.item_id)),
-        };
+        let mut items = selection.items;
+        let entries = selection.removals;
+        let conflict = items
+            .iter()
+            .map(|i| &i.id)
+            .chain(entries.iter().map(|e| &e.item_id))
+            .find_map(|id| selection.claims.conflict(&request.os_id, id));
         if conflict == Some(crate::runtime::file_claims::SHELL_RESERVED) {
             bail!("{}", crate::runtime::file_claims::SHELL_RESERVED_MESSAGE);
         }
@@ -91,21 +76,46 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 lifecycle: LifecycleResultV1::new(request.operation, request.dry_run),
             },
         };
+        let approval = plan.zip(approval);
         let ports = ManagedSysPorts {
             interaction,
             observer,
             approval,
         };
-        match selected {
-            ManagedSysSelection::Removal(entries) => {
-                self.remove_recorded_sys(&request, &entries, &mut state, ports)
-                    .await?
+        let mut deferred = BTreeSet::new();
+        if let Some((plan, _)) = approval {
+            for step in &plan.steps {
+                if let Some(code) = step.deferred_sys_code() {
+                    deferred.insert(step.target.as_str());
+                    state.report.summary.skipped += 1;
+                    state.report.lifecycle.push(
+                        LifecycleOutcomeV1::new(
+                            step.target.clone(),
+                            None::<String>,
+                            LifecycleStatus::Skipped,
+                            [],
+                        )
+                        .with_diagnostic_code(code),
+                    );
+                }
             }
-            ManagedSysSelection::Current(items) if !items.is_empty() => {
+        }
+        if request.action == SysManagedAction::Remove {
+            self.remove_recorded_sys(
+                &request,
+                &entries,
+                &mut state,
+                ports,
+                plan.context("missing removal Plan")?,
+                files,
+            )
+            .await?;
+        } else {
+            items.retain(|item| !deferred.contains(format!("sys/{}", item.id).as_str()));
+            if !items.is_empty() {
                 self.run_selected_managed_sys(&request, &items, &mut state, ports)
-                    .await?
+                    .await?;
             }
-            ManagedSysSelection::Current(_) => {}
         }
         Ok(state.report)
     }

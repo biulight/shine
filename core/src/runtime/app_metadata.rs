@@ -6,6 +6,7 @@ use super::{
 };
 use crate::install::AppInstallStrategy;
 use crate::permission::PermissionDeclarationV1;
+use crate::runtime::metadata_diagnostic::COMPATIBILITY_HINT;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -235,11 +236,11 @@ impl<H> CoreRuntime<H> {
             }));
         };
 
-        let parsed: CategoryToml = toml::from_slice(metadata)
+        let parsed: CategoryToml = crate::runtime::metadata_diagnostic::parse(metadata)
             .with_context(|| format!("failed to parse app/{name}/shine.toml"))?;
         if !(1..=CURRENT_METADATA_SCHEMA_VERSION).contains(&parsed.metadata_schema_version) {
             bail!(
-                "unsupported metadata_schema_version {} in {metadata_path}; this Shine version supports versions 1 through {}",
+                "unsupported metadata_schema_version {} in {metadata_path}; this Shine version supports versions 1 through {}. {COMPATIBILITY_HINT}",
                 parsed.metadata_schema_version,
                 CURRENT_METADATA_SCHEMA_VERSION,
             );
@@ -804,7 +805,7 @@ fn platform_matches(
     };
     if values.is_empty() {
         bail!(
-            "{context} platforms must not be empty; expected `macos`, `linux`, `windows`, or `unix`"
+            "{context} platforms must not be empty; expected `macos`, `linux`, `windows`, or `unix`. {COMPATIBILITY_HINT}"
         );
     }
     let mut matches = false;
@@ -815,7 +816,7 @@ fn platform_matches(
             "windows" => matches |= platform == RuntimePlatform::Windows,
             "unix" => matches |= platform.is_unix(),
             _ => bail!(
-                "{context} has unsupported platform `{value}`; expected `macos`, `linux`, `windows`, or `unix`"
+                "{context} has unsupported platform `{value}`; expected `macos`, `linux`, `windows`, or `unix`. {COMPATIBILITY_HINT}"
             ),
         }
     }

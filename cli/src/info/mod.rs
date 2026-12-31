@@ -478,16 +478,12 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
 
 fn app_update_visible(file: &collect::AppInfoFile) -> bool {
     file.manual.is_some()
-        || (file.secret.is_some()
-            && matches!(file.status, FileStatus::Missing | FileStatus::UserModified))
         || matches!(
             file.status,
-            FileStatus::UpdateAvail | FileStatus::DestinationConflict
-        )
-        || crate::status::skipped_app_relocation(
-            file.status,
-            file.manifest_entry.as_ref(),
-            Some(&file.destination),
+            FileStatus::UpdateAvail
+                | FileStatus::DestinationConflict
+                | FileStatus::Missing
+                | FileStatus::UserModified
         )
 }
 
@@ -502,10 +498,22 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         Some(&file.destination),
     ) {
         println!("  !  {}  user modified; relocation skipped", label);
+    } else if file.restore {
+        let target = crate::shell_quote::command_arg(&format!("app/{}", file.category.name));
+        println!(
+            "  !  {label}  destination missing. Review restoration with `shine upgrade {target}`."
+        );
+    } else if file.status == FileStatus::UserModified && file.secret.is_none() {
+        println!(
+            "  ~  {label}  Local changes preserved. Use `shine info <TARGET> --diff` to compare."
+        );
     } else if file.secret == Some(shine_core::runtime::secret_files::SecretFileState::Verify) {
         println!("  !  {label}");
     } else if file.status == FileStatus::DestinationConflict {
-        println!("  !  {}  destination occupied", label);
+        println!(
+            "  !  {label}  {}",
+            crate::status::app_destination_conflict(file.assessment_diagnostic)
+        );
     } else {
         let (sym, status) = crate::status::app_status_presentation(file.status);
         println!(

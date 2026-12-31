@@ -53,6 +53,11 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
+For static whole-file copies, a symbolic link at the installed path blocks updates and
+reinstallation, even with `--replace-managed`. This includes broken links. Check where the link
+points before deciding whether to restore a regular file there. This check applies to the file
+itself, so a parent directory can still be a symbolic link.
+
 If a preset changes an installed file’s destination, run `shine upgrade app/<CATEGORY>` to review
 the move. Reinstalling stops at this point so the old file and its backup remain available.
 

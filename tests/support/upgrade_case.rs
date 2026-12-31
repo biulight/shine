@@ -12,6 +12,18 @@ pub(super) const CURRENT: &str = env!("CARGO_BIN_EXE_shine");
 
 pub(super) struct Case(pub(super) PathBuf);
 
+// Only the two top-level version digits may change, even in a hand-edited file.
+pub(super) fn migrated_config(before: &[u8]) -> Vec<u8> {
+    let doc = toml_edit::Document::parse(std::str::from_utf8(before).unwrap()).unwrap();
+    let mut expected = before.to_vec();
+    for key in ["schema_version", "last_cleared_schema_version"] {
+        let span = doc.as_table()[key].span().unwrap();
+        assert!(matches!(&before[span.clone()], b"2" | b"3"));
+        expected[span.start] = b'3';
+    }
+    expected
+}
+
 // Old releases read SHINE_CONFIG_DIR as Unicode. Never let a failed conversion
 // select a default home, or a temporary directory alias hide an enclosing project.
 pub(super) fn isolated_parent(temp: &Path) -> std::io::Result<PathBuf> {

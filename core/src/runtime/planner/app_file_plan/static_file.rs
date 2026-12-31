@@ -205,19 +205,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } else {
             None
         };
-        let update_destination_regular = if action == PlanActionV1::Update
-            && entry.is_some_and(|entry| entry.destination == destination)
-            && current.is_some()
-        {
-            self.host()
-                .metadata(&destination)
-                .await
-                .map_err(|error| error.into_anyhow("observing managed App update destination"))?
-                .kind
-                == FileKind::File
-        } else {
-            false
-        };
         let update_action_candidate = action == PlanActionV1::Update
             && entry.is_some_and(|entry| {
                 entry.destination == destination && entry.install_strategy.is_copy()
@@ -225,9 +212,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             && current.as_deref().is_some_and(|bytes| {
                 entry.is_some_and(|entry| crate::install::hash_content(bytes) == entry.content_hash)
             })
-            && file.install_strategy == crate::install::AppInstallStrategy::Copy
-            && file.generator.is_none()
-            && update_destination_regular
+            && file.is_static_copy()
             && !request.force;
         let json_action_candidate = matches!(
             file.install_strategy,

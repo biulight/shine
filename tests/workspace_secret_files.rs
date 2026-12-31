@@ -202,7 +202,7 @@ impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("shine-file-groups-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("state")).unwrap();
-        fs::write(root.join("state/config.toml"), "schema_version=2\n").unwrap();
+        fs::write(root.join("state/config.toml"), "schema_version=3\n").unwrap();
         fs::write(root.join("shine.workspace.toml"), "version=3\n[env]\ndefault_mode='test'\nmodes=['test','prod']\n[env.encryption]\nbackend='gpg'\ngpg_recipients=['test']\n[[file_groups.signing.files]]\nsource='.secrets/{mode}/key.enc'\ntarget='.signing/key'\n[[file_groups.account.files]]\nsource='.secrets/{mode}/password.enc'\ntarget='other/password'\n").unwrap();
         fs::create_dir(root.join(".signing")).unwrap();
         fs::create_dir(root.join("other")).unwrap();
@@ -374,7 +374,7 @@ impl Fixture {
     fn configure_phone_identity(&self) -> PathBuf {
         let identity = self.root.join("identity.txt");
         fs::write(&identity, "AGE-PLUGIN-PHONE-1EXAMPLE\n").unwrap();
-        let mut config: toml::Table = toml::from_str("schema_version=2").unwrap();
+        let mut config: toml::Table = toml::from_str("schema_version=3").unwrap();
         config.insert(
             "age_identity".into(),
             identity.to_string_lossy().as_ref().into(),
@@ -561,7 +561,7 @@ fn env_run_decrypts_one_source_once_per_command_for_multiple_aliases() {
     let f = Fixture::new();
     fs::write(
         f.root.join("state/config.toml"),
-        "schema_version=2\n[env]\nSOURCE='alias-test-value'\nDEMO='plaintext-shadow'\n",
+        "schema_version=3\n[env]\nSOURCE='alias-test-value'\nDEMO='plaintext-shadow'\n",
     )
     .unwrap();
     good(
@@ -620,7 +620,7 @@ fn file_group_run_validates_all_with_mappings_before_decryption() {
     fs::write(
         f.root.join("state/config.toml"),
         format!(
-            "schema_version=2\n[env]\nTOKEN_SECRET='{}'\nTOKEN='plaintext-shadow'\nOTHER='other'\n",
+            "schema_version=3\n[env]\nTOKEN_SECRET='{}'\nTOKEN='plaintext-shadow'\nOTHER='other'\n",
             cipher.trim()
         ),
     )
@@ -705,7 +705,7 @@ fn f14_file_group_and_workspace_review_precedes_even_an_earlier_gpg_file() {
     let log = f.root.join("calls");
     fs::write(
         f.root.join("state/config.toml"),
-        "schema_version=2\nage_identity='identity.txt'\n",
+        "schema_version=3\nage_identity='identity.txt'\n",
     )
     .unwrap();
     let check = |mut cmd: Command| {
@@ -1581,6 +1581,64 @@ fn file_groups_cli_rejects_conflicting_or_unscoped_flags() {
     assert!(f.root.join(".signing/key").exists());
 }
 
+#[test]
+fn file_group_options_never_reach_ordinary_run_or_seal() {
+    let f = Fixture::new();
+    let log = f.root.join("invoked");
+    let file = f.root.join("plain.toml");
+    let contents = b"version=1\n[plain]\nUX='plain'\n";
+    fs::write(&file, contents).unwrap();
+    let permissions = file.metadata().unwrap().permissions();
+    let check = |args: &[&str]| {
+        let out = f
+            .command()
+            .env("PROBE_BACKEND_LOG", &log)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(!log.exists());
+    };
+    for flags in [
+        "--no-workspace --dry-run",
+        "--dry-run --no-workspace --with UX",
+        "--with UX --dry-run",
+        "--secret-broker --dry-run",
+        "--dry-run --secret-broker --no-workspace",
+    ] {
+        let mut args = vec!["env", "run"];
+        args.extend(flags.split_whitespace());
+        args.extend(["--", "age", "--version"]);
+        check(&args);
+    }
+    for flags in ["--dry-run", "--mode test", "--remove-plaintext"] {
+        for tail in [format!("plain.toml {flags}"), format!("{flags} plain.toml")] {
+            let mut args = vec!["env", "secret", "seal"];
+            args.extend(tail.split_whitespace());
+            check(&args);
+        }
+    }
+    assert_eq!(fs::read(&file).unwrap(), contents);
+    assert_eq!(file.metadata().unwrap().permissions(), permissions);
+    assert!(!f.root.join(".shine-seal.lock").exists());
+    good(
+        f.command()
+            .env("PROBE_BACKEND_LOG", &log)
+            .args([
+                "env",
+                "run",
+                "--no-workspace",
+                "--",
+                "age",
+                "--version",
+                "--dry-run",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(log.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn file_groups_roll_back_partial_materialization_and_keep_failed_child_status() {
@@ -1771,7 +1829,7 @@ fn file_export_rechecks_late_targets_and_shares_locks_across_config_scopes() {
     f.await_export(&mut first);
     let second_state = f.root.join("second-state");
     fs::create_dir(&second_state).unwrap();
-    fs::write(second_state.join("config.toml"), "schema_version=2\n").unwrap();
+    fs::write(second_state.join("config.toml"), "schema_version=3\n").unwrap();
     error(
         f.export()
             .env("SHINE_CONFIG_DIR", &second_state)
@@ -1958,7 +2016,7 @@ fn f08_list_and_secret_export_ignore_both_cwd_decoys_and_never_downgrade() {
                 .output()
                 .unwrap()
         };
-        fs::write(&config, format!("schema_version=2\n{env}")).unwrap();
+        fs::write(&config, format!("schema_version=3\n{env}")).unwrap();
         let listed = run(&["identity", "list"]);
         assert!(
             listed.status.success()
@@ -1976,7 +2034,7 @@ fn f08_list_and_secret_export_ignore_both_cwd_decoys_and_never_downgrade() {
         let missing = toml::Value::try_from(f.root.join("state/missing")).unwrap();
         fs::write(
             &config,
-            format!("schema_version=2\nage_identity={missing}\n{env}"),
+            format!("schema_version=3\nage_identity={missing}\n{env}"),
         )
         .unwrap();
         let rejected = run(&["export", "TOKEN"]);
@@ -1996,7 +2054,7 @@ fn policy_fixture(owner: &str, workspace: &str) -> Fixture {
         "secret_backend='age'\nage_recipients=['age1caller']\ngpg_recipients=['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA']\n[env]\nTOKEN='caller-value'\n").unwrap();
     fs::write(
         f.root.join("state/config.toml"),
-        "schema_version=2\ngpg_recipients=['user']\nhybrid_decrypt_backend='age'\n",
+        "schema_version=3\ngpg_recipients=['user']\nhybrid_decrypt_backend='age'\n",
     )
     .unwrap();
     if !owner.is_empty() {
@@ -2438,7 +2496,7 @@ fn f09_cache_rejects_relabelled_ciphertext_and_skips_removed_policy() {
         "decrypt\n"
     );
     fs::write(&owner, "").unwrap();
-    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    fs::write(f.root.join("state/config.toml"), "schema_version=3\n").unwrap();
     f.cache_run();
     assert_eq!(fs::read_to_string(f.root.join("gpg-calls")).unwrap(), "");
     assert_eq!(
@@ -3114,7 +3172,7 @@ fn f14_workspace_without_with_reviews_the_caller_before_decryption() {
     );
     fs::write(
         f.root.join("state/config.toml"),
-        format!("schema_version=2\n{same}"),
+        format!("schema_version=3\n{same}"),
     )
     .unwrap();
     let caller = f.root.join("caller/shine.config.toml");
@@ -3363,7 +3421,7 @@ fn f08_workspace_decrypts_with_runtime_identity_on_miss_hit_export_and_reseal() 
         let user = fs::read(&config).unwrap();
         fs::write(
             &config,
-            "schema_version=2\nage_identity='age/identity.txt'\n",
+            "schema_version=3\nage_identity='age/identity.txt'\n",
         )
         .unwrap();
         let child = f.root.join("child-started");
@@ -3438,7 +3496,7 @@ fn f08_file_groups_read_back_with_runtime_identity_before_plaintext_removal() {
 
 fn hybrid_group_fixture() -> (Fixture, PathBuf) {
     let f = policy_fixture("", "age_recipients=['age1workspace']");
-    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    fs::write(f.root.join("state/config.toml"), "schema_version=3\n").unwrap();
     fs::create_dir_all(f.root.join(".secrets/test")).unwrap();
     fs::remove_file(f.root.join(".signing/key")).unwrap();
     fs::write(
@@ -3653,7 +3711,7 @@ fn file_export_hybrid_honors_local_preference_and_never_falls_back_on_failure() 
         let f = Fixture::sealed();
         fs::write(
             f.root.join("state/config.toml"),
-            "schema_version=2\nhybrid_decrypt_backend='age'\n",
+            "schema_version=3\nhybrid_decrypt_backend='age'\n",
         )
         .unwrap();
         fs::write(
@@ -3719,7 +3777,7 @@ fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
     fs::create_dir_all(home.join("AppData/Local")).unwrap();
     fs::write(
         f.root.join("state/config.toml"),
-        "schema_version=2\nage_identity='legacy'\n",
+        "schema_version=3\nage_identity='legacy'\n",
     )
     .unwrap();
     let manifest = "metadata_schema_version=3\ndest='~/service'\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='a'\nauto_decrypt=true\n[[secret_files]]\nworkspace='shine.workspace.toml'\nfile_group='keys'\nmode='b'\nauto_decrypt=true\n";
@@ -3773,7 +3831,7 @@ fn stage3_app_reviews_all_selected_modes_before_local_decryption() {
     assert!(
         log.exists() && home.join("service/a.txt").exists() && !home.join("service/b.txt").exists()
     );
-    fs::write(f.root.join("state/config.toml"), "schema_version=2\n").unwrap();
+    fs::write(f.root.join("state/config.toml"), "schema_version=3\n").unwrap();
     fs::write(app.join("shine.toml"), manifest).unwrap();
     good(run());
     assert_eq!(
@@ -3823,7 +3881,7 @@ fn stage36_unresolved_windows_identity_cannot_fall_back_from_age_cache() {
     for path in [r"D:secret", r"\secret"] {
         fs::write(
             &config,
-            format!("schema_version=2\nage_identity='{path}'\n"),
+            format!("schema_version=3\nage_identity='{path}'\n"),
         )
         .unwrap();
         let warm = run();

@@ -2,33 +2,46 @@
 use super::*;
 
 pub(super) async fn dispatch(config: &Config, command: SysCommands) -> Result<()> {
+    if matches!(
+        command,
+        SysCommands::Refresh { .. }
+            | SysCommands::Enable { .. }
+            | SysCommands::Disable { .. }
+            | SysCommands::Bootstrap { .. }
+    ) {
+        anyhow::ensure!(
+            config.schema_version == crate::config::CURRENT_RUNTIME_SCHEMA_VERSION,
+            "Sys changes require runtime schema 3. Run shine state migrate with a compatible version first."
+        );
+    }
     match command {
-        SysCommands::Init {
+        SysCommands::Refresh {
             dry_run,
-            force_profile,
+            diff,
+            skip_admin,
             yes,
             ..
         } => {
-            Box::pin(sys::handle_profile_init(
+            Box::pin(sys::handle_refresh(
                 config,
-                dry_run,
-                force_profile,
+                dry_run || diff,
+                diff,
+                skip_admin,
                 yes,
             ))
             .await
         }
+        SysCommands::Detach { .. } => unreachable!("before configuration"),
         SysCommands::Recover { yes, .. } => {
             Box::pin(sys::handle_recover_approved(config, yes)).await
         }
         SysCommands::List { all } => Box::pin(sys::handle_list(config, all)).await,
-        SysCommands::Info { item } => Box::pin(sys::handle_info(config, &item)).await,
-        SysCommands::Status => Box::pin(sys::handle_status(config)).await,
+        SysCommands::Info { item, diff } => Box::pin(sys::handle_info(config, &item, diff)).await,
         SysCommands::Bootstrap {
             items,
             exact_items,
             preset,
             dry_run,
-            force_profile,
             proxy,
             yes,
             verbose,
@@ -44,7 +57,6 @@ pub(super) async fn dispatch(config: &Config, command: SysCommands) -> Result<()
                     requested: &requested,
                     preset: preset.as_deref(),
                     dry_run,
-                    force_profile,
                     proxy,
                     yes,
                     verbose,
@@ -52,37 +64,11 @@ pub(super) async fn dispatch(config: &Config, command: SysCommands) -> Result<()
             ))
             .await
         }
-        SysCommands::Profile { command } => match command {
-            SysProfileCommands::Enable {
-                item, dry_run, yes, ..
-            } => {
-                Box::pin(sys::handle_profile_enable_approved(
-                    config, &item, dry_run, yes,
-                ))
-                .await
-            }
-            SysProfileCommands::Disable {
-                item, dry_run, yes, ..
-            } => {
-                Box::pin(sys::handle_profile_disable_approved(
-                    config, &item, dry_run, yes,
-                ))
-                .await
-            }
-        },
-        SysCommands::Apply {
+        SysCommands::Enable {
             item, dry_run, yes, ..
-        } => {
-            Box::pin(sys::handle_apply_approved(
-                config,
-                item.as_deref(),
-                dry_run,
-                yes,
-            ))
-            .await
-        }
-        SysCommands::Uninstall {
+        } => Box::pin(sys::handle_item(config, &item, true, dry_run, yes)).await,
+        SysCommands::Disable {
             item, dry_run, yes, ..
-        } => Box::pin(sys::handle_uninstall_approved(config, &item, dry_run, yes)).await,
+        } => Box::pin(sys::handle_item(config, &item, false, dry_run, yes)).await,
     }
 }

@@ -103,7 +103,7 @@ fn target_shell_summary_excludes_cache_only_categories_and_counts_path_separatel
 }
 
 #[test]
-fn target_sys_summary_keeps_resource_counts_and_authoritative_failure_total() {
+fn target_sys_summary_counts_preservation_and_failure_separately() {
     use LifecycleEffect::{ResourceWritten, UserResourcePreserved};
     use LifecycleStatus::{Changed, Conflict, Failed, Preserved};
     let lifecycle = result(&[
@@ -113,17 +113,12 @@ fn target_sys_summary_keeps_resource_counts_and_authoritative_failure_total() {
         ("sys/demo", "conflict", Conflict, UserResourcePreserved),
         ("sys/demo", "failed", Failed, ResourceWritten),
     ]);
-    let report = shine_core::runtime::SysUpgradeReport {
-        updated: 99,
-        failed: 4,
-        ..Default::default()
-    };
     assert_eq!(
-        TargetUpgradeSummary::from_sys(&report, &lifecycle),
+        TargetUpgradeSummary::from_sys(lifecycle.summary()),
         TargetUpgradeSummary {
             other_updates: 2,
             user_modified: 2,
-            failed: 4,
+            failed: 1,
             ..Default::default()
         }
     );

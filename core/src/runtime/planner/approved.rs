@@ -535,14 +535,44 @@ where
         if !request.dry_run {
             bail!("managed Sys mutation requires snapshot-bound approval");
         }
-        self.run_managed_sys(request, interaction, observer).await
+        let mut files = ReviewedSysFiles::default();
+        let plan = if request.action == SysManagedAction::Remove {
+            let plan = self
+                .plan_managed_sys_with_files(
+                    SysManagedPlanRequest {
+                        skip_admin: false,
+                        operation: LifecycleOperation::Uninstall,
+                        os_id: request.os_id.clone(),
+                        target: request.target.clone(),
+                        input_versions: Default::default(),
+                    },
+                    &mut files,
+                )
+                .await?;
+            if !plan.is_ready() {
+                for code in plan.steps.iter().flat_map(|s| &s.diagnostic_codes) {
+                    match code.as_str() {
+                        "sys_backup_requires_target" => {
+                            bail!(crate::runtime::ManagedFileReceipt::BACKUP_REQUIRES_TARGET)
+                        }
+                        "sys_recovery_required" => bail!(
+                            "An interrupted Sys operation requires shine sys recover before removal."
+                        ),
+                        _ => {}
+                    }
+                }
+                bail!(
+                    "Managed Sys removal blocked. Check resource ownership and installation records."
+                );
+            }
+            Some(plan)
+        } else {
+            None
+        };
+        self.run_managed_sys(request, interaction, observer, plan.as_ref(), None, &files)
+            .await
     }
-}
 
-impl<H> CoreRuntime<H>
-where
-    H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost,
-{
     pub async fn run_managed_sys_approved(
         &self,
         request: SysManagedPlanRequest,
@@ -553,14 +583,17 @@ where
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
         self.verify_configuration().await?;
-        let plan = self.plan_managed_sys(request.clone()).await?;
+        let mut files = ReviewedSysFiles::default();
+        let plan = self
+            .plan_managed_sys_with_files(request.clone(), &mut files)
+            .await?;
         approval.validate(&plan)?;
         let action = if request.operation == LifecycleOperation::Uninstall {
             SysManagedAction::Remove
         } else {
             SysManagedAction::Apply
         };
-        self.run_managed_sys_with_approval(
+        self.run_managed_sys(
             SysManagedRequest {
                 os_id: request.os_id,
                 target: request.target,
@@ -570,7 +603,9 @@ where
             },
             interaction,
             observer,
-            Some((&plan, approval)),
+            Some(&plan),
+            Some(approval),
+            &files,
         )
         .await
     }
@@ -620,7 +655,11 @@ where
     ) -> Result<SysProfileStateReport> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
-        let _account_guard = self.lock_account_sys_profile().await?;
+        let _account_guard = if request.enabled || self.owns_sys_profile(&request.os_id).await? {
+            Some(self.lock_account_sys_profile().await?)
+        } else {
+            None
+        };
         self.verify_configuration().await?;
         let plan = self.plan_sys_profile(request.clone()).await?;
         approval.validate(&plan)?;
@@ -675,7 +714,6 @@ where
         }
         let os_id = request.os_id.clone();
         let sys_shell = request.sys_shell.clone();
-        let force_profile = request.force_profile;
         let report = self
             .run_sys_bootstrap_batch(request, &Default::default(), interaction, observer)
             .await?;
@@ -686,7 +724,6 @@ where
             .plan_sys_bootstrap(SysBootstrapPlanRequest {
                 os_id,
                 sys_shell,
-                force_profile,
                 item_ids: report.selection.item_ids.clone(),
                 input_versions,
             })
@@ -708,7 +745,17 @@ where
     ) -> Result<SysBootstrapBatchReport> {
         let _file_guard = self.acquire_reviewed_operation(approval).await?;
         let _lifecycle_guard = self.acquire_sys_lifecycle_operation().await?;
-        let _account_guard = self.lock_account_sys_profile().await?;
+        let loaded = self.load_sys_preset(&request.os_id).await?;
+        let _account_guard = if loaded
+            .manifest
+            .items
+            .iter()
+            .any(|i| request.item_ids.contains(&i.id) && i.integrates_with(&request.sys_shell))
+        {
+            Some(self.lock_account_sys_profile().await?)
+        } else {
+            None
+        };
         self.verify_configuration().await?;
         approval.validate(&self.plan_sys_bootstrap(request.clone()).await?)?;
         // Empty exact IDs mean no work. The batch selector interprets an empty
@@ -732,7 +779,6 @@ where
                 interactive: false,
                 sys_shell: request.sys_shell,
                 dry_run: false,
-                force_profile: request.force_profile,
             },
             &approval.approved_permissions,
             interaction,

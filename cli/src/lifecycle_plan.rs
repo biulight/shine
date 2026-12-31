@@ -1,8 +1,8 @@
 mod json_keys;
 mod prepared;
+pub(crate) use prepared::prepare_refresh;
 pub(crate) use prepared::{
-    PreparedAppUpgrade, PreparedShellUpgrade, PreparedSysManaged, PreparedSysUpgrade,
-    prepare_upgrade_plans,
+    PreparedAppUpgrade, PreparedShellUpgrade, PreparedSysManaged, prepare_upgrade_plans,
 };
 mod classification;
 mod configuration;
@@ -123,7 +123,7 @@ impl LifecyclePlanRequest {
         }
     }
 
-    fn service_request(&self) -> shine_core::frontend::ReviewRequest {
+    pub(crate) fn service_request(&self) -> shine_core::frontend::ReviewRequest {
         use shine_core::frontend::ReviewRequest;
         match self {
             Self::App(request) => ReviewRequest::App(request.clone()),
@@ -150,7 +150,7 @@ impl LifecyclePlanRequest {
             Self::ShellRecovery => "Shell Recovery",
             Self::Sys(_) => "System Configs",
             Self::SysRecovery => "System Recovery",
-            Self::SysInit(_) => "System Initialization",
+            Self::SysInit(_) => "Sys Shell integration",
             Self::SysProfile(_) => "System Profile",
             Self::SysBootstrap { .. } => "System Bootstrap",
         }
@@ -171,6 +171,7 @@ fn has_protected_action(plan: &PlanV1) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct ReviewedLifecyclePlan {
+    sys_records_only: bool,
     runtime_identity: configuration::RuntimeIdentity,
     pub(crate) converged_upgrade: bool,
     request: LifecyclePlanRequest,
@@ -180,6 +181,9 @@ pub(crate) struct ReviewedLifecyclePlan {
 }
 
 impl ReviewedLifecyclePlan {
+    pub(crate) fn request(&self) -> &LifecyclePlanRequest {
+        &self.request
+    }
     pub(crate) fn permissions(&self) -> &shine_core::plan::PermissionSetV1 {
         self.approved.permissions()
     }
@@ -281,7 +285,9 @@ pub(crate) async fn finish_converged_upgrade(
     {
         return Ok(false);
     }
-    let config_digest = verified_config(config, Default::default()).await?.display;
+    let config_digest = verified_config(config, Default::default(), false)
+        .await?
+        .display;
     if verbose {
         crate::config::print_presets_note(config);
         if crate::presentation::full_upgrade_plan() {
@@ -313,11 +319,16 @@ async fn review_plans_with_render_mode(
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
         !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let verified = verified_config(config, Default::default()).await?;
+    let requests: Vec<_> = requests.into_iter().collect();
+    let sys_records_only = match requests.as_slice() {
+        [LifecyclePlanRequest::SysRecovery] => true,
+        [LifecyclePlanRequest::Sys(request)] => legacy_removal(config, request).await?,
+        _ => false,
+    };
+    let verified = verified_config(config, Default::default(), sys_records_only).await?;
     let config_digest = verified.display;
     let revision = verified.revision;
-    let requests: Vec<_> = requests.into_iter().collect();
-    let mut runtime = runtime_for_requests(config, &requests).await?;
+    let mut runtime = runtime_for_requests(config, &requests, sys_records_only).await?;
     let mut planned = Vec::new();
     let mut human_reviews = Vec::new();
     let mut key_summaries = Vec::new();
@@ -387,6 +398,9 @@ async fn review_plans_with_render_mode(
             human_review = selected;
         }
         let plan = human_review.report().plan.clone();
+        if matches!(request, LifecyclePlanRequest::Sys(_)) {
+            crate::sys::print_deferred(&plan);
+        }
         key_summaries.push(key_review.into_summary(&plan));
         human_reviews.push(human_review);
         blocked |= !plan.is_ready();
@@ -524,10 +538,12 @@ async fn review_plans_with_render_mode(
         .zip(human_reviews)
         .map(|((request, plan), human_review)| {
             Ok(ReviewedLifecyclePlan {
+                sys_records_only,
                 runtime_identity: verified.inputs.state.identity.clone(),
                 converged_upgrade: plan.is_converged_upgrade(),
                 pending: Vec::new(),
-                has_upgrade_action: plan.operation == shine_core::plan::PlanOperationV1::Upgrade
+                has_upgrade_action: (plan.operation == shine_core::plan::PlanOperationV1::Upgrade
+                    || matches!(&request,LifecyclePlanRequest::SysInit(r) if !r.migrate))
                     && has_protected_action(&plan),
                 request,
                 approved: if yes {
@@ -814,8 +830,10 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App paths alias the same file or transaction path. Review the preset destinations and installation records."
     } else if diagnostics.contains("shell_profile_rollback_occupied") {
         "A Shell profile needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
+    } else if diagnostics.contains("sys_profile_owner_missing") {
+        "Sys startup files remain without a verified owner. Inspect the generated scripts and startup blocks before retrying."
     } else if diagnostics.contains("sys_profile_configuration_conflict") {
-        "Use the configuration that last refreshed this account's Sys profile, or review shine sys init --dry-run and run shine sys init with the configuration you want to use."
+        "This account already has a Sys owner. Run shine sys detach from that runtime first. If the directory was removed, review shine sys detach here."
     } else if diagnostics.contains("sys_profile_rollback_occupied") {
         "A Sys startup file needs updating, but its rollback path is occupied. Inspect the rollback file before retrying."
     } else if diagnostics.contains("sys_shell_profile_ownership_conflict") {
@@ -824,6 +842,10 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "Shell profile changes overlap an App-managed file or transaction path. Review the App installation records before retrying."
     } else if diagnostics.contains("app_sys_file_ownership_conflict") {
         "App and Sys claim overlapping file or transaction paths. Review the destinations and installation records before retrying."
+    } else if diagnostics.contains("sys_observation_failed") {
+        "Managed Sys checks are incomplete. Inspect the blocked item with shine sys info <ITEM> before retrying."
+    } else if diagnostics.contains("sys_backup_requires_target") {
+        shine_core::runtime::ManagedFileReceipt::BACKUP_REQUIRES_TARGET
     } else if diagnostics.contains("sys_file_ownership_conflict") {
         "Managed items claim overlapping file or transaction paths. Review their destinations and installation records before retrying."
     } else if diagnostics.contains("app_strategy_unowned_json") {
@@ -832,6 +854,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "The installed JSON merge receipt also claims a whole-file backup. Inspect the original backup and destination before repairing the receipt."
     } else if diagnostics.contains("app_backup_occupied") {
         "security Plan is blocked because the App backup path already exists or is reserved by another resource; check the preset destinations and installation receipts"
+    } else if diagnostics.contains("app_copy_destination_not_regular") {
+        "App copy blocked. The destination must be a regular file. Symbolic links and directories are preserved."
     } else if diagnostics.contains("app_backup_source_not_regular") {
         "security Plan is blocked because backup-aware App creation requires an unowned regular file; the destination was preserved"
     } else if diagnostics.contains("app_update_rollback_occupied") {
@@ -841,10 +865,31 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     }
 }
 
+pub(crate) async fn legacy_removal(
+    config: &Config,
+    request: &SysManagedPlanRequest,
+) -> Result<bool> {
+    if request.operation == shine_core::lifecycle::LifecycleOperation::Uninstall
+        && let Some(id) = &request.target
+    {
+        return Ok(
+            shine_core::runtime::SysRunManifest::load(&RealHost, config.shine_dir())
+                .await?
+                .unique_entry(&request.os_id, id)?
+                .is_some_and(|e| e.legacy_file().is_some()),
+        );
+    }
+    Ok(false)
+}
+
 async fn runtime_for_requests(
     config: &Config,
     requests: &[LifecyclePlanRequest],
+    sys_records_only: bool,
 ) -> Result<CoreRuntime<RealHost>> {
+    if sys_records_only {
+        return crate::core_runtime::sys_records(config).await;
+    }
     if requests
         .iter()
         .all(LifecyclePlanRequest::permits_missing_sources)
@@ -859,11 +904,20 @@ pub(crate) async fn prepare_runtime(
     config: &Config,
     reviewed: &ReviewedLifecyclePlan,
 ) -> Result<CoreRuntime<RealHost>> {
-    let revision = verified_config(config, reviewed.runtime_identity.clone())
-        .await?
-        .revision;
+    let revision = verified_config(
+        config,
+        reviewed.runtime_identity.clone(),
+        reviewed.sys_records_only,
+    )
+    .await?
+    .revision;
     let runtime = reviewed.request.configure_runtime(
-        runtime_for_requests(config, std::slice::from_ref(&reviewed.request)).await?,
+        runtime_for_requests(
+            config,
+            std::slice::from_ref(&reviewed.request),
+            reviewed.sys_records_only,
+        )
+        .await?,
     );
     let trusted = shine_core::frontend::FrontendService::new(runtime)
         .with_configuration_revision(Some(revision))
@@ -884,7 +938,12 @@ pub(crate) async fn execute_reviewed(
     observer: &mut impl shine_core::runtime::RuntimeObserver,
     interaction: &mut impl shine_core::runtime::RuntimeInteraction,
 ) -> Result<shine_core::frontend::OperationDetails> {
-    let verified = verified_config(config, reviewed.runtime_identity.clone()).await?;
+    let verified = verified_config(
+        config,
+        reviewed.runtime_identity.clone(),
+        reviewed.sys_records_only,
+    )
+    .await?;
     let check = configuration::apply_inputs(
         config,
         &runtime,
@@ -1584,7 +1643,6 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
                 os_id: os_id.into(),
                 item_ids: items.clone(),
                 sys_shell: <&str>::from(shell).to_string(),
-                force_profile: false,
                 input_versions: PlanningInputVersions::default(),
             })
             .await
@@ -1628,7 +1686,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
   Code execution and trust
     built-in · distribution trust
       Bootstrap code executes during this operation · all 12 bootstrap items
-      Profile code is delivered for later execution/source · all 12 bootstrap items
+      Profile code is delivered for later execution/source · atuin, bat, eza, fzf, rust, starship, yazi, zoxide
 
   Bootstrap items
     #   Item         Installation  Commands        Execute
@@ -1648,8 +1706,8 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
   Profile configuration
     ~  bash
       filesystem write: ~/.bashrc, ~/.zshrc
-      Installation state and recovery files · write (1 path)
-      Shell integration · remove/write (8 paths)
+      Installation state and recovery files · remove/write (1 path)
+      Shell integration · remove/write (2 paths)
 
   Shared changes
     Installation state and recovery files · remove/write (2 paths)
@@ -1912,7 +1970,6 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
                 os_id: "ubuntu".into(),
                 item_ids: vec![],
                 sys_shell: "bash".into(),
-                force_profile: false,
                 input_versions: PlanningInputVersions::default(),
             },
             proxy_env: Default::default(),
@@ -2947,6 +3004,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
             (app_upgrade_request(None), app),
             (
                 LifecyclePlanRequest::Sys(SysManagedPlanRequest {
+                    skip_admin: false,
                     operation: LifecycleOperation::Upgrade,
                     os_id: "macos".into(),
                     target: None,
@@ -3249,7 +3307,6 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
                 os_id: "ubuntu".into(),
                 item_ids: vec![],
                 sys_shell: "bash".into(),
-                force_profile: false,
                 input_versions: PlanningInputVersions::default(),
             },
             proxy_env: Default::default(),

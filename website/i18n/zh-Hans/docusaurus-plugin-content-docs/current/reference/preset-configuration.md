@@ -310,7 +310,7 @@ eval = ["fzf", "--{shell}"]
 | `permissions` | 类别 `permission_defaults` | 替换此项目的默认权限表。 |
 | `detect`、`install` | `init` 必填 | 下文的检测与安装说明；`managed` 禁止使用。 |
 | `shell` | `[]` | 下文的 Shell 集成；`managed` 禁止使用。 |
-| `driver` | `script` | `init` 使用 `script`；受管资源使用 `split-dns` 或 `managed-file`。 |
+| `driver` | `script` | `init` 使用 `script`；受管资源使用 `split-dns`。 |
 | `config` | 空表 | 驱动专用设置；`script` 不接受设置。 |
 
 ### 检测与安装 {#sys-install}
@@ -357,6 +357,9 @@ eval = ["fzf", "--{shell}"]
 每项集成必须且只能选择 `path`、`env`、`eval`、`source`、`aliases`、`fragment` 之一。
 可执行集成仍需代码授权。
 
+在共享的 v2 预设中添加 `login` 前，请将所有读取该预设的 Shine 升级到 3.0.0-rc.2 或更新版本。
+即便没有启用对应的工具，RC.1 和 2.14.2 也无法读取整个预设。
+
 在 `sys/macos` 中，用 `phase = "login"` 搭配 `shells = ["zsh"]` 配置登录环境。
 非交互式登录 Shell 也会加载这些设置，提示符和快捷键请放在 `post` 阶段。
 非登录 Shell 会跳过 `~/.zprofile`。如果还声明了 `pre` 作为后备，请加上条件判断，
@@ -367,9 +370,8 @@ eval = ["fzf", "--{shell}"]
 | 驱动 | 配置 |
 | --- | --- |
 | `split-dns` | 必填字符串 `domain_env` 和 `servers_env`，指定保存 DNS 后缀与服务器地址的 Shine 变量名；两个名称都必须列入 `required_env`。 |
-| `managed-file` | 必填 `source` 相对于类别目录；`target` 必须解析为绝对路径，支持 `~/` 和 `$HOME/`。可选 `transforms = []` 使用共用转换流水线；可选 `restart_hint` 显示后续操作说明。 |
 
-受管项目通过 `shine sys apply <ITEM>` 显式应用，不放入 bootstrap 组合。
+受管项目通过 `shine sys enable <ITEM>` 显式应用，不放入 bootstrap 组合。
 前置条件、移除与恢复见[系统设置](../guides/system-init.md#受管系统项目)。
 
 ## 能力声明 {#permissions}

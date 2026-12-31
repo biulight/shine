@@ -1,6 +1,6 @@
 # 0172 — Independent Sys initialization refresh
 
-- **Status**: accepted
+- **Status**: superseded by [ADR 0236](0236-sys-refresh-and-migration.md)
 - **Date**: 2026-11-16
 
 `sys init` uses a distinct `sys-init` Plan and approved entry under the Sys lifecycle lock.

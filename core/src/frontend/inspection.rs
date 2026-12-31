@@ -144,7 +144,12 @@ pub fn app_update_operation(file: &AppFileInspection) -> Option<InspectionOperat
     if file.file.generator.as_ref().is_some_and(|g| !g.auto) {
         return file.manual.as_ref()?.operation();
     }
-    (file.status == FileStatus::UpdateAvail).then_some(InspectionOperationV1::Upgrade)
+    let restore = file.status == FileStatus::Missing
+        && file.secret.is_none()
+        && file.file.generator.is_none()
+        && file.desired_content.is_some()
+        && !file.category_install_blocked;
+    (file.status == FileStatus::UpdateAvail || restore).then_some(InspectionOperationV1::Upgrade)
 }
 
 fn resource_id(source: &std::path::Path) -> String {
@@ -356,7 +361,17 @@ impl<H: crate::runtime::FileSystemObservationHost> FrontendService<H> {
                 .outcomes
                 .iter()
                 .find(|outcome| outcome.target == target);
-            let state = if !available {
+            let state = if receipts
+                .entries
+                .iter()
+                .any(|e| e.os_id == os_id && e.item_id == item_id && e.legacy_file().is_some())
+            {
+                report.diagnostics.push(FrontendDiagnosticV1::warning(
+                    "sys_managed_file_removed",
+                    Some(target.clone()),
+                ));
+                InspectionStateV1::Recorded
+            } else if !available {
                 report.diagnostics.push(FrontendDiagnosticV1::warning(
                     "frontend_inspection_preset_missing",
                     Some(target.clone()),
@@ -556,7 +571,12 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                 ),
                 FileStatus::DestinationConflict => Some(
                     LifecycleOutcomeV1::new(target, resource, LifecycleStatus::Conflict, [])
-                        .with_diagnostic_code("app_destination_occupied"),
+                        .with_diagnostic_code(
+                            inspection
+                                .assessment_diagnostic
+                                .filter(|code| *code == "app_copy_destination_not_regular")
+                                .unwrap_or("app_destination_occupied"),
+                        ),
                 ),
                 FileStatus::NotInstalled | FileStatus::Partial => None,
             };

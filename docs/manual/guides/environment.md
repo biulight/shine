@@ -87,8 +87,8 @@ scope's environment file; for `--overlay` it is optional because both forms use 
 In scripts, select the destination explicitly instead of depending on the working directory.
 
 Shared templates, App generators, and Sys settings read values from **user layers**.
-Inside a project, `shine env explain KEY` can show a project override; run it outside any project
-to check installation inputs. Note that `~/.shine/shine.env.toml` overrides `~/.shine/config.toml`
+When a project overrides a key, `shine env explain KEY` also shows the user source under
+`Shared preset input`. Remember that `~/.shine/shine.env.toml` overrides `~/.shine/config.toml`
 written with `--global`. Use `--global` to edit user settings even when the current project
 configuration is broken.
 
@@ -143,13 +143,15 @@ Use `--with` to provide values without changing the current terminal or creating
 
 | Operation | Command |
 | --- | --- |
+| Skip workspace loading | `shine env run --no-workspace --with MY_TOKEN -- bun run build` |
 | Inject under the same name | `shine env run --with MY_TOKEN -- bun run build` |
 | Rename for the child process | `shine env run --with MY_TOKEN=API_TOKEN -- bun run build` |
 | Inject multiple variables | `shine env run --with TOKEN_A --with TOKEN_B=OTHER_TOKEN -- bun run build` |
-| Skip workspace loading | `shine env run --no-workspace --with MY_TOKEN -- bun run build` |
 
 Each key prefers `<KEY>_SECRET` and falls back to plaintext `<KEY>`. The name after `=` is the child
-process variable. Explicit `--with` values override the current process and workspace.
+process variable. `--with` reads the configuration for your current directory, even when
+`--workspace <FILE>` selects another project's workspace. It overrides matching process and
+workspace variables. Other workspace values still load unless you pass `--no-workspace`.
 
 :::tip How `--with` differs across Shine commands
 - `shine env run --with KEY`: prefers `KEY_SECRET` across layers, falling back to plaintext `KEY`.

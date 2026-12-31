@@ -2,7 +2,7 @@
 mod store;
 mod worker;
 
-use crate::commands::{AppCommands, Commands, ShellCommands, SysCommands, TaskCommands};
+use crate::commands::{Commands, TaskCommands};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use shine_core::runtime::{
@@ -280,35 +280,27 @@ fn now() -> u64 {
 }
 
 fn eligible(command: &Commands) -> bool {
-    !matches!(
-        command,
-        Commands::Init(_)
-            | Commands::Completions { .. }
-            | Commands::State { .. }
-            | Commands::Clear { .. }
-            | Commands::Self_ { .. }
-            | Commands::Preset { .. }
-            | Commands::Theme { .. }
-            | Commands::ShellLaunch { .. }
-            | Commands::ShellRender { .. }
-            | Commands::MaintenanceWorker { .. }
-            | Commands::Env { .. }
-            | Commands::Run(..)
-            | Commands::Ssh { .. }
-            | Commands::Local { .. }
-            | Commands::Task {
-                command: TaskCommands::Run(..)
-            }
-            | Commands::App {
-                command: AppCommands::Recover { .. }
-            }
-            | Commands::Shell {
-                command: ShellCommands::Recover { .. }
-            }
-            | Commands::Sys {
-                command: SysCommands::Recover { .. }
-            }
-    )
+    !command.is_recovery()
+        && !matches!(
+            command,
+            Commands::Init(_)
+                | Commands::Completions { .. }
+                | Commands::State { .. }
+                | Commands::Clear { .. }
+                | Commands::Self_ { .. }
+                | Commands::Preset { .. }
+                | Commands::Theme { .. }
+                | Commands::ShellLaunch { .. }
+                | Commands::ShellRender { .. }
+                | Commands::MaintenanceWorker { .. }
+                | Commands::Env { .. }
+                | Commands::Run(..)
+                | Commands::Ssh { .. }
+                | Commands::Local { .. }
+                | Commands::Task {
+                    command: TaskCommands::Run(..)
+                }
+        )
 }
 
 /// Called before config loading. Failures never block the user's primary command.
@@ -344,7 +336,7 @@ pub async fn handle_check() -> Result<()> {
         }
         print_advisories(&report.notifications, report.failures);
         println!(
-            "Maintenance checks complete: {} action(s) required, {} check(s) incomplete.",
+            "Maintenance only: {} action(s) required, {} check(s) incomplete. Recovery is checked separately below.",
             report.actions.len(),
             report.failures
         );
@@ -353,14 +345,7 @@ pub async fn handle_check() -> Result<()> {
     // A failed advisory cache must not hide recovery evidence. Keep these
     // observations out of the worker, its locks and its cached findings.
     let config = crate::config::Config::for_user_registry();
-    let observer = crate::apps::secret_files::Provider::new(config.clone());
-    let checks = Box::pin(RecoveryChecks::inspect(
-        &RealHost,
-        &config.home_dir,
-        config.shine_dir(),
-        Some(std::sync::Arc::new(observer)),
-    ))
-    .await;
+    let checks = recovery_checks(&config).await;
     let incomplete = print_recovery_checks(checks);
     maintenance?;
     if incomplete {
@@ -369,7 +354,18 @@ pub async fn handle_check() -> Result<()> {
     Ok(())
 }
 
-fn print_recovery_checks(checks: RecoveryChecks) -> bool {
+pub(crate) async fn recovery_checks(config: &crate::config::Config) -> RecoveryChecks {
+    let observer = crate::apps::secret_files::Provider::new(config.clone());
+    Box::pin(RecoveryChecks::inspect(
+        &RealHost,
+        &config.home_dir,
+        config.shine_dir(),
+        Some(std::sync::Arc::new(observer)),
+    ))
+    .await
+}
+
+pub(crate) fn print_recovery_checks(checks: RecoveryChecks) -> bool {
     use RecoveryCheck::*;
     let journal_found = |check| match check {
         NoJournal => false,

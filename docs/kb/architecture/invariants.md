@@ -57,7 +57,7 @@ bugs. Check this list before changing the modules named in each entry.
   precedence tests compile captured sources. Keep rollback, BOM/CRLF and legacy cases (ADR 0140).
 - **Ordinary frontend inspection requires observation capability only.** App, Shell and Sys
   default inspection, including the safe `ReadOnlyFrontend` surface, require only
-  `FileSystemObservationHost`. Sys status compares desired metadata with receipts; it must not
+  `FileSystemObservationHost`. Ordinary Sys inspection compares desired metadata with receipts; it must not
   become a live provider or split-DNS probe. Explicit App generator evaluation retains its separate
   trusted entry point and execution bounds. Shared report projection preserves safe errors,
   category selection, status priority and observation order; it grants no approval (ADR 0129).
@@ -68,11 +68,11 @@ bugs. Check this list before changing the modules named in each entry.
   unowned targets and rollback paths without generating a key. A pending verification grants
   no ownership and carries no predicted write effects
   ([ADR 0174](../decisions/0174-app-secret-observation.md)).
-- **Incomplete observations and profile attention keep their CLI meaning.** A failed release
+- **Incomplete observations and profile attention keep their CLI meaning.** A failed release or Sys
   check cannot produce an unqualified `Nothing to update` footer. Explicit Sys profile commands
   render `NeedsAction` as attention rather than enabled/disabled success, and distinguish no-op
   outcomes. Both policies retain their existing non-fatal exit behavior; rendering never changes
-  approval, profile merge publication, receipt order or recovery.
+  approval, profile publication, receipt order or recovery.
 - **CLI list presentation preserves query and output timing.** List/update/status query results
   and borrowed view projections are local presentation data. Each command uses one effective
   Preset snapshot for update compatibility, category selection, inspections and detailed diffs.
@@ -105,9 +105,10 @@ bugs. Check this list before changing the modules named in each entry.
   its Preset notes once and reads Shell, App and Sys metadata from that same snapshot in order.
   A later section's error preserves earlier output. The App-only filter matches `app list`,
   including its notes. Default Sys lists and item lookup parse the current OS manifest; only
-  `sys list --all` parses every OS. Item details compare the selected managed record, while
-  `sys status` reads the saved results independently of preset availability. Sys completion uses
-  the effective current OS manifest for apply and managed records for uninstall. Upgrade
+  `sys list --all` parses every OS. Dedicated Sys queries use the live planner and bounded DNS
+  observation for enabled resources. Item details scope reads to the selected resource.
+  Keep records visible without presets. Keep Shell health separate from intent. Sys completion uses
+  the effective current OS manifest for enable and saved records for disable. Upgrade
   completion reserves `sys/` for the intersection of available Managed items and managed
   records on this OS, even when an installed App or Shell category is named `sys`.
   Available Shell catalogs use the active snapshot, including built-in-plus-overlay sources.
@@ -117,8 +118,8 @@ bugs. Check this list before changing the modules named in each entry.
   Apps or sibling files. Explicit evaluation remains category-scoped with all failures visible and
   fatal; incomplete or failed assessment cannot produce a targeted no-update footer.
   Inventory listing keeps its distinct missing-App-source error policy (ADR 0129).
-  Status retains installed managed Sys rows even without pending updates and labels current
-  state as receipt-based, never a live check; missing sources stay explicit. App summary generator
+  Status retains installed managed Sys rows even without pending updates and marks a resource current
+  only after live verification. A failed observation cannot hide independent results. App summary generator
   unknown/trust/failure counts must not be described as user modifications. Table padding uses
   terminal display width, with one shared label width across the visible managed Sys result rows.
   Generator summary units remain categories by default and files with `--diff`. Recovery output uses
@@ -146,7 +147,7 @@ bugs. Check this list before changing the modules named in each entry.
   missing-final-LF markers; bare CR never splits or joins rendered change rows. Info/update display
   uniform CRLF on LF copies with both styles identified and explicitly report EOL-only changes.
   Mixed LF/CRLF retains individual terminators in the escaped diff. Raw content/status comparisons,
-  hashes and installation bytes remain exact; Sys merge semantics stay separate.
+  hashes and installation bytes remain exact; Sys phase comparisons normalize line endings.
   Local broker policy diff/update share stdout-aware diff encoding
   and colors; serialized comparison data, default-No confirmation and locked policy revalidation
   remain unchanged. SSH enrollment retains its separate local-TTY rendering and approval boundary.
@@ -232,8 +233,8 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **Upgrade footers retain failure and preservation totals.** Aggregate upgrade includes managed
   Sys preservation/conflicts alongside App and Env preservation. Both aggregate and targeted
-  footers show `Upgrade incomplete` and the authoritative report failure count before returning
-  their existing errors. Hook warnings do not become fatal; approval, execution and Core reports
+  footers show `Upgrade incomplete` for actual failures. A preserved Sys resource counts once
+  as kept and does not by itself cause upgrade or refresh to fail. Hook warnings do not become fatal; approval, execution and Core reports
   remain unchanged. Schema output write errors propagate through the ordinary nonzero error path,
   rather than panicking or becoming success.
 
@@ -269,7 +270,7 @@ bugs. Check this list before changing the modules named in each entry.
   establish removal of the last entry. A missing manifest cannot.
 
 - **Sys profile approval binds preserved integrations.** Profile enable/disable observes the
-  resulting enabled item set; nonempty bootstrap observes the existing enabled set it preserves,
+  resulting enabled item set; integrating bootstrap observes the existing enabled set it preserves,
   in addition to selected receipts. Pure PATH integrations can change composition without changing
   permissions or code boundaries, so those indirect observations cannot replace this binding.
   An approved empty bootstrap ID list remains empty after approval revalidation; it must never
@@ -310,7 +311,7 @@ bugs. Check this list before changing the modules named in each entry.
 - **Target upgrade summaries retain domain-specific units.** App counts changed categories and
   preserved non-auxiliary resources; Shell counts changed non-cache-only categories plus PATH and
   lifecycle conflicts; Sys counts changed resources plus preserved/conflicting resources. Fatal App
-  and Sys totals come from their reports, so non-fatal hook outcomes do not change exit status.
+  totals come from App reports. Sys uses the lifecycle failure count for both refresh and upgrade.
   Aggregate upgrade retains its separate counters and App-before-Sys failure precedence. The named
   summary is display data, never approval or a shared transaction (ADR 0127).
 - **Filesystem summaries are Core-attributed review data.** Optional `filesystem_review` groups
@@ -603,8 +604,8 @@ bugs. Check this list before changing the modules named in each entry.
 - **Lifecycle status distinguishes observation from execution.** Read-only `update` uses
   `dry_run = false` and `Pending`; explicit dry-run uses `dry_run = true` and `Previewed`.
   `Changed` means this execution changed Shine-owned state. App hooks/teardown may record execution
-  effects without changing their established non-fatal exit semantics; managed Sys user
-  modification remains a typed preservation conflict while the CLI keeps its existing failure exit.
+  effects without changing their established non-fatal exit semantics. Managed Sys user
+  edits are preserved on upgrade. Explicit enable and disable still fail when user edits prevent the requested change.
 - **App update presentation and reusable results share one Core assessment pass.** `AppRow` and
   `LifecycleOutcomeV1` must derive from the same per-file assessment; do not rebuild rows to obtain
   the structured result. Default read-oriented assessment never executes generators and reports
@@ -745,7 +746,7 @@ bugs. Check this list before changing the modules named in each entry.
   Journaled changes check their rollback paths. Install and uninstall bind the desired profile
   bytes, including source commands retained from other categories. Uninstall preview checks the
   same Plan readiness as apply. Completion checks the Shell journal before refreshing any file.
-  Sys initialization, bootstrap, profile switches, managed execution and recovery take the App lock
+  Sys refresh, bootstrap, integration toggles, managed execution and recovery take the App lock
   before the Sys lock, so another domain cannot claim a file between approval validation and receipt persistence
   ([ADR 0179](../decisions/0179-cross-domain-file-ownership.md)). Acquire lifecycle locks before
   privileged transaction locks (ADR 0106).
@@ -838,7 +839,11 @@ bugs. Check this list before changing the modules named in each entry.
   either path blocks recovery.
 - **A managed App update moves, never serializes, its previous bytes.** The Phase 4 in-place update
   slice applies only to an unchanged receipt-owned static Copy at the same
-  destination. Before replacement it journals, then renames the previous file to the canonical
+  destination. Inspection and planning check the final entry before reading its bytes.
+  A symbolic link, including a dangling one, blocks the copy even with `--replace-managed`.
+  Only a genuinely absent entry can qualify for restoration. Check the kind again before
+  action construction and fallback copy. Parent aliases retain their normal ownership checks.
+  Before replacement it journals, then renames the previous file to the canonical
   same-directory `<name>.shine.rollback` path; that path must be absent and unclaimed. The Action IR
   binds the previous App backup identity, prior mode and original/desired hashes but never either
   byte payload. Apply restores the prior mode on the replacement. Before the replacement receipt is
@@ -1062,7 +1067,12 @@ bugs. Check this list before changing the modules named in each entry.
   or create/replace a whole profile: execution and recovery both require an empty manifest, exact
   previous file/sentinel identities, canonical rollback paths and a reviewed profile step (ADR 0149).
 - **Managed Sys recovery is receipt-positive and domain-scoped.**
-  `sys-operation-journal.toml` precedes managed-file, split-DNS, or explicit profile-sentinel
+  `managed-file` is read only for historical receipts and recovery. Never derive new file
+  actions from an external declaration. Only receipt-bound removal may start a file
+  transaction. Preserve all historical rollback and cleanup variants (ADR 0237).
+  Migration observes every domain without using maintenance caches. Reject uncertain evidence,
+  changes since capture and any pending transaction for project or workspace edits.
+  `sys-operation-journal.toml` precedes legacy removal, split-DNS, or explicit profile-sentinel
   mutation and binds the exact previous and desired `SysRunEntry`. `shine sys recover [--yes]`
   regenerates its Plan under the operation lock. Before receipt commit it restores only exact
   prior file/DNS/sentinel state; after the desired receipt is durable it preserves desired state
@@ -1094,7 +1104,7 @@ bugs. Check this list before changing the modules named in each entry.
   Apply preview and execution report malformed manifests. Removal uses the recorded resource
   and privilege even if its preset changes mode or loses inputs. A bootstrap or profile selection
   with the same OS and item ID requires the old managed installation to be uninstalled first.
-  A change to the administrator requirement alone needs approval and updates only the receipt. A converged apply leaves it untouched.
+  Converged DNS settings require no write or elevation. File privileges come from the old receipt.
   A conflicting receipt or changed resource blocks all recovery mutation. Core transaction entries acquire the privileged-operation lock exactly once;
   split-DNS host mutation primitives run beneath that boundary and must not reacquire it. Profile
   active/base/new/merge composition and bootstrap execution do not
@@ -1107,30 +1117,25 @@ bugs. Check this list before changing the modules named in each entry.
 
 ## Shell profile editing
 
-- **Sys profile writers share one platform and shell check.** Init, nonempty bootstrap and
+- **Sys profile writers share one platform and shell check.** Refresh, integrating bootstrap and
   profile toggles that rebuild the profile require macOS/Zsh, Ubuntu or Arch/Bash or Zsh, or
   Windows/PowerShell. The requested composition shell must match the captured startup shell.
   Keep inventory, selection, empty batches and unrecorded disable outside this check.
 
-- **Login integrations are opt-in for macOS Zsh only.** Validate the OS and Zsh-only
-  declaration before selection. Bind the optional `~/.zprofile` loader and applicable login
-  phase files to review. Never attach a conflicted script. Last disable removes the exact
-  loader while preserving the dormant merge inputs and personal commands. A linked
-  `~/.zprofile` cannot establish that an active login integration has been detached. During
-  takeover, check the recorded owner's receipts. Missing prior state with retained login
-  sections blocks takeover. Final startup writes must stay within approved paths even
-  when an installer changes the available loaders.
-  Login recovery must preserve surrounding blank lines exactly
-  ([ADR 0233](../decisions/0233-macos-zsh-login-integrations.md)).
-
-- **Independent Sys initialization never manufactures software state.** `sys-init` observes the
-  complete run manifest, preserves the enabled set and reuses profile composition without
-  detection or receipt writes. External base needs `sys/profile/<os>` authorization even when
-  no item is enabled; every enabled integration retains its own check before publication.
-  Explicit init can switch the account profile to the reviewed configuration. Recovery and
-  implicit changes still check the recorded owner. Self-uninstall uses known program availability
-  to decide whether to detach exact startup blocks (ADR 0184).
-  Delivery remains non-transactional and cannot be recovered as a managed Sys action (ADR 0172).
+- **All Sys phases share the canonical runtime owner.** Claim before publication.
+  Never transfer ownership implicitly or infer detachment from disabled receipts.
+  Check every applicable loader including macOS Zsh login. Preserve personal lines.
+  Remove loaders before obsolete scripts, verify cleanup and release ownership last.
+  Pending journals and unverifiable links block removal ([ADR 0234](../decisions/0234-macos-login-profile-owner.md)).
+- **Only successful integrations trigger bootstrap publication.** Pure software
+  bypasses the account lock, startup paths and profile trust. Check effective
+  permissions and reviewed inputs again after installation. Save intent before
+  publishing any phase ([ADR 0235](../decisions/0235-login-bootstrap-receipt-order.md)).
+- **Refresh never installs software.** Require existing attachment for untargeted
+  update and upgrade. Explicit refresh can attach. Bind base and enabled code to
+  trust. Keep startup diffs inside owned blocks. Check live managed state before
+  filtering administrator changes, including prior privileges. Preserve skipped
+  receipts and report incomplete observations ([ADR 0236](../decisions/0236-sys-refresh-and-migration.md)).
 
 - **Literal encoding does not select shell semantics.** Shared POSIX and PowerShell encoders retain
   exact output bytes. Callers still own Fish escaping, path normalization, `$HOME` expansion,
@@ -1156,11 +1161,8 @@ bugs. Check this list before changing the modules named in each entry.
   content line-ending-agnostically via `install::eol_eq`/`normalize_eol`: a pure CRLF↔LF difference
   (e.g. a Windows editor
   re-saving an installed loader file or profile) reports **no update** and leaves the user's file
-  bytes untouched. Sys merges the composed snapshot with the normalized base and active bytes in memory.
-  Genuine content changes still write LF. The two sentinel *removal* styles above are unchanged —
-  only the comparison layer normalizes.
-  The pure-Rust merge uses `similar::Algorithm::RawMyers` to retain pre-3.2 edit boundaries;
-  display-oriented heuristics must not silently change ownership or conflict decisions.
+  bytes untouched. Sys replaces changed generated scripts directly. Only schema
+  migration consults legacy baselines and preserves uncertain originals.
 - **Paths under `$HOME` are written as `$HOME/...`**, not absolute, for portability.
   Only that generated HOME prefix may expand. Literal path components must quote or escape dollar signs,
   backticks, quotes and backslashes according to the selected shell in generated Shell PATH, source and function snippets.
@@ -1173,7 +1175,7 @@ bugs. Check this list before changing the modules named in each entry.
   `Documents/WindowsPowerShell/` profile files so pwsh and Windows PowerShell stay in sync.
 - **Sys profile composition is activation-additive, not selection-replacing.** A targeted item or
   named selection profile enables successful item integrations but never disables previously
-  enabled ones. Use `shine sys profile disable <ITEM>` to deactivate an item.
+  enabled ones. Use `shine sys disable <ITEM>` to deactivate an item.
   Shell-based list/selection filtering never replaces the complete manifest: composition and Plan
   binding retain unselected enabled integrations, rendering only those matching the target shell.
   Composition order is phase, explicit priority, manifest order, then integration order; failures
@@ -2075,7 +2077,7 @@ reinstall behavior and non-deduplicating `%APPEND%` are part of the documented c
   before stale-entry handling, shell filtering happens before link/template reconciliation, and
   a Sys selector can only narrow the recorded Managed items available on this OS. Both planning
   and execution check the record, independent of `profile_enabled` or a typed driver receipt.
-  Only explicit `sys apply <ITEM>` can select a new Managed item.
+  Only explicit `sys enable <ITEM>` can select a new Managed item.
 - **Preset selectors preserve literal identity.** Install, uninstall, upgrade and inspection must
   retain leading/trailing whitespace in category names rather than selecting a trimmed sibling.
   Reject entirely blank operands without rewriting nonblank ones. Keep existing canonical suffix

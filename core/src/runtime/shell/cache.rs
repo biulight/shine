@@ -252,7 +252,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 crate::install::hash_content(&bytes) == meta.content_hash,
                 "installed Shell metadata changed"
             );
-            toml::from_slice::<ShellCategoryToml>(&bytes)?.files
+            crate::runtime::metadata_diagnostic::parse::<ShellCategoryToml>(&bytes)?.files
         } else {
             None
         };

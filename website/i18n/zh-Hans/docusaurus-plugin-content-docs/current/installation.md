@@ -16,12 +16,12 @@ import TabItem from '@theme/TabItem';
 当前正在阅读 **Next（Shine 3.0）** 文档。
 
 - **最新稳定版（目前为 2.x）：** 直接运行下方默认的 macOS/Linux 或 Windows 安装脚本（不要设置 `SHINE_VERSION`），并将右上角文档版本切换为对应稳定版。
-- **Shine 3.0 候选发布版（`v3.0.0-rc.1`）：** 先在 [GitHub Releases](https://github.com/biulight/shine/releases) 确认已发布 `v3.0.0-rc.1` 及安装脚本，再使用对应平台的**指定版本**选项卡安装。
+- **Shine 3.0 候选发布版（RC.2）：** 先在 [GitHub Releases](https://github.com/biulight/shine/releases) 确认 `v3.0.0-rc.2` 和安装脚本均已发布，再使用对应平台的**指定版本**选项卡。稳定版更新会跳过候选版，从 RC.1 升级也需指定版本。
 - **滚动预览版：** 参见[安装预览版](#安装-preview)（可能每天更新）。
 
-如果正在从 2.x 升级，安装 3.0 前请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。
-打开新终端，使用对应平台的**指定版本**选项卡安装；迁移前运行 `shine --version`，
-确认版本号恰好是 `3.0.0-rc.1`。若不一致，请检查当前终端通过 `PATH` 找到的是哪个程序。
+从 2.x 升级时，请先[完整备份](./guides/upgrading.md#upgrade-to-shine-3)。在 macOS 上更新外部预设前，
+请先阅读 [Zsh 升级步骤](./guides/upgrading.md#macos-zsh-login)。安装后打开新终端，运行
+`shine --version`，确认版本号为 `3.0.0-rc.2` 再迁移。若不一致，请检查当前终端通过 `PATH` 找到的是哪个程序。
 
 ## macOS 与 Linux
 
@@ -54,8 +54,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="指定版本">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
-  SHINE_VERSION=3.0.0-rc.1 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.2/install.sh &&
+  SHINE_VERSION=3.0.0-rc.2 sh install.sh
 ```
 
 </TabItem>
@@ -87,8 +87,8 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 
 ```powershell
 & {
-    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
-    $env:SHINE_VERSION = "3.0.0-rc.1"
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.2/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.2"
     .\install.ps1
 }
 ```
@@ -186,6 +186,7 @@ Shine 将目标路径记录在所选用户配置的 `config.toml` 中。从任�
 程序副本会保留。Shine 会保留个人配置、任务、外部预设、加密身份，以及通过系统初始化（bootstrap）安装的软件。
 
 运行 `shine self uninstall` 并确认卸载。如需跳过确认，可加 `--yes`。
+卸载最后一份已知程序时，Shine 也会解除当前运行时可核实的 Sys 集成。
 清理完成后，按 Shine 的提示处理剩余的可执行文件或启动项。
 
 如果预览提示需要手动移除受保护或正在运行的程序，或清理中断，请参阅[卸载 Shine 无法完成](./troubleshooting.md#uninstall-blocked)。

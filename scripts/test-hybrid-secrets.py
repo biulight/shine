@@ -88,7 +88,7 @@ printf '%s' "$input"
         tool.write_text(script)
         tool.chmod(0o700)
     base_config = (
-        'schema_version = 2\nlast_cleared_schema_version = 2\nhybrid_decrypt_backend = "age"\nage_identity = '
+        'schema_version = 3\nlast_cleared_schema_version = 3\nhybrid_decrypt_backend = "age"\nage_identity = '
         + json.dumps(str(identity))
         + "\n"
     )
@@ -148,7 +148,7 @@ printf '%s' "$input"
         policy()
         source.write_text(original)
         result = seal(False, CASE=mode)
-        assert b"current file" in result.stderr and b"not updated" in result.stderr
+        assert b"current file" in result.stderr and b"not confirmed" in result.stderr
         if mode == "edit-source":
             assert source.read_text() == "# external source edit\n"
         elif mode == "remove-source":

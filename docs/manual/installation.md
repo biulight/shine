@@ -17,13 +17,14 @@ before replacing the program.
 You are viewing the **Next (Shine 3.0)** documentation.
 
 - **Latest stable release (currently 2.x):** run the default macOS/Linux or Windows installer below (with `SHINE_VERSION` unset), and switch the top-right version selector to match your installed release.
-- **Shine 3.0 release candidate (`v3.0.0-rc.1`):** first verify `v3.0.0-rc.1` and its installers are published on [GitHub Releases](https://github.com/biulight/shine/releases), then use the **Specific version** tab for your platform.
+- **Shine 3.0 release candidate (RC.2):** use the **Specific version** tab only after [GitHub Releases](https://github.com/biulight/shine/releases) lists `v3.0.0-rc.2` and its installers. The stable updater skips release candidates, including upgrades from RC.1.
 - **Rolling preview:** see [Install preview](#install-preview) (changes frequently).
 
-If you are upgrading from 2.x, [back up the complete installation](./guides/upgrading.md#upgrade-to-shine-3)
-before installing 3.0. Open a fresh terminal, install with the **Specific version** tab, and confirm
-`shine --version` prints exactly `3.0.0-rc.1` before migrating. If it differs, check which executable
-your shell finds on `PATH`.
+Before installing RC.2, [back up your 2.x installation](./guides/upgrading.md#upgrade-to-shine-3)
+if applicable. On macOS, check the [Zsh upgrade steps](./guides/upgrading.md#macos-zsh-login)
+before updating external presets. After installation, open a fresh terminal and run
+`shine --version`. The version must be `3.0.0-rc.2` before you migrate. If it differs,
+check which executable your shell finds on `PATH`.
 
 ## macOS and Linux
 
@@ -56,8 +57,8 @@ SHINE_INSTALL_DIR="$HOME/bin" sh install.sh
 <TabItem value="version" label="Specific version">
 
 ```bash
-curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.sh &&
-  SHINE_VERSION=3.0.0-rc.1 sh install.sh
+curl -fsSLo install.sh https://github.com/biulight/shine/releases/download/v3.0.0-rc.2/install.sh &&
+  SHINE_VERSION=3.0.0-rc.2 sh install.sh
 ```
 
 </TabItem>
@@ -89,8 +90,8 @@ $env:SHINE_INSTALL_DIR = "$env:USERPROFILE\bin"
 
 ```powershell
 & {
-    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
-    $env:SHINE_VERSION = "3.0.0-rc.1"
+    Invoke-WebRequest https://github.com/biulight/shine/releases/download/v3.0.0-rc.2/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+    $env:SHINE_VERSION = "3.0.0-rc.2"
     .\install.ps1
 }
 ```
@@ -199,6 +200,7 @@ review what will be removed and which copies of Shine will remain. Shine keeps y
 configuration, tasks, external presets, encryption identities, and software installed by bootstrap.
 
 Run `shine self uninstall` to confirm interactively, or add `--yes` to skip confirmation.
+When removing the last known program, Shine also detaches this runtime's verified Sys integration.
 After cleanup, follow Shine’s instructions for any remaining executable or startup entries.
 
 If the preview asks you to remove a protected or running program, or cleanup stops, see

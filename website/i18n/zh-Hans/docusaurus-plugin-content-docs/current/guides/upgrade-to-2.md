@@ -66,9 +66,9 @@ Shell 的 live 模式必须使用这种授权。详见[自定义预设](./custom
 `shine upgrade` 不再隐式改变 Sys profile 的启用状态，请显式管理：
 
 ```bash
-shine sys status
-shine sys profile enable <ITEM>
-shine sys profile disable <ITEM>
+shine sys list
+shine sys enable <ITEM>
+shine sys disable <ITEM>
 ```
 
 先预览旧状态和加密配置的迁移，再确认执行：

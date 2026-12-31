@@ -72,7 +72,6 @@ async fn builtin_bootstrap_shell_selection_preserves_platform_profiles() {
                         interactive: false,
                         sys_shell: shell.into(),
                         dry_run: true,
-                        force_profile: false,
                     },
                     &mut NoBootstrapInteraction,
                     &mut NullObserver,
@@ -707,7 +706,6 @@ async fn built_in_sys_bootstrap_plan_is_ready_for_each_platform() {
                 os_id: os_id.to_string(),
                 item_ids: vec!["rust".to_string(), "yazi".to_string()],
                 sys_shell: shell.to_string(),
-                force_profile: false,
                 input_versions: PlanningInputVersions::default(),
             })
             .await
@@ -724,7 +722,6 @@ fn item_request(os_id: &str, item: &str, shell: &str) -> SysBootstrapPlanRequest
         os_id: os_id.into(),
         item_ids: vec![item.into()],
         sys_shell: shell.into(),
-        force_profile: false,
         input_versions: Default::default(),
     }
 }
@@ -885,6 +882,10 @@ async fn installed_rust_bootstrap_delivers_cargo_path_on_each_platform() {
                 .context()
                 .home_dir
                 .join(format!(".shine/profile/{os_id}-sys.pre.{ext}"));
+            if os_id != "ubuntu" {
+                assert!(runtime.host().metadata(&path).await.is_err());
+                continue;
+            }
             let profile = String::from_utf8(runtime.host().read(&path).await.unwrap()).unwrap();
             assert!(
                 profile.contains(".cargo/bin") || profile.contains(r".cargo\bin"),
@@ -919,7 +920,7 @@ async fn installed_rust_bootstrap_delivers_cargo_path_on_each_platform() {
             );
         }
         #[cfg(unix)]
-        if platform != RuntimePlatform::Windows {
+        if os_id == "ubuntu" {
             check_rust_profile_commands(shell, &previous.unwrap());
         }
     }
@@ -1341,7 +1342,6 @@ async fn macos_homebrew_bootstrap_initializes_login_and_standalone_zsh_once() {
         ".zshrc",
         ".shine/profile/macos-sys.login.sh",
         ".shine/profile/macos-sys.pre.sh",
-        ".shine/profile/macos-sys.post.sh",
     ] {
         let text = String::from_utf8(rt.host().read(&home.join(name)).await.unwrap()).unwrap();
         let isolated = text

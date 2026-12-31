@@ -73,9 +73,9 @@ inputs, without inheriting undeclared environment values. Follow
 `shine upgrade` no longer changes Sys profile activation as a side effect. Manage it explicitly:
 
 ```bash
-shine sys status
-shine sys profile enable <ITEM>
-shine sys profile disable <ITEM>
+shine sys list
+shine sys enable <ITEM>
+shine sys disable <ITEM>
 ```
 
 Preview legacy state and encryption-configuration migration before applying it:

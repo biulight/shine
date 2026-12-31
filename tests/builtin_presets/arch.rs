@@ -38,7 +38,6 @@ fn bootstrap_request(os: &str, shell: &str, item_ids: Vec<String>) -> SysBootstr
         os_id: os.into(),
         sys_shell: shell.into(),
         item_ids,
-        force_profile: false,
         input_versions: Default::default(),
     }
 }
@@ -75,10 +74,6 @@ async fn arch_plan_binds_both_startup_files_and_rejects_stale_approval() {
             ".zshrc",
             ".shine/profile/arch-sys.pre.sh",
             ".shine/profile/arch-sys.post.sh",
-            ".shine/profile/arch-sys.pre.base.sh",
-            ".shine/profile/arch-sys.post.base.sh",
-            ".shine/profile/arch-sys.pre.new.sh",
-            ".shine/profile/arch-sys.post.merge.sh",
         ] {
             let runtime = linux_memory_runtime(|context| {
                 context.shell = shell;
@@ -435,57 +430,15 @@ async fn bootstrap_approval_binds_unselected_enabled_profile_items() {
 }
 
 #[tokio::test]
-async fn sys_profile_plan_covers_pending_artifact_removal() {
-    use shine_core::plan::{FilesystemAccessV1, PermissionV1};
+async fn generated_scripts_never_require_conflict_file_or_backup_permissions() {
+    use shine_core::plan::PermissionV1;
     for os in ["arch", "ubuntu"] {
-        let runtime = linux_memory_runtime(|context| {
-            context.shine_dir = context.home_dir.join(".shine");
-        });
+        let runtime = linux_memory_runtime(|ctx| ctx.shine_dir = ctx.home_dir.join(".shine"));
         let plan = runtime
             .plan_sys_bootstrap(bootstrap_request(os, "bash", vec!["fzf".into()]))
             .await
             .unwrap();
-        for phase in ["pre", "post"] {
-            for suffix in ["new", "merge"] {
-                assert!(
-                    plan.permissions
-                        .required
-                        .contains(&PermissionV1::Filesystem {
-                            access: FilesystemAccessV1::Remove,
-                            path: format!("shine:profile/{os}-sys.{phase}.{suffix}.sh")
-                        }),
-                    "{os}: cleanup needs removal permission"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn force_profile_plan_covers_backup_directory_only_when_requested() {
-    use shine_core::plan::{FilesystemAccessV1, PermissionV1};
-    for os in ["arch", "ubuntu"] {
-        let runtime = linux_memory_runtime(|context| {
-            context.shine_dir = context.home_dir.join(".shine");
-        });
-        for force_profile in [false, true] {
-            let plan = runtime
-                .plan_sys_bootstrap(SysBootstrapPlanRequest {
-                    force_profile,
-                    ..bootstrap_request(os, "bash", vec!["fzf".into()])
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                plan.permissions
-                    .required
-                    .contains(&PermissionV1::Filesystem {
-                        access: FilesystemAccessV1::Write,
-                        path: "shine:profile".into()
-                    }),
-                force_profile
-            );
-        }
+        assert!(!plan.permissions.required.iter().any(|p|matches!(p,PermissionV1::Filesystem{path,..} if path=="shine:profile" || path.contains(".new.")||path.contains(".merge.")||path.contains(".base."))));
     }
 }
 

@@ -381,8 +381,7 @@ impl EnvWritePlan {
             .map_err(super::config_parse_error)
             .context("parsing env write target")?;
         if self.kind == EnvLayerKind::GlobalConfig && self.target.contents.is_none() {
-            doc["schema_version"] =
-                toml_edit::value(i64::from(super::CURRENT_RUNTIME_SCHEMA_VERSION));
+            doc["schema_version"] = toml_edit::value(i64::from(config.schema_version));
         }
         let table = if self.kind.is_config() {
             if !doc.contains_key("env") {

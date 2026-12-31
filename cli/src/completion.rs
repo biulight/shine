@@ -163,24 +163,12 @@ fn command_with_workspace(workspace: Option<PathBuf>) -> clap::Command {
                 cmd.mut_arg("items", |arg| arg.add(sys_init.clone()))
                     .mut_arg("exact_items", |arg| arg.add(sys_init.clone()))
             })
-            .mut_subcommand("profile", |cmd| {
-                cmd.mut_subcommand("enable", |cmd| {
-                    cmd.mut_arg("item", |arg| arg.add(sys_candidates(SysCandidates::Enable)))
-                })
-                .mut_subcommand("disable", |cmd| {
-                    cmd.mut_arg("item", |arg| {
-                        arg.add(sys_candidates(SysCandidates::Disable))
-                    })
-                })
+            .mut_subcommand("enable", |cmd| {
+                cmd.mut_arg("item", |arg| arg.add(sys_candidates(SysCandidates::Enable)))
             })
-            .mut_subcommand("apply", |cmd| {
+            .mut_subcommand("disable", |cmd| {
                 cmd.mut_arg("item", |arg| {
-                    arg.add(sys_candidates(SysCandidates::Managed))
-                })
-            })
-            .mut_subcommand("uninstall", |cmd| {
-                cmd.mut_arg("item", |arg| {
-                    arg.add(sys_candidates(SysCandidates::Uninstall))
+                    arg.add(sys_candidates(SysCandidates::Disable))
                 })
             })
         })
@@ -527,9 +515,7 @@ enum SysCandidates {
     Init,
     Enable,
     Disable,
-    Managed,
     Upgrade,
-    Uninstall,
 }
 
 fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
@@ -538,63 +524,63 @@ fn sys_item_names(kind: SysCandidates) -> BTreeSet<String> {
     };
     let mut names = BTreeSet::new();
     let mut managed_records = BTreeSet::new();
-    if matches!(
-        kind,
-        SysCandidates::Disable | SysCandidates::Upgrade | SysCandidates::Uninstall
-    ) {
+    let mut retired = BTreeSet::new();
+    {
         use shine_core::runtime::{SYS_MANIFEST_FILE, SysRunManifest};
         let config = crate::config::Config::for_user_registry();
         if let Some(content) = receipt_contents(&config.shine_dir().join(SYS_MANIFEST_FILE))
             && let Ok(manifest) = SysRunManifest::parse(content.as_bytes())
         {
             for entry in manifest.entries.into_iter().filter(|e| e.os_id == os) {
-                if entry.managed {
+                if entry.legacy_file().is_some() {
+                    if matches!(kind, SysCandidates::Disable | SysCandidates::All) {
+                        names.insert(entry.item_id.clone());
+                    }
+                    retired.insert(entry.item_id);
+                } else if entry.managed {
                     managed_records.insert(entry.item_id);
-                } else if matches!(kind, SysCandidates::Disable) {
+                } else if matches!(kind, SysCandidates::Disable | SysCandidates::All) {
                     names.insert(entry.item_id);
                 }
             }
         }
-        if matches!(kind, SysCandidates::Uninstall) {
-            return managed_records;
+        if matches!(kind, SysCandidates::Disable | SysCandidates::All) {
+            names.extend(managed_records.iter().cloned());
         }
     }
     let Some(paths) = runtime_paths() else {
         return names;
     };
-    let manifest = crate::presets::read_completion_asset_bytes(
-        &format!("sys/{os}/shine.toml"),
+    let manifest = crate::presets::sys_catalog_entry(
+        &os,
         paths
             .preset_root
             .is_external()
             .then_some(paths.presets_dir.as_path()),
         paths.presets_overlay_dir.as_deref(),
     )
-    .and_then(|bytes| {
-        shine_core::runtime::parse_sys_manifest(std::str::from_utf8(&bytes).ok()?).ok()
-    });
+    .map(|p| p.manifest);
     if let Some(manifest) = manifest {
         names.extend(
             manifest
                 .items
                 .into_iter()
+                .filter(|item| !retired.contains(&item.id))
                 .filter(|item| match kind {
                     SysCandidates::All => true,
                     SysCandidates::Init => item.mode == SysItemMode::Init,
-                    SysCandidates::Enable | SysCandidates::Disable => {
+                    SysCandidates::Enable => {
+                        item.mode == SysItemMode::Managed || !item.shell.is_empty()
+                    }
+                    SysCandidates::Disable => {
                         item.mode == SysItemMode::Init && !item.shell.is_empty()
                     }
-                    SysCandidates::Managed => item.mode == SysItemMode::Managed,
                     SysCandidates::Upgrade => {
                         item.mode == SysItemMode::Managed && managed_records.contains(&item.id)
                     }
-                    SysCandidates::Uninstall => false,
                 })
                 .map(|item| item.id),
         );
-    }
-    if matches!(kind, SysCandidates::Disable) {
-        names.retain(|id| !managed_records.contains(id));
     }
     names
 }
@@ -775,7 +761,7 @@ mod tests {
     fn write_managed_sys_manifest(root: &Path, os: &str, id: &str) {
         let dir = root.join("sys").join(os);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("shine.toml"), format!("version=2\n[[items]]\nid='{id}'\nlabel='{id}'\nmode='managed'\ndriver='managed-file'\n[items.config]\nsource='data'\ntarget='~/data'\n")).unwrap();
+        std::fs::write(dir.join("shine.toml"), format!("version=2\n[[items]]\nid='{id}'\nlabel='{id}'\nmode='managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n")).unwrap();
     }
 
     #[test]
@@ -815,7 +801,7 @@ mod tests {
         assert!(shell_info.contains("custom-tool"));
         assert!(shell_info.contains("custom-shell/custom-tool"));
         assert!(complete_values(&["shine", "run", ""]).contains("ship"));
-        let sys_apply = complete_values(&["shine", "sys", "apply", ""]);
+        let sys_apply = complete_values(&["shine", "sys", "enable", ""]);
         assert!(sys_apply.contains("custom-sys"));
         assert!(!sys_apply.contains("split-dns"));
         assert!(
@@ -877,7 +863,7 @@ mod tests {
                 vec!["base", "extra"],
             ),
             (vec!["shine", "app", "refresh", ""], vec!["base", "extra"]),
-            (vec!["shine", "sys", "apply", ""], vec!["extra-item"]),
+            (vec!["shine", "sys", "enable", ""], vec!["extra-item"]),
         ] {
             let values = complete_values(&args);
             for value in expected {

@@ -29,9 +29,9 @@ Each shell integration selects at least one supported shell and exactly one of
 relative, remain inside the category, and must be valid UTF-8. Validation reads
 but never executes fragments or scripts.
 
-Managed items use `mode = "managed"` and a supported driver; they do not declare
-bootstrap detect/install/shell fields. A `managed-file` driver requires an
-in-category `config.source` and an absolute destination after expansion.
+Use `mode = "managed"` with `driver = "split-dns"` for private DNS. Declare
+`config.domain_env` and `config.servers_env` in `required_env`. Keep bootstrap
+fields out of managed items. Use an App category for file delivery.
 
 Capability statements do not grant trust; external or overlay scripts and executable profile
 content remain blocked until the user grants the current canonical target-scoped complete OS snapshot.

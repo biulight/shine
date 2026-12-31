@@ -74,22 +74,9 @@ fn preview_pacman_preparation(
     }
 }
 
-pub(in crate::sys) fn print_available_item(item: &SysItem) {
-    let kind = item_mode_name(item.mode);
-    println!(
-        "    {:<18} {:<9} {}",
-        item.id,
-        format!("[{kind}]"),
-        colors::bold(&escape_controls(&item.label))
-    );
-    if !item.description.is_empty() {
-        println!("      {}", colors::dim(&escape_controls(&item.description)));
-    }
-}
-
 pub(in crate::sys) fn item_mode_name(mode: SysItemMode) -> &'static str {
     match mode {
-        SysItemMode::Init => "init",
+        SysItemMode::Init => "software",
         SysItemMode::Managed => "managed",
     }
 }
@@ -111,7 +98,7 @@ pub(in crate::sys) async fn print_dry_run(
     previews: &[String],
     plan: Option<&shine_core::plan::PlanV1>,
 ) -> Result<()> {
-    println!("{}", colors::dim("[dry-run] System init preview"));
+    println!("{}", colors::dim("[dry-run] System bootstrap preview"));
     println!("  OS: {os_id}");
     println!("  Shell: {sys_shell}");
     print_shell_mismatch(loaded, selection, sys_shell);
@@ -156,6 +143,7 @@ pub(in crate::sys) async fn print_dry_run(
         .flat_map(|item| {
             item.shell
                 .iter()
+                .filter(|integration| integration.shells.iter().any(|s| s.as_str() == sys_shell))
                 .map(move |integration| (item, integration))
         })
         .collect::<Vec<_>>();
@@ -180,7 +168,7 @@ pub(in crate::sys) async fn print_dry_run(
                 item.id,
                 integration.phase.as_str(),
                 integration.shells,
-                action
+                escape_controls(&action)
             );
         }
     }

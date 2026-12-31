@@ -1,7 +1,7 @@
 //! Read-only App observations and pure status projection, separate from explicit generator execution.
 use super::assessment::StaticAssessmentMode;
 use super::*;
-use crate::runtime::{AppInstallBlocker, ManualGeneratorGuidance as Guide};
+use crate::runtime::{AppInstallBlocker, FileKind, FileMetadata, ManualGeneratorGuidance as Guide};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AppInspectionMode {
@@ -10,6 +10,25 @@ enum AppInspectionMode {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    async fn app_destination_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
+        match self.host.metadata(path).await {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error.into_anyhow("observing App destination")),
+        }
+    }
+
+    pub(in crate::runtime) async fn copy_destination_metadata(
+        &self,
+        path: &Path,
+    ) -> Result<Option<FileMetadata>> {
+        let metadata = self.app_destination_metadata(path).await?;
+        if metadata.as_ref().is_some_and(|m| m.kind != FileKind::File) {
+            bail!("App copy blocked. The destination must be a regular file.");
+        }
+        Ok(metadata)
+    }
+
     pub(crate) async fn inspect_apps_read_only(
         &self,
         selected: &[String],
@@ -93,14 +112,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let entry = manifest.find_by_source(&source);
             let relocating = entry.is_some_and(|entry| entry.destination != assessment.destination);
             let manual = assessment.file.generator.as_ref().is_some_and(|g| !g.auto);
-            let exists = relocating
-                && match self.host.metadata(&assessment.destination).await {
-                    Ok(_) => true,
-                    Err(error) if error.is_not_found() => false,
-                    Err(error) => {
-                        return Err(error.into_anyhow("observing App relocation destination"));
-                    }
-                };
+            let kind = if relocating || (entry.is_some() && assessment.file.is_static_copy()) {
+                self.app_destination_metadata(&assessment.destination)
+                    .await?
+                    .map(|m| m.kind)
+            } else {
+                None
+            };
+            let non_regular = !relocating && kind.is_some_and(|kind| kind != FileKind::File);
             let occupied = if let Some(entry) = entry.filter(|_| manual && !relocating) {
                 !refresh_selection::refresh_receipt_matches(
                     manifest,
@@ -108,13 +127,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     &assessment.destination,
                 )
             } else {
-                super::super::app_change::occupied_relocation(
-                    entry,
-                    &assessment.destination,
-                    exists,
-                ) || manifest
-                    .reserved_destination(&assessment.destination)
-                    .is_some()
+                non_regular
+                    || super::super::app_change::occupied_relocation(
+                        entry,
+                        &assessment.destination,
+                        kind.is_some(),
+                    )
+                    || manifest
+                        .reserved_destination(&assessment.destination)
+                        .is_some()
                     || manifest
                         .find_by_dest(&assessment.destination)
                         .is_some_and(|entry| !entry.matches_source(&source))
@@ -172,6 +193,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &installed_categories,
                 mode,
             )?;
+            if non_regular {
+                inspection.assessment_diagnostic = Some("app_copy_destination_not_regular");
+            }
             if inspection.manual == Some(Guide::Refresh)
                 && let Some(code) = refresh_blocker
             {

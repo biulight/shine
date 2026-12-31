@@ -31,14 +31,15 @@ cleanup can fail; check for leftovers after an interruption.
 
 ## Try what is already included
 
-- Install `shell/proxy` to get `setproxy` and `usetproxy` as regular commands.
+- Try the built-in `shell/utils` commands without configuring an external service.
 - Browse ready-made configuration for tools such as Starship, Git, Vim, and Ghostty.
 - Use the guided Surge and Clash Verge Rev workflows when you need their application-specific setup.
 
 ```bash
 shine list --available
-shine install shell/proxy
-shine info shell/proxy
+shine info shell/utils
+shine install shell/utils
+shine list
 ```
 
 Follow the [quick start](https://biulight.github.io/shine/quick-start) for the complete first run.

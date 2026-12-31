@@ -2,17 +2,41 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct ReviewedSysFiles {
+pub(in crate::runtime) struct ReviewedSysFiles {
     paths: std::collections::BTreeMap<PathBuf, FileState>,
     dns: Vec<(SplitDnsRequest, Option<u64>)>,
 }
 
 impl ReviewedSysFiles {
+    /// Use one observation for both the Plan digest and the eventual removal action.
+    pub(in crate::runtime) async fn capture_regular(
+        &mut self,
+        host: &impl FileSystemObservationHost,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+        let observed = observe_file(host, path).await?;
+        self.paths.insert(path.to_owned(), observed.identity());
+        match observed {
+            ObservedFile::Missing => Ok(None),
+            ObservedFile::Regular(bytes, mode) => Ok(Some((bytes, mode))),
+            ObservedFile::Other => {
+                bail!("Expected a regular managed Sys file, refusing links or special files")
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn regular(&self, path: &Path) -> Result<(u64, Option<u32>)> {
+        match self.paths.get(path) {
+            Some(FileState::Regular(hash, mode)) => Ok((*hash, *mode)),
+            _ => bail!("Missing reviewed Sys file. Review removal again."),
+        }
+    }
+
     pub(super) fn present(&self, path: &Path) -> bool {
         matches!(self.paths.get(path), Some(FileState::Regular(..)))
     }
 
-    pub(super) async fn recheck(
+    pub(in crate::runtime) async fn recheck(
         &self,
         host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
     ) -> Result<()> {

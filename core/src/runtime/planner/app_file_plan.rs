@@ -224,7 +224,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let direct = manifest.find_by_dest(&destination);
         let entry = manifest.find_by_source(&source);
 
-        capture_path_state(
+        let kind = capture_path_state(
             self.host(),
             state,
             format!("resource:{source}"),
@@ -253,19 +253,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .await?;
         }
 
-        let destination_exists = path_exists(self.host(), &destination).await?;
+        let destination_exists = kind.is_some();
+        if file.is_static_copy()
+            && entry.is_some_and(|entry| entry.destination == destination)
+            && kind.is_some_and(|kind| kind != FileKind::File)
+        {
+            return Ok(AppFileAssessment::Stop {
+                action: PlanActionV1::Blocked,
+                diagnostic: "app_copy_destination_not_regular",
+            });
+        }
         let backup_action_candidate = request.operation == LifecycleOperation::Install
             && entry.is_none()
             && direct.is_none()
             && destination_exists
             && file.install_strategy == crate::install::AppInstallStrategy::Copy;
         let backup = if backup_action_candidate {
-            let metadata = self
-                .host()
-                .metadata(&destination)
-                .await
-                .map_err(|error| error.into_anyhow("observing backup-aware App destination"))?;
-            if metadata.kind != FileKind::File {
+            if kind != Some(FileKind::File) {
                 return Ok(AppFileAssessment::Stop {
                     action: PlanActionV1::Blocked,
                     diagnostic: "app_backup_source_not_regular",

@@ -87,8 +87,7 @@ the target ran but does not own third-party package uninstall or version rollbac
 | Ubuntu | APT/Homebrew package items | opaque typed provider invocation | provider dependent | embedded | package uninstall/rollback unsupported |
 | Windows | WinGet package items | opaque typed provider invocation | provider/elevation dependent | embedded | package uninstall/rollback unsupported |
 | all supported platforms | `split-dns` | typed managed system action | administrator | embedded | journaled exact-state create/update/remove with receipt-gated recovery |
-| all supported platforms | other `mode = "managed"` resources | typed managed-file action | item dependent | embedded | journaled create/update/relocate/remove with fingerprint and receipt recovery |
-| all supported platforms | explicit `sys profile enable/disable` shell sentinels | typed owned-subset profile action | item dependent | embedded | journaled sentinel recovery preserves unrelated current content |
+| all supported platforms | explicit `sys enable/disable` shell sentinels | typed owned-subset profile action | item dependent | embedded | journaled sentinel recovery preserves unrelated current content |
 | all supported platforms | generated active/base/new/merge profile files and bootstrap profile composition | typed composition plus three-way merge | item dependent | embedded | explicitly non-transactional; conflict/force behavior is reviewed before execution |
 
 ## Phase 4 migration order

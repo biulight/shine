@@ -102,7 +102,6 @@ fn bash_request(item_ids: Vec<String>) -> SysBootstrapPlanRequest {
         os_id: "ubuntu".into(),
         item_ids,
         sys_shell: "bash".into(),
-        force_profile: false,
         input_versions: Default::default(),
     }
 }
@@ -145,18 +144,17 @@ async fn automatic_selection_matches_declared_shells_and_preserves_order_and_sou
                         interactive: false,
                         sys_shell: <&str>::from(shell).into(),
                         dry_run: true,
-                        force_profile: false,
                     },
                     &mut interaction,
                     &mut NullObserver,
                 )
                 .await;
-            if !matches!(shell, ShellType::Bash | ShellType::Zsh) {
-                let error = report.unwrap_err();
+            if shell == ShellType::PowerShell {
                 assert!(
-                    error
+                    report
+                        .unwrap_err()
                         .to_string()
-                        .contains(&format!("ubuntu/{}", <&str>::from(shell)))
+                        .contains("ubuntu/powershell")
                 );
             } else {
                 let report = report.unwrap();
@@ -353,22 +351,18 @@ async fn filtered_approved_bootstrap_preserves_unselected_enabled_integrations_a
     assert_eq!(report.selection.item_ids, ["plain"]);
     assert_eq!(report.loaded.manifest.items.len(), 4);
     assert_eq!(report.outcomes[0].status, SysItemStatus::AlreadyInstalled);
-    let post = String::from_utf8(
+    assert!(
         runtime
             .host()
-            .read(
+            .metadata(
                 &runtime
                     .context()
                     .home_dir
-                    .join(".shine/profile/ubuntu-sys.post.sh"),
+                    .join(".shine/profile/ubuntu-sys.post.sh")
             )
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(post.contains("shared/bin"), "{post}");
-    assert!(!post.contains("zsh-only/bin"), "{post}");
-    assert!(post.contains("missing-command"), "{post}");
+            .is_err()
+    );
     let after = SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
         .await
         .unwrap();

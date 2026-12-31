@@ -185,15 +185,11 @@ mod tests {
             receipts: vec![],
         };
         assert!(
-            super::super::preflight_sys_action(&host, &kind, None)
+            super::super::preflight_sys_action(&host, &kind)
                 .await
                 .is_err()
         );
-        assert!(
-            super::super::apply_sys_action(&host, &kind, None)
-                .await
-                .is_err()
-        );
+        assert!(super::super::apply_sys_action(&host, &kind).await.is_err());
         assert!(
             super::super::recovery_file_changes(
                 &kind,

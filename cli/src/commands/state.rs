@@ -10,6 +10,9 @@ pub enum StateCommands {
 
 #[derive(Args, Debug)]
 pub struct StateMigrateCommand {
+    /// Approve the displayed Sys migration plan without granting code trust
+    #[arg(long, conflicts_with = "dry_run")]
+    pub yes: bool,
     /// Workspace definition to migrate (defaults to the nearest shine.workspace.toml)
     #[arg(long, value_name = "FILE")]
     pub workspace: Option<std::path::PathBuf>,

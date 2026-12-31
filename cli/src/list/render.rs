@@ -3,7 +3,7 @@ use super::*;
 use crate::generator_review::{GeneratorView, file_unit, generator_failed, print_generator_review};
 use crate::status::refresh_command_hint;
 use query::{InventoryInputs, StatusInputs, UpdateInputs};
-use shine_core::frontend::{InspectionStateV1, SysInspection};
+use shine_core::frontend::InspectionStateV1;
 use shine_core::runtime::AppFileInspection;
 
 fn print_app_analysis<'a>(files: impl IntoIterator<Item = &'a AppFileInspection>, detailed: bool) {
@@ -43,19 +43,37 @@ fn print_generator_notice(attention: &GeneratorAttention, run_generators: bool) 
     }
 }
 
-fn print_app_notices(files: &[AppFileInspection]) {
+fn blocked_app_categories(files: &[AppFileInspection]) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter(|file| file.status == FileStatus::DestinationConflict)
+        .map(|file| file.category.name.clone())
+        .collect()
+}
+
+fn print_app_notices(files: &[AppFileInspection], compact: bool) {
     for file in files {
         // Refresh commands are already grouped with the other actionable updates.
-        if shine_core::frontend::app_update_operation(file)
-            == Some(shine_core::frontend::InspectionOperationV1::Refresh)
-        {
+        let operation = shine_core::frontend::app_update_operation(file);
+        if operation == Some(shine_core::frontend::InspectionOperationV1::Refresh) {
             continue;
         }
-        if let Some(hint) = crate::status::manual_generator_hint(file).or_else(|| {
-            file.secret
-                .and_then(crate::status::secret_file_notice)
-                .map(str::to_owned)
-        }) {
+        if let Some(hint) = crate::status::manual_generator_hint(file)
+            .or_else(|| {
+                (file.status == FileStatus::DestinationConflict).then(|| {
+                    crate::status::app_destination_conflict(file.assessment_diagnostic).to_owned()
+                })
+            })
+            .or_else(|| {
+                file.secret
+                    .and_then(crate::status::secret_file_notice)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                (file.status == FileStatus::Missing && (compact || operation.is_none()))
+                    .then(|| "destination missing".to_owned())
+            })
+        {
             let target = format!(
                 "app/{}/{}",
                 file.category.name,
@@ -105,16 +123,6 @@ fn print_skipped_app_relocations<'a>(files: impl Iterator<Item = &'a AppFileInsp
     }
 }
 
-const MISSING_SYS_PRESET: &str = "preset missing; recorded entry preserved";
-
-fn sys_item_states(sys: &SysInspection) -> BTreeMap<&str, InspectionStateV1> {
-    sys.report
-        .items
-        .iter()
-        .filter_map(|item| Some((item.target.strip_prefix("sys/")?, item.state)))
-        .collect()
-}
-
 fn print_shell_attention(rows: &[&ShellRow]) {
     let lines = shell_attention_lines(rows);
     if lines.is_empty() {
@@ -130,13 +138,13 @@ fn print_shell_attention(rows: &[&ShellRow]) {
 fn print_action_hints(
     upgrade_targets: &[String],
     refresh_commands: &[String],
-    has_blocked_app: bool,
+    targeted_only: bool,
 ) {
     if upgrade_targets.is_empty() && refresh_commands.is_empty() {
         return;
     }
     println!();
-    if has_blocked_app {
+    if targeted_only {
         for target in upgrade_targets {
             println!(
                 "{}",
@@ -176,6 +184,26 @@ fn print_app_update_detail(row: &AppRow) {
         destination,
         colors::status_label(row.status_text, "↑"),
     );
+}
+
+fn print_sys_updates(rows: &[shine_core::runtime::SysUpdateRow], verbose: bool) {
+    for row in rows {
+        let hint = if verbose {
+            format!(
+                "  {}",
+                colors::dim(&update_hint_text(&[format!("sys/{}", row.item_id)]))
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "  {}  {}  {}  {}{hint}",
+            colors::symbol("↑"),
+            output::escape_controls(&row.label),
+            colors::dim(&format!("({})", output::escape_controls(&row.item_id))),
+            colors::status_label(&output::escape_controls(&row.details.join(", ")), "↑"),
+        );
+    }
 }
 
 fn print_name_section(separator: &mut output::SectionSeparator, title: &str, names: &[String]) {
@@ -249,19 +277,17 @@ pub(super) async fn update(
         app_rows,
         app_lifecycle,
         app_inspections,
-        destination_conflicts,
         sys,
         missing_sources,
     } = inputs;
     let update_sys = &sys.updates;
-    let sys_states = sys_item_states(&sys);
-    let mut missing_sys = sys
-        .installed
+    let mut notices = sys
+        .other
         .iter()
-        .filter(|row| {
-            sys_states.get(row.item_id.as_str()) == Some(&InspectionStateV1::PresetMissing)
-        })
+        .filter(|(_, state, _)| *state != InspectionStateV1::Current)
         .peekable();
+    let destination_conflicts = blocked_app_categories(&app_inspections);
+    let targeted_only = sys.batch_blocked || !destination_conflicts.is_empty();
     let mut relocations = skipped_app_relocations(&app_inspections).peekable();
     let UpdateView {
         mut update_shell,
@@ -289,13 +315,13 @@ pub(super) async fn update(
     if !any_update
         && !app_inspections.iter().any(|file| {
             file.secret == Some(shine_core::runtime::secret_files::SecretFileState::Verify)
-                || file.secret.is_some()
-                    && matches!(file.status, FileStatus::Missing | FileStatus::UserModified)
+                || file.status == FileStatus::Missing
+                || file.secret.is_some() && file.status == FileStatus::UserModified
         })
         && skipped.is_empty()
         && !attention.has_attention()
         && shell_attention.is_empty()
-        && missing_sys.peek().is_none()
+        && notices.peek().is_none()
         && relocations.peek().is_none()
         && destination_conflicts.is_empty()
         && missing_sources.is_empty()
@@ -309,18 +335,12 @@ pub(super) async fn update(
         service.runtime().context().overlay_dir.as_deref(),
     );
     print_shell_attention(&shell_attention);
-    for (category, files) in &destination_conflicts {
-        for source in files {
-            let target = output::escape_controls(&format!("app/{category}/{}", source.display()));
-            println!("  !  {target}  destination occupied");
-        }
-    }
     print_skipped_app_relocations(relocations);
-    print_app_notices(&app_inspections);
+    print_app_notices(&app_inspections, !diff);
     print_missing_app_sources(&missing_sources);
-    for row in missing_sys {
+    for (row, _, message) in notices {
         println!(
-            "  !  sys/{}  {MISSING_SYS_PRESET}",
+            "  !  sys/{}  {message}",
             output::escape_controls(&row.item_id)
         );
     }
@@ -334,7 +354,7 @@ pub(super) async fn update(
     let shell_names = shell_categories(&update_shell);
     let upgrade_app_names = update_app
         .keys()
-        .filter(|category| !destination_conflicts.contains_key(**category))
+        .filter(|category| !destination_conflicts.contains(**category))
         .map(|category| (*category).to_string())
         .collect::<Vec<_>>();
     let sys_names = sorted_names(update_sys.iter().map(|row| row.item_id.clone()).collect());
@@ -348,7 +368,13 @@ pub(super) async fn update(
         let mut separator = output::SectionSeparator::new();
         print_name_section(&mut separator, "Shell Presets", &shell_names);
         print_name_section(&mut separator, "App Configs", &app_names);
-        print_name_section(&mut separator, "System Configs", &sys_names);
+        if sys.batch_blocked && !update_sys.is_empty() {
+            separator.begin();
+            println!("{}", colors::bold("System Configs"));
+            print_sys_updates(update_sys, false);
+        } else {
+            print_name_section(&mut separator, "System Configs", &sys_names);
+        }
         if !skipped.is_empty() {
             separator.begin();
             for (category, count) in skipped {
@@ -363,11 +389,7 @@ pub(super) async fn update(
                 colors::dim("Run `shine update --run-generators` to check them.")
             );
         }
-        print_action_hints(
-            &targets,
-            &refresh_commands,
-            !destination_conflicts.is_empty(),
-        );
+        print_action_hints(&targets, &refresh_commands, targeted_only);
         if attention.has_failures() {
             print_generator_review(config, &app_inspections, GeneratorView::CompactList);
             return Err(output::ReportedCommandFailure.into());
@@ -444,27 +466,12 @@ pub(super) async fn update(
             println!();
         }
         println!("{}", colors::bold("System Configs"));
-        for row in update_sys {
-            println!(
-                "  {}  {}  {}  {}",
-                colors::symbol("↑"),
-                output::escape_controls(&row.label),
-                colors::dim(&format!("({})", output::escape_controls(&row.item_id))),
-                colors::status_label("update available", "↑"),
-            );
-            for detail in &row.details {
-                println!("     {}", colors::dim(&output::escape_controls(detail)));
-            }
-        }
+        print_sys_updates(update_sys, false);
     }
 
     print_generator_notice(&attention, run_generators);
     if any_update {
-        print_action_hints(
-            &targets,
-            &refresh_commands,
-            !destination_conflicts.is_empty(),
-        );
+        print_action_hints(&targets, &refresh_commands, targeted_only);
     }
     if attention.has_failures() {
         anyhow::bail!("one or more App generators could not be evaluated");
@@ -497,11 +504,7 @@ pub(super) async fn status(
         missing_sources,
     } = inputs;
     let update_sys = &sys.updates;
-    let blocked_apps: BTreeSet<_> = app_inspections
-        .iter()
-        .filter(|file| file.status == FileStatus::DestinationConflict)
-        .map(|file| file.category.name.clone())
-        .collect();
+    let blocked_apps = blocked_app_categories(&app_inspections);
     let installed_shell: Vec<&ShellRow> = shell_rows.iter().filter(|r| r.is_installed).collect();
     let all_shell: Vec<&ShellRow> = shell_rows.iter().collect();
     let installed_app: Vec<&AppRow> = app_rows
@@ -509,16 +512,14 @@ pub(super) async fn status(
         .filter(|r| r.file_status != FileStatus::NotInstalled)
         .collect();
     let all_app: Vec<&AppRow> = app_rows.iter().collect();
+    let has_sys = !update_sys.is_empty() || !sys.other.is_empty();
     let any = !installed_shell.is_empty()
         || !installed_app.is_empty()
-        || !sys.installed.is_empty()
+        || has_sys
         || !missing_sources.is_empty();
 
     if !any {
-        println!(
-            "{}",
-            colors::dim("Nothing installed yet. Run `shine shell install` or `shine app install`.")
-        );
+        print_empty_inventory();
         return Ok(());
     }
 
@@ -535,7 +536,7 @@ pub(super) async fn status(
         None
     };
     print_skipped_app_relocations(skipped_app_relocations(&app_inspections));
-    print_app_notices(&app_inspections);
+    print_app_notices(&app_inspections, false);
     let update_diffs = if diff {
         Some(UpdateDiffs::collect_with_app_inspections(service, app_inspections).await?)
     } else {
@@ -591,7 +592,7 @@ pub(super) async fn status(
                 let label = output::escape_controls(label);
                 let pad =
                     " ".repeat(label_width.saturating_sub(console::measure_text_width(&label)));
-                let run_hint = if row.status == ShellRowStatus::UpdateAvail {
+                let run_hint = if row.status == ShellRowStatus::UpdateAvail && !sys.batch_blocked {
                     format!("  {}", colors::dim("run `shine upgrade`"))
                 } else {
                     String::new()
@@ -767,36 +768,17 @@ pub(super) async fn status(
         }
     }
 
-    if !sys.installed.is_empty() {
-        let sys_states = sys_item_states(&sys);
+    if has_sys {
         if !installed_shell.is_empty() || !installed_app.is_empty() {
             println!();
         }
         println!("{}", colors::bold("System Configs"));
-        for row in update_sys {
-            println!(
-                "  {}  {}  {}  {}  {}",
-                colors::symbol("↑"),
-                output::escape_controls(&row.label),
-                colors::dim(&format!("({})", output::escape_controls(&row.item_id))),
-                colors::status_label("update available", "↑"),
-                colors::dim("run `shine upgrade`"),
-            );
-            for detail in &row.details {
-                println!("     {}", colors::dim(&output::escape_controls(detail)));
-            }
-        }
-        for row in &sys.installed {
-            if update_sys
-                .iter()
-                .any(|update| update.item_id == row.item_id)
-            {
-                continue;
-            }
-            let (symbol, status) = match sys_states.get(row.item_id.as_str()) {
-                Some(InspectionStateV1::Current) => ("✓", "up-to-date (recorded)"),
-                Some(InspectionStateV1::PresetMissing) => ("!", MISSING_SYS_PRESET),
-                _ => ("~", "recorded"),
+        print_sys_updates(update_sys, true);
+        for (row, state, message) in &sys.other {
+            let (symbol, status) = if *state == InspectionStateV1::Current {
+                ("✓", "up-to-date (verified)")
+            } else {
+                ("!", message.as_str())
             };
             println!(
                 "  {}  {}  {}  {}",
@@ -822,6 +804,15 @@ pub(super) async fn status(
 
     Ok(())
 }
+fn print_empty_inventory() {
+    println!(
+        "{}",
+        colors::dim(
+            "No managed presets to show. Browse `shine list --available` or check software with `shine sys list`."
+        )
+    );
+}
+
 pub(super) fn inventory(inputs: InventoryInputs) -> Result<()> {
     let InventoryInputs {
         installed_shell,
@@ -833,12 +824,7 @@ pub(super) fn inventory(inputs: InventoryInputs) -> Result<()> {
 
     if !any {
         missing_sources?;
-        println!(
-            "{}",
-            colors::dim(
-                "Nothing installed yet. Run `shine shell install`, `shine app install`, or `shine sys list`."
-            )
-        );
+        print_empty_inventory();
         return Ok(());
     }
 

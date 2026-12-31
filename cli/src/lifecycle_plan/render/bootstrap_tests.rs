@@ -82,7 +82,6 @@ async fn detected_ubuntu_items_skip_installers_but_keep_profile_and_trust_review
                 os_id: "ubuntu".into(),
                 item_ids: items.clone(),
                 sys_shell: "zsh".into(),
-                force_profile: false,
                 input_versions: PlanningInputVersions::default(),
             })
             .await
@@ -149,7 +148,7 @@ async fn detected_ubuntu_items_skip_installers_but_keep_profile_and_trust_review
                 }
                 assert!(output.contains("Detected items skip installation; shell integration and state may still change."));
                 assert!(output.contains(
-                    "Profile code is delivered for later execution/source · all 12 bootstrap items"
+                    "Profile code is delivered for later execution/source · atuin, bat, eza, fzf, rust, starship, yazi, zoxide"
                 ));
                 if docker_present {
                     assert!(!output.contains("Bootstrap code executes during this operation"));
@@ -202,7 +201,6 @@ async fn detected_external_script_still_requires_trust_and_explicit_code_consent
         os_id: "ubuntu".into(),
         item_ids: vec!["tool".into()],
         sys_shell: "bash".into(),
-        force_profile: false,
         input_versions: PlanningInputVersions::default(),
     });
     let blocked = frontend.review(request.clone()).await.unwrap();
@@ -749,7 +747,6 @@ fn bootstrap_rendering_preserves_full_approval_and_external_consent() {
             os_id: "ubuntu".into(),
             item_ids: vec!["rust".into(), "fzf".into()],
             sys_shell: "bash".into(),
-            force_profile: false,
             input_versions: PlanningInputVersions::default(),
         },
         proxy_env: Default::default(),

@@ -14,7 +14,7 @@ use super::{
 #[command(name = "shine")]
 #[command(version = version::display(), about, long_about = None)]
 #[command(
-    after_help = "QUICK START:\n  shine list --available\n  shine info app/starship\n  shine install app/starship --dry-run\n  shine install app/starship\n  shine update && shine upgrade\n\nTARGETS:\n  Use app/<category>, shell/<category>[/<command>], or sys/<item>. A bare app/shell category is accepted when unique.\n\nNAMESPACES:\n  app, shell, and sys expose resource-specific operations; preset, trust, state, clear, self, completions, theme, and local are advanced tools."
+    after_help = "QUICK START:\n  shine list --available\n  shine info shell/utils\n  shine install shell/utils\n  shine list\n\nTARGETS:\n  Use app/<category>, shell/<category>[/<command>], or sys/<item>. A bare app/shell category is accepted when unique.\n\nNAMESPACES:\n  app, shell, and sys expose resource-specific operations; preset, trust, state, clear, self, completions, theme, and local are advanced tools."
 )]
 pub struct Cli {
     #[arg(long, global = true)]
@@ -138,7 +138,7 @@ pub enum Commands {
         /// Available or installed target to inspect (e.g. app/starship or shell/proxy)
         #[arg(value_name = "TARGET")]
         target: String,
-        /// Also print a unified diff against the expected content
+        /// Show safe differences against expected content, including sys/<item>
         #[arg(long)]
         diff: bool,
         /// Also print the installed or rendered file content
@@ -153,9 +153,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: PresetCommands,
     },
-    /// Check managed configuration and shine release updates
+    /// Check installed configurations, attached Sys startup and Shine releases
     Update(UpdateCommand),
-    /// Apply available managed configuration updates
+    /// Apply configuration updates, including attached Sys startup when untargeted
     Upgrade(UpgradeCommand),
     /// Manage shine-owned runtime state
     State {
@@ -369,7 +369,13 @@ pub struct UpdateCommand {
 }
 
 #[derive(Parser, Debug)]
+#[command(
+    after_help = "To inspect changes before upgrading, use shine update [TARGET] or shine update --diff."
+)]
 pub struct UpgradeCommand {
+    /// Skip changes that require administrator privileges
+    #[arg(long)]
+    pub skip_admin: bool,
     /// Installed app, shell, or managed sys target to upgrade
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
@@ -394,6 +400,19 @@ pub struct UpgradeCommand {
 }
 
 impl Commands {
+    pub(crate) fn is_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::App {
+                command: AppCommands::Recover { .. }
+            } | Self::Shell {
+                command: ShellCommands::Recover { .. }
+            } | Self::Sys {
+                command: SysCommands::Recover { .. }
+            }
+        )
+    }
+
     /// Read-only queries and previews must not start workers or populate caches.
     pub(crate) fn is_inspection(&self) -> bool {
         match self {
@@ -415,15 +434,12 @@ impl Commands {
                 command,
                 SysCommands::List { .. }
                     | SysCommands::Info { .. }
-                    | SysCommands::Status
-                    | SysCommands::Init { dry_run: true, .. }
+                    | SysCommands::Refresh { dry_run: true, .. }
+                    | SysCommands::Refresh { diff: true, .. }
                     | SysCommands::Bootstrap { dry_run: true, .. }
-                    | SysCommands::Apply { dry_run: true, .. }
-                    | SysCommands::Uninstall { dry_run: true, .. }
-                    | SysCommands::Profile {
-                        command: super::SysProfileCommands::Enable { dry_run: true, .. }
-                            | super::SysProfileCommands::Disable { dry_run: true, .. }
-                    }
+                    | SysCommands::Enable { dry_run: true, .. }
+                    | SysCommands::Disable { dry_run: true, .. }
+                    | SysCommands::Detach { dry_run: true, .. }
             ),
             Self::Update(cmd) => cmd.target.is_some() && !cmd.pull,
             Self::List { .. }
@@ -466,15 +482,12 @@ impl Commands {
                     | ShellCommands::Recover { verbose, .. },
             } => *verbose,
             Self::Sys { command } => match command {
-                SysCommands::Init { verbose, .. }
+                SysCommands::Refresh { verbose, .. }
                 | SysCommands::Bootstrap { verbose, .. }
-                | SysCommands::Apply { verbose, .. }
-                | SysCommands::Uninstall { verbose, .. }
+                | SysCommands::Enable { verbose, .. }
+                | SysCommands::Disable { verbose, .. }
                 | SysCommands::Recover { verbose, .. } => *verbose,
-                SysCommands::Profile { command } => match command {
-                    super::SysProfileCommands::Enable { verbose, .. }
-                    | super::SysProfileCommands::Disable { verbose, .. } => *verbose,
-                },
+                SysCommands::Detach { verbose, .. } => *verbose,
                 _ => false,
             },
             _ => false,
@@ -501,12 +514,12 @@ mod security_review_tests {
             "shell install",
             "shell uninstall",
             "shell recover",
-            "sys apply",
-            "sys uninstall demo",
+            "sys refresh",
+            "sys disable demo",
             "sys recover",
             "sys bootstrap",
-            "sys profile enable demo",
-            "sys profile disable demo",
+            "sys enable demo",
+            "sys disable demo",
         ] {
             for verbose in [false, true] {
                 let args = std::iter::once("shine")

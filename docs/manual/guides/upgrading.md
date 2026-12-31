@@ -16,6 +16,36 @@ When upgrading from **1.x**, also read [Upgrade from Shine 1.x](./upgrade-to-2.m
 This page covers advance preparation and manual migration. For new features and fixes, see
 [Release notes](https://github.com/biulight/shine/releases).
 
+## macOS Zsh login integration in RC.2 {#macos-zsh-login}
+
+**Upgrade Shine before updating external presets.** RC.1 and 2.14.2 reject a
+`sys/macos` preset containing `phase = "login"`, even with `version = 2`. If you
+share presets, keep the previous revision available for machines still using older
+versions. Built-in presets come with the program.
+
+If you use 2.x, complete the [in-place upgrade](#upgrade-to-shine-3) below.
+From RC.1, back up your runtime, external
+presets, `~/.zprofile` and `~/.zshrc` before [installing RC.2](../installation.md#choose-release).
+Check `shine --version` before switching presets.
+
+From RC.1 or a preview with runtime schema 2, run `shine state migrate` once per runtime.
+The same step below covers 2.x. Shine migrates existing Sys startup entries in place,
+keeps disabled integrations off, and leaves other runtimes' files alone. It reports the
+backup location before replacing customized scripts. Save that path even if migration stops.
+After migration, those edits are no longer active. Copy personal
+changes into an overlay or outside the Shine blocks. Keep existing conflict copies for review.
+Runtime schema 3 is a downgrade boundary. Restore the matching runtime, presets, original
+startup files and recovery materials together. Editing the version number cannot restore them.
+
+If Homebrew integration was enabled, open a new Zsh login shell and check `brew --prefix`,
+especially if you have both Apple Silicon and Intel installations. The base profile
+now preserves their inherited search order.
+
+Before returning to RC.1 or 2.x, finish recovery with the version that wrote the
+changes. Restore matching presets and startup files together. Older versions do
+not recognize Shine's login entry in `~/.zprofile`. For 2.x, follow the
+[full restore procedure](#downgrade-to-shine-2).
+
 ## Upgrade from 2.x to 3.0 in place {#upgrade-to-shine-3}
 
 **Keep the existing runtime directory.** [Move it separately](#move-runtime) after the upgrade.
@@ -28,7 +58,6 @@ project settings, environment files and workspace definitions. Include startup f
 installed files outside the runtime and their original backups. Check that you can
 restore them at the original paths with the same ownership, permissions and links.
 If you cannot verify the backup, stop before upgrading.
-If 2.x reports an interrupted operation, resolve it with that version and refresh the backup.
 
 **Check old scripts before running them.** Shine 3.0 no longer accepts
 `shine env proxy install --project`. Simply removing `--project` would authorize
@@ -40,13 +69,12 @@ For a 3.0 release candidate, [install the exact version](../installation.md#choo
 after these checks. The stable updater skips release candidates. Confirm the version
 with `shine --version` before continuing.
 
-1. With 3.0, run `shine state check`. For a custom runtime, use the same
-   `--config-dir` or `SHINE_CONFIG_DIR` throughout. Read each result even on exit code 0.
-   If a check is incomplete or recovery is blocked, keep the files and resolve the issue
-   before proceeding. Follow the [recovery instructions](../reference/commands.md#maintenance-reminders)
-   and check again after each recovery.
-2. Run `shine state migrate --dry-run` and review the proposed changes and notices
-   before running `shine state migrate`. Repeat in each affected project. Alongside
+1. Keep the same runtime directory with Shine 3.0. If your external presets or overlays
+   used `managed-file`, [review legacy files](./system-init.md#legacy-sys-files).
+   Completed installations do not prevent migration.
+2. Run `shine state migrate`. For a preview, add `--dry-run`. Both check interrupted
+   operations. If migration stops, keep the files in place, [recover](../reference/commands.md#maintenance-reminders)
+   with the current version in the same runtime and retry. Repeat migration in each affected project. Alongside
    user settings, only the nearest project and workspace are selected. For another
    workspace, pass the same `--workspace <FILE>` to both commands. Recipient changes
    leave existing ciphertext untouched. Keep the identities needed to decrypt it.
@@ -104,7 +132,7 @@ stop and keep automation paused.
 ## Move a runtime to another directory {#move-runtime}
 
 Changing `--config-dir` selects a different runtime. Existing launchers can still
-point to the old one. Move only after the original installation works.
+point to the old one. Move only after the original installation works. If Sys manages startup, run `shine sys detach` in the old runtime. Once the new runtime is ready, use `shine sys refresh` to reconnect.
 
 1. Finish recovery in the old runtime. Privately back up the entire directory, affected
    startup files, installed files and their backups. Verify that the backup preserves

@@ -297,6 +297,9 @@ pub(super) async fn plan_preset_source_scope_with_analysis(
             .filter(|d| d.severity == PresetDiagnosticSeverity::Error)
         {
             let message = match location {
+                _ if diagnostic.code == "sys_managed_file_removed" => {
+                    crate::runtime::REMOVED_FILE_DRIVER.into()
+                }
                 Some((line, column)) => {
                     format!("Invalid shine.toml at line {line}, column {column}.")
                 }
@@ -449,6 +452,7 @@ async fn build_sections(
                     format!("sys/{name}"),
                     runtime
                         .plan_managed_sys(SysManagedPlanRequest {
+                            skip_admin: false,
                             operation: LifecycleOperation::Install,
                             os_id: name.to_string(),
                             target: None,
@@ -471,7 +475,6 @@ async fn build_sections(
                             os_id: name.to_string(),
                             item_ids: bootstrap,
                             sys_shell: sys_shell.to_string(),
-                            force_profile: false,
                             input_versions: input_versions.clone(),
                         })
                         .await?,
@@ -724,11 +727,13 @@ description = "Demo system"
 id = "managed"
 label = "Managed"
 mode = "managed"
-driver = "managed-file"
-permissions = { schema_version = 1 }
+driver = 'split-dns'
+requires_admin = true
+required_env = ['DOMAIN', 'SERVERS']
+permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
 [items.config]
-source = "managed.txt"
-target = "~/.config/demo/managed.txt"
+domain_env = 'DOMAIN'
+servers_env = 'SERVERS'
 
 [[items]]
 id = "bootstrap"

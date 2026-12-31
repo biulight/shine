@@ -762,6 +762,37 @@ async fn approved_privileged_app_install_journals_backup_aware_creation() {
 }
 
 #[tokio::test]
+async fn approved_app_copy_rejects_a_link_substituted_after_review() {
+    let runtime = runtime(static_copy_app_snapshot(b"new"));
+    let (destination, backup) = seed_static_copy_app(&runtime, b"managed", Some(b"original")).await;
+    let receipt = runtime.context().shine_dir.join("app-manifest.toml");
+    let before = runtime.host().read(&receipt).await.unwrap();
+    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+
+    let other = runtime.context().home_dir.join("other");
+    runtime.host().rename(&destination, &other).await.unwrap();
+    runtime.host().symlink(&other, &destination).await.unwrap();
+    // Even after the last plan validation, action construction must not fall back to a copy.
+    assert!(
+        runtime
+            .approved_app_file_action_irs(&request, &plan, &approval)
+            .await
+            .is_err()
+    );
+    assert!(upgrade(&runtime, request, &approval).await.is_err());
+    assert_eq!(runtime.host().read_link(&destination).await.unwrap(), other);
+    assert_eq!(runtime.host().read(&other).await.unwrap(), b"managed");
+    assert_eq!(
+        runtime.host().read(&backup.unwrap()).await.unwrap(),
+        b"original"
+    );
+    assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
+    assert_no_app_journal(&runtime).await;
+}
+
+#[tokio::test]
 async fn approved_app_upgrade_journals_static_in_place_managed_update() {
     let snapshot = static_copy_app_snapshot(b"next-managed");
     let runtime = runtime(snapshot);

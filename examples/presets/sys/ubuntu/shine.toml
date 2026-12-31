@@ -2,21 +2,6 @@ version = 2
 description = "Minimal fixture-tested Ubuntu system preset."
 
 [[items]]
-id = "demo-config"
-label = "Demo configuration"
-description = "Install a managed example system configuration."
-mode = "managed"
-driver = "managed-file"
-
-[items.permissions]
-schema_version = 1
-filesystem = [{ access = ["write"], base = "home", path = ".config/shine-demo/system.conf" }]
-
-[items.config]
-source = "system.conf"
-target = "~/.config/shine-demo/system.conf"
-
-[[items]]
 id = "demo-tool"
 label = "Demo tool"
 description = "Install an example package when its command is absent."

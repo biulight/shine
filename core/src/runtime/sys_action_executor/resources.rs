@@ -4,34 +4,18 @@ use super::*;
 pub(super) async fn preflight_sys_action(
     host: &(impl FileSystemObservationHost + SplitDnsObservationHost),
     kind: &ActionKindV1,
-    desired_content: Option<&[u8]>,
 ) -> Result<()> {
     let assessment = assess_sys_action(host, kind, SysJournalStateV1::Prepared).await?;
     if assessment != SysRecoveryAssessment::Unchanged {
         bail!("Sys resource changed after Plan approval or transaction material is occupied");
     }
-    match SysAction::from_kind(kind)? {
-        SysAction::CreateManagedFile { desired_hash, .. }
-        | SysAction::CreateManagedFileWithBackup { desired_hash, .. }
-        | SysAction::UpdateManagedFile { desired_hash, .. }
-        | SysAction::RelocateManagedFile { desired_hash, .. } => {
-            let content = desired_content.context("managed Sys file action requires content")?;
-            if hash_content(content) != *desired_hash {
-                bail!("managed Sys file content does not match its action identity");
-            }
-        }
+    if !matches!(
+        SysAction::from_kind(kind)?,
         SysAction::RemoveManagedFile { .. }
-        | SysAction::RemoveManagedFileWithBackup { .. }
-        | SysAction::ReconcileSysSplitDns { .. }
-        | SysAction::ReconcileSysProfileBlocks { .. }
-            if desired_content.is_some() =>
-        {
-            bail!("non-file Sys action received unexpected managed content")
-        }
-        SysAction::RemoveManagedFile { .. }
-        | SysAction::RemoveManagedFileWithBackup { .. }
-        | SysAction::ReconcileSysSplitDns { .. }
-        | SysAction::ReconcileSysProfileBlocks { .. } => {}
+            | SysAction::RemoveManagedFileWithBackup { .. }
+            | SysAction::ReconcileSysSplitDns { .. }
+    ) {
+        bail!("Only recovery may process historical Sys file delivery actions");
     }
     Ok(())
 }
@@ -199,87 +183,13 @@ pub(super) async fn assess_sys_action(
 pub(super) async fn apply_sys_action(
     host: &(impl FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost),
     kind: &ActionKindV1,
-    desired_content: Option<&[u8]>,
 ) -> Result<()> {
     match SysAction::from_kind(kind)? {
-        SysAction::CreateManagedFile {
-            destination,
-            requires_admin,
-            ..
-        } => {
-            write_path(
-                host,
-                destination,
-                desired_content.unwrap_or_default(),
-                *requires_admin,
-            )
-            .await
-        }
-        SysAction::CreateManagedFileWithBackup {
-            destination,
-            backup,
-            requires_admin,
-            ..
-        } => {
-            move_path(host, destination, backup, *requires_admin).await?;
-            write_path(
-                host,
-                destination,
-                desired_content.unwrap_or_default(),
-                *requires_admin,
-            )
-            .await
-        }
-        SysAction::UpdateManagedFile {
-            destination,
-            rollback,
-            requires_admin,
-            ..
-        } => {
-            move_path(host, destination, rollback, *requires_admin).await?;
-            write_path(
-                host,
-                destination,
-                desired_content.unwrap_or_default(),
-                *requires_admin,
-            )
-            .await
-        }
-        SysAction::RelocateManagedFile {
-            previous_destination,
-            previous_backup,
-            previous_rollback,
-            desired_destination,
-            previous_present,
-            previous_requires_admin,
-            desired_requires_admin,
-            ..
-        } => {
-            if *previous_present {
-                move_path(
-                    host,
-                    previous_destination,
-                    previous_rollback,
-                    *previous_requires_admin,
-                )
-                .await?;
-            }
-            if let Some(backup) = previous_backup {
-                move_path(
-                    host,
-                    &backup.path,
-                    previous_destination,
-                    *previous_requires_admin,
-                )
-                .await?;
-            }
-            write_path(
-                host,
-                desired_destination,
-                desired_content.unwrap_or_default(),
-                *desired_requires_admin,
-            )
-            .await
+        SysAction::CreateManagedFile { .. }
+        | SysAction::CreateManagedFileWithBackup { .. }
+        | SysAction::UpdateManagedFile { .. }
+        | SysAction::RelocateManagedFile { .. } => {
+            bail!("Historical Sys file actions are recovery-only")
         }
         SysAction::RemoveManagedFile {
             destination,

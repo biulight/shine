@@ -101,21 +101,6 @@ pub(super) async fn file_hash(host: &impl FileSystemHost, path: &Path) -> Result
     }
 }
 
-pub(super) async fn write_path(
-    host: &(impl FileSystemHost + PrivilegedFileSystemHost),
-    path: &Path,
-    bytes: &[u8],
-    privileged: bool,
-) -> Result<()> {
-    if privileged {
-        host.write_privileged(path, bytes).await
-    } else {
-        host.write_atomic(path, bytes)
-            .await
-            .map_err(|error| error.into_anyhow("writing managed Sys file"))
-    }
-}
-
 pub(super) async fn move_path(
     host: &(impl FileSystemHost + PrivilegedFileSystemHost),
     from: &Path,

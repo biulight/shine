@@ -23,11 +23,11 @@ pub use refresh::handle_refresh_approved;
 pub use uninstall::handle_uninstall_approved;
 pub(crate) use uninstall::uninstall_reviewed;
 pub use upgrade::AppUpgradeReport;
+pub(crate) use upgrade::handle_upgrade_installed_with_output_with_result_prepared;
 #[cfg(all(test, unix))]
-pub(crate) use upgrade::handle_upgrade_installed_target_with_result;
 pub(crate) use upgrade::{
+    handle_upgrade_installed_target_with_result,
     handle_upgrade_installed_target_with_result_approved,
-    handle_upgrade_installed_with_output_with_result_prepared,
 };
 
 use anyhow::Result;

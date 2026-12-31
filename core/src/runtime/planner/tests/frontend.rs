@@ -128,27 +128,10 @@ async fn frontend_app_operation_state_preserves_post_interruption_user_changes()
 
 #[tokio::test]
 async fn frontend_sys_operation_state_reports_committed_cleanup_and_blocks_changed_resource() {
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file(
-            "sys/test/shine.toml",
-            br#"version = 2
-[[items]]
-id = "managed"
-label = "Managed"
-mode = "managed"
-driver = "managed-file"
-permissions = { schema_version = 1 }
-[items.config]
-source = "managed.txt"
-target = "~/.config/managed.txt"
-"#
-            .to_vec(),
-        )
-        .file("sys/test/managed.txt", b"managed".to_vec())
-        .build();
-    let runtime = runtime(snapshot);
+    let (runtime, _, _) = super::sys::installed_managed_file_without_preset();
     let request = SysManagedPlanRequest {
-        operation: LifecycleOperation::Install,
+        skip_admin: false,
+        operation: LifecycleOperation::Uninstall,
         os_id: "test".into(),
         target: Some("managed".into()),
         input_versions: PlanningInputVersions::default(),
@@ -355,7 +338,7 @@ install = { kind = 'package', provider = 'homebrew', package = 'recorded' }
     for (target, state) in [
         ("sys/recorded", InspectionStateV1::Recorded),
         ("sys/removed", InspectionStateV1::PresetMissing),
-        ("sys/managed", InspectionStateV1::UpdateAvailable),
+        ("sys/managed", InspectionStateV1::Recorded),
     ] {
         assert!(
             sys.report

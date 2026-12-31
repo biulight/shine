@@ -67,6 +67,7 @@ async fn security_planners_require_only_observation_capabilities() {
             .unwrap();
         runtime
             .plan_managed_sys(SysManagedPlanRequest {
+                skip_admin: false,
                 operation: LifecycleOperation::Install,
                 os_id: "ubuntu".into(),
                 target: Some("managed".into()),
@@ -79,7 +80,6 @@ async fn security_planners_require_only_observation_capabilities() {
                 os_id: "ubuntu".into(),
                 item_ids: vec!["bootstrap".into()],
                 sys_shell: "bash".into(),
-                force_profile: false,
                 input_versions: input_versions.clone(),
             })
             .await
@@ -125,8 +125,10 @@ async fn security_planners_require_only_observation_capabilities() {
 id = 'managed'
 label = 'Managed'
 mode = 'managed'
-driver = 'managed-file'
-config = { source = 'config.toml', target = '~/managed.toml' }
+driver='split-dns'
+requires_admin=true
+required_env=['DOMAIN','SERVERS']
+config={domain_env='DOMAIN',servers_env='SERVERS'}
 [[items]]
 id = 'bootstrap'
 label = 'Bootstrap'

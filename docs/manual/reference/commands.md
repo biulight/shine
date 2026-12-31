@@ -143,8 +143,8 @@ completed removals are not undone. Review the remaining conflicts before retryin
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--workspace <FILE>] [--convert-project-disables] [--dry-run]
+shine upgrade [TARGET] [--skip-admin] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
+shine state migrate [--yes] [--workspace <FILE>] [--convert-project-disables] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -169,8 +169,8 @@ and backing up the installation](../guides/environment.md#install-a-transparent-
 
 If an App, Shell, or Sys operation is unfinished, migration stops before changing a project
 or workspace file. A runtime-only migration can proceed if Shine can verify that it leaves
-recovery files intact. If recovery is required, run `shine state check` in the same runtime
-and follow the recovery instructions before previewing migration again. Keep all journals
+recovery files intact. Both preview and migration check pending operations.
+If blocked, follow the recovery instructions in the same runtime before previewing migration again. Keep all journals
 and backups.
 
 If migration stops partway through, completed edits remain on disk. Run
@@ -195,10 +195,9 @@ not just the selected command script. `content: unchanged` does not rule out cha
 or metadata. `update <TARGET>` shows these details by default. Displayed diffs are review previews,
 not patches; line-ending-only changes can still require an update.
 
-`update --verbose` includes managed system settings with no pending update. The label
-`up-to-date (recorded)` means the desired settings match Shine's installation record, not that
-Shine checked the live system. Resolve any missing sources or unchecked generators before
-assuming everything is current.
+Use `update --verbose` to see current managed settings as well as pending changes.
+Resolve missing sources, incomplete checks and unchecked generators before assuming
+everything is current.
 
 If an installed App category or file disappears from the Preset source, `update --verbose` still
 reports its retained files and offers an uninstall preview. Checking does not delete them.
@@ -233,45 +232,28 @@ remedy; these conditions are not permission to overwrite files.
 
 ```text
 shine sys list [--all]
-shine sys info <ITEM>
-shine sys status
+shine sys info <ITEM> [--diff]
+shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] [--dry-run] [--proxy] [--yes] [--verbose]
+shine sys enable <ITEM> [--dry-run] [--yes] [--verbose]
+shine sys disable <ITEM> [--dry-run] [--yes] [--verbose]
+shine sys refresh [--skip-admin] [--dry-run] [--diff] [--yes] [--verbose]
+shine sys detach [--dry-run] [--yes] [--verbose]
 shine sys recover [--yes] [--verbose]
-shine sys init [--dry-run] [--force-profile] [--yes] [--verbose]
-shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] \
-  [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
-shine sys profile enable <ITEM> [--dry-run] [--yes] [--verbose]
-shine sys profile disable <ITEM> [--dry-run] [--yes] [--verbose]
-shine sys apply [ITEM] [--dry-run] [--yes] [--verbose]
-shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 ```
 
-| Subcommand | Purpose |
-| --- | --- |
-| `sys list [--all]` / `sys info <ITEM>` | Browse available items (filtered by current shell unless `--all`) and inspect prerequisites |
-| `sys status` | Show the latest saved result for each system item |
-| `sys init` | Set up or refresh Shine's shell startup hook without installing software |
-| `sys bootstrap` | Install selected development tools (add `--proxy` to use Shine's HTTP proxy settings) and enable their shell integration |
-| `sys profile enable` / `disable` | Turn a tool's Shine-managed shell integration on or off without uninstalling it |
-| `sys apply` / `uninstall` | Apply or remove reversible managed OS settings (such as `split-dns`) |
-| `sys recover` | Resume or roll back an interrupted managed system operation |
+Use `list` to distinguish live software detection from enabled settings. `--all` includes
+catalog entries for other operating systems. `shine sys info <ITEM> --diff` and
+`shine info sys/<ITEM> --diff` show the same read-only comparison for one item.
+Use `shine update --diff` for changes shared by several integrations.
 
-`sys init` applies startup configuration from the current system preset for first use or updates
-it after edits, preserving enabled software integrations without installing software.
+`bootstrap` installs software and sets up
+applicable integrations. `enable` and `disable` control one integration or managed setting.
+`detach` removes this runtime's startup integration and preserves enabled choices.
+`recover` handles interrupted managed operations.
 
-`sys list` filters installation items by the current shell; `sys list --all` shows the full catalog
-with shell integration ranges. It marks other operating systems as `catalog only` and shows apply hints only for
-the current OS. `sys info`, `bootstrap`, `apply`, and `uninstall` always resolve items for the
-current OS, including when another OS has an item with the same name.
-Use `bootstrap` to ensure selected software and shell integration are present. Use `apply` and
-`uninstall` for reversible managed system configuration. These operations may request administrator
-access after you approve their plan. For `init` and `bootstrap`, `--force-profile` backs up and
-replaces generated profiles; review a dry run first.
-
-Preview changes with `--dry-run` before applying or removing system configuration. It cannot be
-combined with `--yes`. Use `--yes` for non-interactive approval; it skips only the prompt, not the
-plan, permission checks, or final validation. Interactive confirmation can authorize the listed
-external code for one operation without saving trust. Running external code with `--yes` requires
-an existing [trust grant](../guides/custom-presets.md).
+`refresh` applies enabled settings and can establish startup integration. `--diff` implies
+`--dry-run`. Neither preview accepts `--yes`. For unattended approval, `--yes` still requires
+[trust for external code](../guides/custom-presets.md). Use `--proxy` for bootstrap downloads.
 
 Positional `bootstrap` IDs select items in order and ignore duplicates. Repeated `--item` is an
 equivalent option, for example `shine sys bootstrap --item rust --item mise --yes`.
@@ -280,12 +262,12 @@ items or a profile use the preset's default profile. Interactive candidates and 
 exclude items with no declared integration matching the current shell; items without integrations
 remain eligible. Explicit IDs and `--item` bypass this filter. A valid selection that becomes empty
 finishes without installing anything. For IDs beginning with `-`, put options
-before `--` and the ID after it, for example `shine sys apply --dry-run -- -custom`.
+before `--` and the ID after it, for example `shine sys enable --dry-run -- -custom`.
 
-For managed system settings, `shine update` compares the desired configuration with installation
-records; `shine upgrade` also checks the actual system resource. Windows split-DNS settings that
-match both the record and desired configuration need no update or administrator access.
-Use `shine upgrade shell/<CATEGORY>` to limit an upgrade to Shell presets.
+Without a target, `shine update` checks actual managed resources and connected Sys startup.
+`shine update --diff` shows differences. `shine upgrade` applies reviewed changes and leaves
+detached startup alone. A target limits both commands to that selection. Use `--skip-admin` with
+`upgrade` or `sys refresh` to defer privileged changes. For a preview of an upgrade use `update`.
 
 See [Initialize and manage a system](../guides/system-init.md).
 
@@ -476,6 +458,8 @@ A journal can remain after a process exits. If you see `ready for review` or `re
 review the plan with `shine app recover`, `shine shell recover`, or `shine sys recover`.
 Keep the files while resolving conflicts. If both App journals are present, handle private
 files first, then repeat `shine state check`. Each recovery needs separate approval.
+After rolling back a Sys integration change, [check the generated shell scripts](../guides/system-init.md#profile-recovery)
+even if the journal is gone.
 
 For scripts, exit code 0 can include blocked recovery or a failed legacy service probe.
 An incomplete recovery check exits with code 1 after reporting the other results. Follow the

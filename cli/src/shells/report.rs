@@ -188,7 +188,7 @@ pub(crate) fn print_categories(mut categories: Vec<metadata::ShellCategory>) {
             }
             if !bun_available && script.runtime == crate::bin_links::LinkRuntime::Bun {
                 line.push(' ');
-                line.push_str(&colors::yellow("[Bun missing]"));
+                line.push_str(&colors::yellow("[Bun not on PATH]"));
             }
             println!("{line}");
         }

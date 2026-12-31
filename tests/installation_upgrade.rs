@@ -272,21 +272,22 @@ fn h11_saved_user_source_replaces_project_selection_without_claiming_the_cache()
     let receipt = case.bytes(APP);
     let user_config = case.bytes(USER);
     let project = case.bytes(PROJECT);
-    let migrate = |args: &[&str]| {
+    let migrate = |args: &[&str], expected: &[u8]| {
         case.run(case.command(Path::new(CURRENT), true).args(args), 0);
-        assert_eq!(case.bytes(USER), user_config);
+        assert!(case.bytes(USER) == expected);
         assert_eq!(case.bytes(APP), receipt);
         assert_eq!(case.bytes(dest), b"project");
         assert_eq!(case.bytes(backup), b"personal");
     };
-    migrate(&["state", "migrate", "--dry-run"]);
+    migrate(&["state", "migrate", "--dry-run"], &user_config);
     assert_eq!(case.bytes(PROJECT), project);
-    migrate(&["state", "migrate"]);
+    let upgraded = fixture::migrated_config(&user_config);
+    migrate(&["state", "migrate"], &upgraded);
     let migrated = case.table(PROJECT);
     assert_eq!(migrated["presets_dir"].as_str(), Some("source"));
     assert_eq!(migrated["gpg_recipients"][0].as_str(), Some("team"));
     let done = case.bytes(PROJECT);
-    migrate(&["state", "migrate"]);
+    migrate(&["state", "migrate"], &upgraded);
     assert_eq!(case.bytes(PROJECT), done);
     uninstall();
 

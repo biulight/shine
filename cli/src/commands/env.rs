@@ -400,13 +400,13 @@ pub struct EnvEncryptCommand {
 #[derive(Args, Debug)]
 pub struct EnvSealCommand {
     /// Seal only this environment source file
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", conflicts_with_all = ["file_groups", "dry_run", "mode", "remove_plaintext"])]
     pub file: Option<PathBuf>,
     /// Workspace definition (defaults to the nearest shine.workspace.toml)
     #[arg(long, value_name = "FILE")]
     pub workspace: Option<PathBuf>,
     /// Named workspace file group (repeatable); seals target plaintext into source ciphertext
-    #[arg(long = "file-group", conflicts_with = "file")]
+    #[arg(long = "file-group")]
     pub file_groups: Vec<String>,
     /// File-group environment (defaults to env.default_mode)
     #[arg(long, requires = "file_groups")]
@@ -414,7 +414,7 @@ pub struct EnvSealCommand {
     /// Verify all written ciphertext before removing the mapped plaintext files
     #[arg(long, requires = "file_groups")]
     pub remove_plaintext: bool,
-    /// Preview file mappings without reading plaintext or invoking encryption
+    /// Preview --file-group mappings only, without reading plaintext or invoking encryption
     #[arg(long, requires = "file_groups")]
     pub dry_run: bool,
     /// Secret backend: "gpg", "age", or workspace-only "hybrid"
@@ -523,7 +523,8 @@ pub struct EnvRunCommand {
     /// Skip workspace discovery entirely; use only --with values and inherited env
     #[arg(long, conflicts_with_all = ["workspace", "mode"])]
     pub no_workspace: bool,
-    /// Inject a config [env] value as KEY or KEY=ALIAS (repeatable)
+    /// Read KEY from the current directory's configuration, even with --workspace (repeatable).
+    /// Other workspace values still apply unless you use --no-workspace.
     #[arg(long = "with", value_name = "KEY[=ALIAS]")]
     pub with: Vec<String>,
     /// Request secrets from the local end of the current shine ssh session
@@ -540,8 +541,8 @@ pub struct EnvRunCommand {
     /// Temporarily decrypt a named workspace file group (repeatable)
     #[arg(long = "file-group", conflicts_with_all = ["no_workspace", "secret_broker"])]
     pub file_groups: Vec<String>,
-    /// Preview file mappings without decryption or command execution
-    #[arg(long, requires = "file_groups")]
+    /// Preview --file-group mappings only, without decryption or command execution
+    #[arg(long, requires = "file_groups", conflicts_with_all = ["no_workspace", "secret_broker"])]
     pub dry_run: bool,
     /// Command and arguments to run
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]

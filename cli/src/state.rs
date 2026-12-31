@@ -12,7 +12,7 @@ use shine_core::runtime::{
 use std::path::{Path, PathBuf};
 
 const UPDATE_CACHE_FILE: &str = "update-check.json";
-const JOURNALS: [(&str, &str); 4] = [
+pub(crate) const JOURNALS: [(&str, &str); 4] = [
     (APP_SECRET_OPERATION_JOURNAL_FILE, "app"),
     (APP_OPERATION_JOURNAL_FILE, "app"),
     (SHELL_OPERATION_JOURNAL_FILE, "shell"),
@@ -20,7 +20,7 @@ const JOURNALS: [(&str, &str); 4] = [
 ];
 
 pub async fn handle_migrate(config: &Config, dry_run: bool) -> Result<()> {
-    migrate_with_workspace(config, None, dry_run, false).await
+    migrate_with_workspace(config, None, dry_run, false, false).await
 }
 
 pub(crate) async fn migrate_with_workspace(
@@ -28,6 +28,7 @@ pub(crate) async fn migrate_with_workspace(
     workspace: Option<&Path>,
     dry_run: bool,
     convert_project_disables: bool,
+    yes: bool,
 ) -> Result<()> {
     let schema_version = config.schema_version;
     if schema_version > CURRENT_RUNTIME_SCHEMA_VERSION {
@@ -38,7 +39,32 @@ pub(crate) async fn migrate_with_workspace(
         );
     }
 
-    let mut plan = MigrationPlan::prepare(config, workspace, convert_project_disables).await?;
+    // The advisory cache cannot establish recovery readiness. Keep these observations
+    // separate from the path and lock checks that decide whether edits can coexist.
+    use shine_core::runtime::RecoveryCheck::{NoJournal, Ready};
+    let prepared = MigrationPlan::prepare(config, workspace, convert_project_disables).await;
+    let checks = crate::maintenance::recovery_checks(config).await;
+    let domains = [
+        checks.app_private,
+        checks.app_files,
+        checks.shell,
+        checks.sys,
+    ];
+    if domains.iter().any(|c| *c != NoJournal) {
+        crate::maintenance::print_recovery_checks(checks);
+    }
+    let mut plan = prepared?;
+    plan.verify()?;
+    for ((name, domain), check) in JOURNALS.into_iter().zip(domains) {
+        ensure!(
+            matches!(check, NoJournal | Ready),
+            "Migration stopped to preserve recovery evidence. Review shine {domain} recover in the same runtime, then retry shine state migrate."
+        );
+        ensure!(
+            ConfigInput::is_present(&config.shine_dir().join(name))? == (check == Ready),
+            "Recovery evidence changed. Run shine state check and retry migration."
+        );
+    }
     if plan.review.evidence.is_some() {
         println!(
             "  Shine 2.x ignores proxy.disable. Apply only after backing up the runtime and project and retiring 2.x on every machine using this project."
@@ -64,7 +90,16 @@ pub(crate) async fn migrate_with_workspace(
         );
     }
     if upgrading {
-        println!("{}", colors::dim("schema 2"));
+        println!("{}", colors::dim("schema 3"));
+        let account = crate::core_runtime::account_runtime(config).await?;
+        let os = crate::sys::detect_os_id().await?;
+        if matches!(os.as_str(), "macos" | "arch" | "ubuntu" | "windows")
+            && account.owns_sys_integration(&os).await?
+        {
+            plan.verify()?;
+            crate::sys::migrate_profile(config, os, dry_run, yes).await?;
+            plan.verify()?;
+        }
     }
     if dry_run {
         for file in &plan.files {
@@ -830,7 +865,7 @@ mod tests {
     #[test]
     fn pending_schema_warning_reports_old_schema() {
         let warning = pending_schema_warning(0).unwrap();
-        assert!(warning.contains("0 -> 2"));
+        assert!(warning.contains("0 -> 3"));
         assert!(pending_schema_warning(CURRENT_RUNTIME_SCHEMA_VERSION).is_none());
     }
 
@@ -1179,7 +1214,7 @@ mod tests {
             assert!(!config.config_path().exists());
             std::fs::remove_file(journal).unwrap();
         }
-        migrate_with_workspace(&config, Some(&workspace), false, false)
+        migrate_with_workspace(&config, Some(&workspace), false, false, false)
             .await
             .unwrap();
         assert_ne!(std::fs::read_to_string(workspace).unwrap(), original);
@@ -1204,7 +1239,8 @@ mod tests {
         let workspace = root.join("custom.toml");
         let original = "version=1\n[env]\nfiles=['base.toml']\n";
         std::fs::write(&workspace, original).unwrap();
-        let run = |preview| migrate_with_workspace(&config, Some(&workspace), preview, false);
+        let run =
+            |preview| migrate_with_workspace(&config, Some(&workspace), preview, false, false);
         run(true).await.unwrap();
         let app_lock = state.join("app-lifecycle.lock");
         assert!(!app_lock.exists());
@@ -1225,7 +1261,15 @@ mod tests {
         let journal = state.join("sys-operation-journal.toml");
         std::fs::write(&journal, "pending").unwrap();
         let blocker = crate::config::lock_runtime(&state).await.unwrap();
-        run(false).await.unwrap();
+        for dry in [true, false] {
+            assert!(
+                run(dry)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("shine sys recover")
+            );
+        }
         assert_eq!(std::fs::read_to_string(journal).unwrap(), "pending");
         assert_eq!(std::fs::read_to_string(config.config_path()).unwrap(), user);
         drop((blocker, env));

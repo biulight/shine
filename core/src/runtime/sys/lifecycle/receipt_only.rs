@@ -7,6 +7,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         entries: &[SysRunEntry],
         state: &mut ManagedSysState,
         ports: ManagedSysPorts<'_, impl RuntimeInteraction, impl RuntimeObserver>,
+        plan: &PlanV1,
+        files: &ReviewedSysFiles,
     ) -> Result<()> {
         let ManagedSysState { manifest, report } = state;
         let ManagedSysPorts {
@@ -14,7 +16,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             observer,
             approval,
         } = ports;
-        let plan = approval.map(|(plan, _)| plan);
+
         let admin_count = entries
             .iter()
             .filter(|entry| {
@@ -22,30 +24,31 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                     .receipt
                     .as_ref()
                     .is_some_and(SystemReceipt::requires_admin)
-                    && reviewed_step(plan, &entry.item_id).is_none_or(|step| {
+                    && reviewed_step(Some(plan), &entry.item_id).is_some_and(|step| {
                         step.action == PlanActionV1::Remove
                             && step.kind != Some(PlanStepKindV1::SysMissingFileReceiptRemoval)
                     })
             })
             .count();
-        if admin_count > 0
-            && !request.dry_run
-            && !self.context.running_as_admin
-            && !interaction.authorize_admin(admin_count).await?
-        {
-            for entry in entries {
-                report.lifecycle.push(
-                    LifecycleOutcomeV1::new(
-                        format!("sys/{}", entry.item_id),
-                        None::<String>,
-                        LifecycleStatus::Failed,
-                        [],
-                    )
-                    .with_diagnostic_code("sys_admin_not_authorized"),
-                );
+        if admin_count > 0 && !request.dry_run && !self.context.running_as_admin {
+            if !interaction.authorize_admin(admin_count).await? {
+                for entry in entries {
+                    report.lifecycle.push(
+                        LifecycleOutcomeV1::new(
+                            format!("sys/{}", entry.item_id),
+                            None::<String>,
+                            LifecycleStatus::Failed,
+                            [],
+                        )
+                        .with_diagnostic_code("sys_admin_not_authorized"),
+                    );
+                }
+                report.summary.failed = entries.len();
+                return Ok(());
             }
-            report.summary.failed = entries.len();
-            return Ok(());
+            // Do not adopt changes made while approval was waiting.
+            self.verify_configuration().await?;
+            files.recheck(self.host()).await?;
         }
         for entry in entries {
             let receipt = entry
@@ -56,36 +59,45 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 code: "sys_managed_item",
                 target: entry.label.clone(),
             });
-            let step = reviewed_step(plan, &entry.item_id);
+            let step = reviewed_step(Some(plan), &entry.item_id)
+                .context("Missing reviewed removal step")?;
+            let receipt_only = step.kind == Some(PlanStepKindV1::SysMissingFileReceiptRemoval);
             let _guard;
-            let (outcome, execution) = if step.is_some_and(|s| s.action == PlanActionV1::Preserve) {
+            let (outcome, execution) = if step.action == PlanActionV1::Preserve {
                 (Err(preserved_resource(receipt)), None)
-            } else if step
-                .is_some_and(|s| s.kind == Some(PlanStepKindV1::SysMissingFileReceiptRemoval))
-            {
-                // Never hand a receipt-only approval to the file removal path, even
-                // if identical content reappears while waiting for the lock.
-                receipt.ensure_supported()?;
-                let SystemReceipt::ManagedFile(file) = receipt else {
-                    bail!("expected a managed Sys file receipt");
-                };
-                _guard = self.action_io().acquire_privileged_operation().await?;
-                if file.backup.is_some()
-                    || self.sys_operation_journal_bytes().await?.is_some()
-                    || load_manifest_with_host(&self.host, &self.context.shine_dir).await?
-                        != *manifest
-                {
-                    bail!("Sys state changed; review removal again");
-                }
-                match self.host.metadata(&file.destination).await {
-                    Err(e) if e.is_not_found() => {}
-                    Err(e) => return Err(e.into_anyhow("checking missing managed Sys file")),
-                    Ok(_) => bail!("managed Sys file reappeared; review removal again"),
+            } else if receipt_only || (request.dry_run && entry.legacy_file().is_some()) {
+                let file = entry
+                    .legacy_file()
+                    .context("Expected a managed Sys file receipt")?;
+                if !request.dry_run {
+                    // A receipt-only approval must never remove a reappearing file.
+                    receipt.ensure_supported()?;
+                    _guard = self.action_io().acquire_privileged_operation().await?;
+                    if file.backup.is_some()
+                        || self.sys_operation_journal_bytes().await?.is_some()
+                        || load_manifest_with_host(&self.host, &self.context.shine_dir).await?
+                            != *manifest
+                    {
+                        bail!("Sys state changed; review removal again");
+                    }
+                    let rollback = crate::action::managed_file_rollback_path(&file.destination);
+                    for path in [&file.destination, &rollback] {
+                        match self.host.metadata(path).await {
+                            Err(e) if e.is_not_found() => {}
+                            Err(e) => {
+                                return Err(e.into_anyhow("checking missing managed Sys file"));
+                            }
+                            Ok(_) => bail!("Managed Sys path is occupied; review removal again"),
+                        }
+                    }
                 }
                 (
                     Ok(ResourceOutcome {
-                        changed: false,
-                        effects: Vec::new(),
+                        changed: !receipt_only,
+                        effects: (!receipt_only)
+                            .then_some(LifecycleEffect::ResourceRemovePreviewed)
+                            .into_iter()
+                            .collect(),
                         detail: file.destination.display().to_string(),
                         receipt: None,
                         restart_hint: file.restart_hint.clone(),
@@ -93,7 +105,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                     None,
                 )
             } else if let Some((plan, approval)) = approval {
-                match self.prepare_sys_removal_transaction(entry).await {
+                match self.prepare_sys_removal_transaction(entry, files).await {
                     Ok(Some(prepared)) => {
                         let execution = self
                             .execute_sys_action_approved(
@@ -101,7 +113,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                                 approval,
                                 prepared.action_ir,
                                 prepared.receipt,
-                                prepared.desired_content.as_deref(),
                             )
                             .await?;
                         (Ok(prepared.outcome), Some(execution))

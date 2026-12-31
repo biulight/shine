@@ -1,4 +1,5 @@
 mod metadata;
+use crate::runtime::metadata_diagnostic::COMPATIBILITY_HINT;
 pub use metadata::shell_catalog_command_names;
 use metadata::{ShellCategoryToml, normalize_shell_metadata_source, shell_logical_path};
 pub(super) use metadata::{is_native_shell_script, validate_declared_shell_sources};
@@ -1084,7 +1085,7 @@ impl<H> CoreRuntime<H> {
             .presets()
             .get(&metadata_path)
             .map(|metadata| {
-                toml::from_slice::<ShellCategoryToml>(metadata)
+                crate::runtime::metadata_diagnostic::parse::<ShellCategoryToml>(metadata)
                     .with_context(|| format!("failed to parse {metadata_path}"))
                     .map(|parsed| parsed.files)
             })
@@ -1095,7 +1096,9 @@ impl<H> CoreRuntime<H> {
                 let runtime = match entry.runtime.as_deref() {
                     None | Some("native") => LinkRuntime::Native,
                     Some("bun") => LinkRuntime::Bun,
-                    Some(other) => bail!("unsupported runtime `{other}` (expected `bun`)"),
+                    Some(other) => bail!(
+                        "unsupported runtime `{other}` (expected `bun`). {COMPATIBILITY_HINT}"
+                    ),
                 };
                 let source = normalize_shell_metadata_source(&entry.source, runtime)
                     .with_context(|| format!("invalid source in {metadata_path}"))?;

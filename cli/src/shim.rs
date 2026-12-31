@@ -132,6 +132,14 @@ fn parse_preset_target(target: &str) -> Result<(Option<PresetKind>, &str)> {
     let (kind, category) = match target.split_once('/') {
         Some(("app", category)) => (Some(PresetKind::App), category),
         Some(("shell", category)) => (Some(PresetKind::Shell), category),
+        Some(("sys", item))
+            if !item.is_empty() && !item.contains('/') && !item.chars().any(char::is_control) =>
+        {
+            bail!(
+                "Sys items use separate commands. Inspect this item with `shine sys info {}`.",
+                crate::shell_quote::command_positionals(&[item])
+            )
+        }
         Some((kind, _)) => bail!(
             "unsupported preset target kind `{}`; expected app/<category> or shell/<category>[/<command>]",
             escape_controls(kind)
@@ -221,7 +229,7 @@ fn bail_ambiguous<T>(category: &str) -> Result<T> {
 fn bail_shim_missing<T>(category: &str) -> Result<T> {
     let category = escape_controls(category);
     bail!(
-        "preset category not found in shell or app presets: {category}\nRun `shine shell list` or `shine app list` to see available categories."
+        "preset category not found in shell or app presets: {category}\nUse `shine info <COMMAND>` to find its category or browse `shine list --available`."
     )
 }
 
@@ -242,11 +250,9 @@ mod tests {
         let missing = bail_shim_missing::<()>(category).unwrap_err().to_string();
         assert_eq!(missing.lines().count(), 2);
         assert!(missing.contains(r"demo\nFORGED\r\t\u{1b}"));
-        assert!(
-            missing.ends_with(
-                "Run `shine shell list` or `shine app list` to see available categories."
-            )
-        );
+        assert!(missing.ends_with(
+            "Use `shine info <COMMAND>` to find its category or browse `shine list --available`."
+        ));
         let ambiguous = bail_ambiguous::<()>(category).unwrap_err().to_string();
         assert!(ambiguous.contains("original category argument"));
         assert!(!ambiguous.contains(r"app/demo\n"));

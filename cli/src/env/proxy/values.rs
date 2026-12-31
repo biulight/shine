@@ -77,7 +77,11 @@ type Selection<'a> = Vec<(String, StoredValue<'a>)>;
 
 /// None means no logical key was present. A partial match is terminal even
 /// when the other scope could provide the entire rule.
-fn select<'a>(layers: &'a [EnvLayer], specs: &[EnvVarSpec]) -> Result<Option<Selection<'a>>> {
+fn select<'a>(
+    scope: &str,
+    layers: &'a [EnvLayer],
+    specs: &[EnvVarSpec],
+) -> Result<Option<Selection<'a>>> {
     let lookup = |key: &str| {
         layers
             .iter()
@@ -85,6 +89,7 @@ fn select<'a>(layers: &'a [EnvLayer], specs: &[EnvVarSpec]) -> Result<Option<Sel
             .find_map(|layer| layer.values.get(key).map(String::as_str))
     };
     let mut selected = Vec::new();
+    let mut missing = BTreeSet::new();
     for spec in specs {
         let key = secret_key(&spec.source);
         let stored = if let Some(value) = lookup(&key) {
@@ -93,13 +98,15 @@ fn select<'a>(layers: &'a [EnvLayer], specs: &[EnvVarSpec]) -> Result<Option<Sel
             ensure!(!value.contains('\0'), "proxy value contains NUL");
             StoredValue::Plaintext(value)
         } else {
+            missing.insert(spec.source.as_str());
             continue;
         };
         selected.push((spec.target.clone(), stored));
     }
     ensure!(
-        selected.is_empty() || selected.len() == specs.len(),
-        "incomplete proxy values; provide all required keys in one scope"
+        selected.is_empty() || missing.is_empty(),
+        "incomplete proxy values in {scope} scope. Missing: {}. Provide all keys in one scope.",
+        missing.into_iter().collect::<Vec<_>>().join(", ")
     );
     Ok((!selected.is_empty()).then_some(selected))
 }
@@ -203,7 +210,14 @@ async fn prepare_enabled(mut prepared: Prepared, command: &str, windows: bool) -
         Default::default()
     };
     let user;
-    let selected = if let Some(selected) = select(&project, &specs)? {
+    let keys = || {
+        specs
+            .iter()
+            .map(|s| s.source.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let selected = if let Some(selected) = select("project", &project, &specs)? {
         selected
     } else {
         ensure!(
@@ -212,7 +226,8 @@ async fn prepare_enabled(mut prepared: Prepared, command: &str, windows: bool) -
         );
         ensure!(
             *source == ProxySource::Inherit,
-            "proxy requires all values in the project"
+            "proxy requires all values in the project. Missing: {}",
+            keys()
         );
         let user_inputs;
         // Bracket the resolver's Git verification with the same evidence
@@ -221,7 +236,8 @@ async fn prepare_enabled(mut prepared: Prepared, command: &str, windows: bool) -
         (user, user_inputs) = config.capture_user_env().await?;
         prepared.user_overlay = Some(user.iter().any(|layer| layer.kind == EnvLayerKind::Overlay));
         inputs.extend(user_inputs);
-        select(&user, &specs)?.context("missing user proxy values")?
+        select("user", &user, &specs)?
+            .with_context(|| format!("missing user proxy values: {}", keys()))?
     };
     // Main configuration files were already observed during grant and project lookup.
     for input in inputs {

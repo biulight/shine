@@ -52,24 +52,34 @@ fn read_asset(root: &Path, path: &str) -> Result<Vec<u8>> {
     Overlay::open(root)?.read(Path::new(path))
 }
 
-pub(crate) fn read_completion_asset_bytes(
-    path: &str,
+/// Optional diagnostics and completion only. Never use live bytes to approve a Plan.
+pub(crate) fn sys_catalog_entry(
+    os: &str,
     external_root: Option<&Path>,
     overlay_root: Option<&Path>,
-) -> Option<Vec<u8>> {
-    if let Some(root) = overlay_root {
-        match read_asset(root, path) {
-            Ok(bytes) => return Some(bytes),
+) -> Option<shine_core::runtime::LoadedSysPreset> {
+    let category = format!("sys/{os}");
+    let path = format!("{category}/shine.toml");
+    let parse = |root: &Path, bytes: Vec<u8>| {
+        Some(shine_core::runtime::LoadedSysPreset {
+            manifest: shine_core::runtime::parse_sys_manifest(std::str::from_utf8(&bytes).ok()?)
+                .ok()?,
+            root: root.join(&category),
+        })
+    };
+    for root in overlay_root.into_iter().chain(external_root) {
+        match read_asset(root, &path) {
+            Ok(bytes) => return parse(root, bytes),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
             Err(_) => return None,
         }
     }
-    match external_root {
-        Some(root) => read_asset(root, path).ok(),
-        None => read_embedded_asset_bytes(path),
+    if external_root.is_some() {
+        return None;
     }
+    parse(Path::new(""), read_embedded_asset_bytes(&path)?)
 }
 
 /// Read names and the winning Shell manifests. Tab completion never needs script contents.

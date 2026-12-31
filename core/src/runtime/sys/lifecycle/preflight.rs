@@ -45,7 +45,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                         matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
                     }
                     None => !self
-                        .sys_managed_up_to_date(&request.os_id, item, previous)
+                        .sys_managed_up_to_date(&request.os_id, item)
                         .await
                         .unwrap_or(false),
                 };

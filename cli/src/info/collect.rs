@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Clone)]
 pub(crate) struct AppInfoFile {
+    pub(super) restore: bool,
     pub(crate) secret: Option<shine_core::runtime::secret_files::SecretFileState>,
     pub(crate) category: AppCategory,
     pub(crate) file: AppFile,
@@ -76,6 +77,9 @@ pub(crate) fn app_info_file_from_inspection(
     file: shine_core::runtime::AppFileInspection,
 ) -> Option<AppInfoFile> {
     Some(AppInfoFile {
+        restore: file.status == FileStatus::Missing
+            && shine_core::frontend::app_update_operation(&file)
+                == Some(shine_core::frontend::InspectionOperationV1::Upgrade),
         secret: file.secret,
         manual: file.manual,
         category: file.category,

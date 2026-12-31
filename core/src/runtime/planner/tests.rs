@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::OpaqueCodeScopeV1;
 use crate::runtime::{
     FileMetadata, HostError, HostOperation, InMemoryHost, PresetSnapshot, PresetSourceKind,
-    RuntimeContext, RuntimePlatform, SplitDnsState,
+    RuntimeContext, RuntimePlatform, SplitDnsRequest, SplitDnsState, SysRunEntry,
 };
 use crate::runtime::{RecoveryCheck, RecoveryChecks, RecoveryIssue};
 use std::future::Future;
@@ -437,7 +437,6 @@ fn bootstrap_request() -> SysBootstrapPlanRequest {
         os_id: "ubuntu".to_string(),
         item_ids: vec!["tool".to_string()],
         sys_shell: "bash".to_string(),
-        force_profile: false,
         input_versions: PlanningInputVersions::default(),
     }
 }

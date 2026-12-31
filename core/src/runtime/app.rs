@@ -123,6 +123,10 @@ pub struct AppFile {
 }
 
 impl AppFile {
+    pub(super) fn is_static_copy(&self) -> bool {
+        self.generator.is_none() && self.install_strategy.is_copy()
+    }
+
     pub(super) fn logical_source(&self, category: &str) -> String {
         logical_app_source_key(category, &self.source_rel)
     }
@@ -645,6 +649,10 @@ where
             self.verify_action_inputs().await?;
         }
         let is_managed = previous.is_some();
+        if is_managed && file.is_static_copy() {
+            // Missing and forced copies can reach this path without an update action.
+            self.copy_destination_metadata(destination).await?;
+        }
         match &file.install_strategy {
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(

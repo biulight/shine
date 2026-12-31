@@ -21,7 +21,7 @@ impl Fixture {
         }
         fs::write(
             root.join("state/config.toml"),
-            "schema_version = 2\n[env]\nENABLE = '1'\n",
+            "schema_version = 3\n[env]\nENABLE = '1'\n",
         )
         .unwrap();
         let now = SystemTime::now()
@@ -134,6 +134,31 @@ impl Drop for Fixture {
 }
 fn success(output: &Output) {
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn wrong_targets_suggest_inspection_without_installing() {
+    let f = Fixture::new();
+    f.app(false);
+    for (args, hint) in [
+        (
+            &["install", "sys/fzf", "--dry-run"][..],
+            "shine sys info fzf",
+        ),
+        (&["update", "sys/fzf"], "shine sys info --diff fzf"),
+        (&["install", "absent", "--dry-run"], "shine info <COMMAND>"),
+        (
+            &["app", "install", "app/demo", "--dry-run"],
+            "shine app info demo",
+        ),
+    ] {
+        let out = f.run(args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(hint),
+            "{args:?} {out:?}"
+        );
+    }
+    assert!(!f.0.join("state/app-manifest.toml").exists());
 }
 
 #[test]
@@ -455,7 +480,7 @@ fn shell_update_diffs_explain_shared_snapshot_files_without_writing_state() {
     }
     success(&fixture.run(&["shell", "install", "demo", "--yes"]));
     let config = format!(
-        "schema_version = 2\npresets_overlay_dir = {:?}\n",
+        "schema_version = 3\npresets_overlay_dir = {:?}\n",
         fixture.0.join("overlay").to_str().unwrap()
     );
     fs::write(state.join("config.toml"), &config).unwrap();
@@ -602,7 +627,7 @@ fn shell_snapshot_diffs_deduplicate_aliases_and_preserve_rendered_changes() {
         fs::write(preset.join(script), "# ORIGINAL @@VALUE@@\n").unwrap();
         fs::write(
             state.join("config.toml"),
-            "schema_version=2\n[env]\nVALUE='before'\n",
+            "schema_version=3\n[env]\nVALUE='before'\n",
         )
         .unwrap();
         for target in ["shell/demo/first", "shell/demo/second"] {
@@ -612,7 +637,7 @@ fn shell_snapshot_diffs_deduplicate_aliases_and_preserve_rendered_changes() {
         fs::write(preset.join(script), "# MODIFIED @@VALUE@@\n").unwrap();
         fs::write(
             state.join("config.toml"),
-            "schema_version=2\n[env]\nVALUE='after'\n",
+            "schema_version=3\n[env]\nVALUE='after'\n",
         )
         .unwrap();
         let receipt = fs::read(state.join("shell-manifest.toml")).unwrap();
@@ -848,7 +873,7 @@ fn shell_diff_missing_paths_escape_controls_without_repairing_state() {
         fs::rename(&fixture.0, &root).unwrap();
         fixture.0 = root;
         let state = fixture.0.join("state");
-        let config = format!("schema_version=2\nexternal_shell_mode='{mode}'\n");
+        let config = format!("schema_version=3\nexternal_shell_mode='{mode}'\n");
         fs::write(state.join("config.toml"), &config).unwrap();
         let preset = state.join("presets/shell/demo");
         fs::create_dir_all(&preset).unwrap();
@@ -1136,91 +1161,6 @@ fn shell_info_hints_preserve_category_arguments_before_and_after_install() {
             receipt
         );
     }
-}
-
-#[tokio::test]
-async fn upgrade_summaries_keep_sys_preservation_failures_and_partial_success() {
-    let fixture = Fixture::new();
-    let os_id = cli::sys::detect_os_id().await.unwrap();
-    let preset = fixture.0.join("state/presets/sys").join(os_id);
-    fs::create_dir_all(&preset).unwrap();
-    let mut metadata = "version = 2\n".to_string();
-    for id in ["demo", "other"] {
-        let destination = fixture.0.join("home").join(format!("{id}.txt"));
-        fs::write(preset.join(format!("{id}.txt")), "v1\n").unwrap();
-        metadata.push_str(&format!("[[items]]\nid = {id:?}\nlabel = {id:?}\nmode = 'managed'\ndriver = 'managed-file'\n[items.config]\nsource = '{id}.txt'\ntarget = {:?}\n", destination.to_str().unwrap()));
-    }
-    fs::write(preset.join("shine.toml"), metadata).unwrap();
-    for id in ["demo", "other"] {
-        success(&fixture.run(&["sys", "apply", id, "--yes"]));
-    }
-    let receipt_path = fixture.0.join("state/sys-manifest.toml");
-    let receipt = fs::read(&receipt_path).unwrap();
-    let unchanged = fixture.run(&["upgrade", "--yes"]);
-    success(&unchanged);
-    assert!(
-        stdout(&unchanged).contains("Nothing to upgrade."),
-        "{unchanged:?}"
-    );
-
-    fs::write(fixture.0.join("home/demo.txt"), "user edit\n").unwrap();
-    fs::write(preset.join("demo.txt"), "v2\n").unwrap();
-    for args in [
-        vec!["upgrade", "sys/demo", "--yes"],
-        vec!["upgrade", "--yes"],
-        vec!["upgrade", "--verbose", "--yes"],
-    ] {
-        let output = fixture.run(&args);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        let text = stdout(&output);
-        let summary = text
-            .lines()
-            .find(|line| line.starts_with("Upgrade incomplete"))
-            .unwrap_or_else(|| panic!("{text}"));
-        assert!(
-            summary.contains("1 user-modified (kept)") && summary.contains("1 failed"),
-            "{summary}"
-        );
-        assert!(
-            !text.contains("nothing changed") && !text.contains("Nothing to upgrade."),
-            "{text}"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("configuration item(s) failed"),
-            "{output:?}"
-        );
-        assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
-        assert_eq!(
-            fs::read(fixture.0.join("home/demo.txt")).unwrap(),
-            b"user edit\n"
-        );
-    }
-    fixture.app(false);
-    success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    fs::write(
-        fixture.0.join("state/presets/app/demo/config.txt"),
-        "static-v2\n",
-    )
-    .unwrap();
-    let partial = fixture.run(&["upgrade", "--yes"]);
-    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
-    let text = stdout(&partial);
-    let summary = text
-        .lines()
-        .find(|line| line.starts_with("Upgrade incomplete"))
-        .unwrap_or_else(|| panic!("{partial:?}"));
-    for expected in ["1 preset updated", "1 user-modified (kept)", "1 failed"] {
-        assert!(summary.contains(expected), "{summary}");
-    }
-    assert_eq!(
-        fs::read(fixture.0.join("home/demo.txt")).unwrap(),
-        b"user edit\n"
-    );
-    assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
-    assert_eq!(
-        fs::read(fixture.0.join("destination/config.txt")).unwrap(),
-        b"static-v2\n"
-    );
 }
 
 #[test]
@@ -1911,7 +1851,7 @@ fn missing_shell_hints_preserve_special_names_and_dry_run_state() {
         let fixture = Fixture::new();
         fs::write(
             fixture.0.join("state/config.toml"),
-            "schema_version = 2\nexternal_shell_mode = 'snapshot'\n",
+            "schema_version = 3\nexternal_shell_mode = 'snapshot'\n",
         )
         .unwrap();
         let preset = fixture.write_shell_tool(category, "# never executed\n");
@@ -2015,7 +1955,7 @@ fn shell_trust_remediation_preserves_target_and_required_mode_without_enrolling(
     for live in [false, true] {
         let fixture = Fixture::new();
         let config = format!(
-            "schema_version = 2\nexternal_shell_mode = '{}'\n",
+            "schema_version = 3\nexternal_shell_mode = '{}'\n",
             if live { "live" } else { "snapshot" }
         );
         fs::write(fixture.0.join("state/config.toml"), &config).unwrap();
@@ -2080,7 +2020,8 @@ fn status_keeps_receipt_only_apps_visible_and_preserves_the_true_empty_state() {
         let output = fixture.run(&args);
         success(&output);
         assert!(
-            stdout(&output).contains("Nothing installed yet."),
+            stdout(&output).contains("shine list --available")
+                && !stdout(&output).contains("shine app install"),
             "{output:?}"
         );
         assert!(!stdout(&output).contains("Preset source missing"));
@@ -2153,10 +2094,15 @@ async fn sys_all_catalog_limits_guidance_to_current_os_without_changing_lookup()
         let mut metadata = "version = 2\n".to_string();
         for id in ["shared", unique] {
             fs::write(preset.join(format!("{id}.txt")), "source\n").unwrap();
-            metadata.push_str(&format!("[[items]]\nid = {id:?}\nlabel = '{label} {id}'\nmode = 'managed'\ndriver = 'managed-file'\n[items.config]\nsource = '{id}.txt'\ntarget = {:?}\n", fixture.0.join(format!("{os_id}-{id}.txt")).to_str().unwrap()));
+            metadata.push_str(&format!("[[items]]\nid = {id:?}\nlabel = '{label} {id}'\nmode = 'managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n"));
         }
         fs::write(preset.join("shine.toml"), metadata).unwrap();
     }
+    fs::write(
+        fixture.0.join("state/shine.env.toml"),
+        "DOMAIN='corp.test'\nSERVERS='10.0.0.1'\n",
+    )
+    .unwrap();
     let config = fs::read(fixture.0.join("state/config.toml")).unwrap();
     let all = fixture.run(&["sys", "list", "--all"]);
     success(&all);
@@ -2168,13 +2114,13 @@ async fn sys_all_catalog_limits_guidance_to_current_os_without_changing_lookup()
     );
     assert!(text.contains("Commands use the current OS"), "{text}");
     assert_eq!(
-        text.matches("Run: shine sys apply shared").count(),
+        text.matches("Run: shine sys enable shared").count(),
         1,
         "{text}"
     );
-    assert!(text.contains("Run: shine sys apply local-only"), "{text}");
+    assert!(text.contains("Run: shine sys enable local-only"), "{text}");
     assert!(
-        !text.contains("Run: shine sys apply foreign-only"),
+        !text.contains("Run: shine sys enable foreign-only"),
         "{text}"
     );
     let local = fixture.run(&["sys", "list"]);
@@ -2196,10 +2142,10 @@ async fn sys_all_catalog_limits_guidance_to_current_os_without_changing_lookup()
     let info = fixture.run(&["sys", "info", "foreign-only"]);
     assert_eq!(info.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&info.stderr).contains("unknown sys item"));
-    let apply = fixture.run(&["sys", "apply", "shared", "--dry-run"]);
+    let apply = fixture.run(&["sys", "enable", "shared", "--dry-run"]);
     success(&apply);
     assert!(stdout(&apply).contains("Local shared"), "{apply:?}");
-    let apply = fixture.run(&["sys", "apply", "foreign-only", "--dry-run"]);
+    let apply = fixture.run(&["sys", "enable", "foreign-only", "--dry-run"]);
     assert_eq!(apply.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&apply.stderr).contains("unknown sys item"));
     for os_id in [os.as_str(), foreign] {
@@ -2344,7 +2290,7 @@ fn manual_blank_trigger_never_runs_or_promises_refresh() {
     for value in ["", "   "] {
         fs::write(
             fixture.0.join("state/config.toml"),
-            format!("schema_version = 2\n[env]\nENABLE = '{value}'\n"),
+            format!("schema_version = 3\n[env]\nENABLE = '{value}'\n"),
         )
         .unwrap();
         let out = fixture.run(&["update", "app/demo/manual.txt", "--run-generators"]);
@@ -2405,7 +2351,7 @@ fn manual_json_inspection_distinguishes_occupied_keys_and_receipt_only_moves() {
     let personal = format!("{header}managed_keys = ['b']\n");
     fs::write(&meta, &personal).unwrap();
     success(&fixture.run(&["upgrade", "app/demo", "--yes"]));
-    fs::write(fixture.0.join("state/config.toml"), "schema_version = 2\n").unwrap();
+    fs::write(fixture.0.join("state/config.toml"), "schema_version = 3\n").unwrap();
     let receipt = fixture.app_manifest_bytes();
     let before = fs::read(&dest).unwrap();
     for moved in [false, true] {
@@ -2862,7 +2808,11 @@ fn shell_catalog_lists_only_command_summaries_and_missing_runtimes() {
         let output = fixture.run_command(command);
         success(&output);
         let text = stdout(&output);
-        let suffix = if bun_available { "" } else { " [Bun missing]" };
+        let suffix = if bun_available {
+            ""
+        } else {
+            " [Bun not on PATH]"
+        };
         let expected = format!(
             concat!(
                 "Shell Preset Categories\n\n",
@@ -2963,7 +2913,7 @@ fn shell_catalog_uses_active_overlay_in_both_base_modes() {
         .unwrap();
         for with_overlay in [false, true] {
             let config_text = format!(
-                "schema_version = 2\n{}",
+                "schema_version = 3\n{}",
                 if with_overlay {
                     format!("presets_overlay_dir = {:?}\n", overlay.to_str().unwrap())
                 } else {
@@ -3028,7 +2978,7 @@ fn embedded_shell_catalog_does_not_read_invalid_trust_but_runtime_paths_still_do
         fs::rename(fixture.0.join("state"), fixture.0.join("home/.shine")).unwrap();
         fs::write(fixture.0.join("shine.config.toml"), "broken=[").unwrap();
         let user_config = fixture.0.join("home/.shine/config.toml");
-        let user_text = "schema_version = 2\n";
+        let user_text = "schema_version = 3\n";
         fs::write(&user_config, user_text).unwrap();
         let commands = [vec!["shell", "list"], vec!["list", "--available", "shell"]];
         let baseline: Vec<_> = commands
@@ -3199,7 +3149,7 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
     // Install its fallback with the generator disabled, retaining the exact source identity.
     let config = fixture.0.join("state/config.toml");
     let enabled = fs::read(&config).unwrap();
-    fs::write(&config, "schema_version = 2\n").unwrap();
+    fs::write(&config, "schema_version = 3\n").unwrap();
     success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
     fs::write(config, enabled).unwrap();
@@ -3239,7 +3189,7 @@ async fn global_sys_change_details_escape_recorded_values_without_touching_resou
     let os_id = cli::sys::detect_os_id().await.unwrap();
     let preset = fixture.0.join("state/presets/sys").join(&os_id);
     fs::create_dir_all(&preset).unwrap();
-    fs::write(fixture.0.join("state/config.toml"), "schema_version=2\n[env]\nPRIVATE_DNS_DOMAIN='example.test'\nPRIVATE_DNS_SERVERS='1.1.1.1'\n").unwrap();
+    fs::write(fixture.0.join("state/config.toml"), "schema_version=3\n[env]\nPRIVATE_DNS_DOMAIN='example.test'\nPRIVATE_DNS_SERVERS='1.1.1.1'\n").unwrap();
     fs::write(preset.join("shine.toml"), "version=2\n[[items]]\nid='demo'\nlabel='DNS demo'\nmode='managed'\ndriver='split-dns'\nrequired_env=['PRIVATE_DNS_DOMAIN','PRIVATE_DNS_SERVERS']\n[items.config]\ndomain_env='PRIVATE_DNS_DOMAIN'\nservers_env='PRIVATE_DNS_SERVERS'\n").unwrap();
     let old = toml::Value::String("old\nFORGED\r\t\u{1b}".into()).to_string();
     let receipt = format!(
@@ -3252,13 +3202,12 @@ async fn global_sys_change_details_escape_recorded_values_without_touching_resou
         assert!(output.stderr.is_empty(), "{output:?}");
         let text = stdout(&output);
         assert!(
-            text.contains(r"Domain: old\nFORGED\r\t\u{1b} -> example.test"),
-            "{text:?}"
+            text.contains("check incomplete")
+                || text.contains("Resource missing")
+                || text.contains("Present, update available"),
+            "{text}"
         );
-        assert!(
-            text.contains(r"Resource: old\nFORGED\r\t\u{1b} -> "),
-            "{text:?}"
-        );
+        assert!(!text.contains("FORGED") && !text.contains("8.8.8.8"));
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
         assert!(!text.contains("\nFORGED"));
     }
@@ -3459,6 +3408,118 @@ fn update_query_qualified_shell_ignores_unrelated_app_metadata_but_keeps_aliases
     assert_eq!(fs::read(receipts).unwrap(), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn static_app_blocks_final_links_without_following_or_restoring_them() {
+    use std::os::unix::fs::symlink;
+
+    for backup in [false, true] {
+        let f = Fixture::new();
+        f.app(false);
+        let real = f.0.join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, f.0.join("destination")).unwrap();
+        let dest = real.join("config.txt");
+        if backup {
+            fs::write(&dest, "original").unwrap();
+        }
+        success(&f.run(&["app", "install", "demo", "--yes"]));
+        let receipt = f.app_manifest_bytes();
+        let other = f.0.join("private");
+        fs::rename(&dest, &other).unwrap();
+        symlink(&other, &dest).unwrap();
+        fs::write(f.0.join("state/presets/app/demo/config.txt"), "new").unwrap();
+
+        for content in [Some("static-v1\n"), Some("private edits"), None] {
+            match content {
+                Some(text) => fs::write(&other, text).unwrap(),
+                None => fs::remove_file(&other).unwrap(),
+            }
+            for args in [
+                &["update"][..],
+                &["update", "--diff"],
+                &["update", "app/demo", "--diff"],
+            ] {
+                let out = f.run(args);
+                success(&out);
+                let text = stdout(&out);
+                assert!(
+                    text.contains("symbolic link")
+                        && !text.contains("destination missing")
+                        && !text.contains("shine upgrade app/demo")
+                        && !text.contains("Review restoration")
+                        && !text.contains("private edits"),
+                    "{text}"
+                );
+            }
+            for args in [
+                &["upgrade", "app/demo", "--yes"][..],
+                &["app", "install", "demo", "--replace-managed", "--yes"],
+            ] {
+                let out = f.run(args);
+                assert!(!out.status.success(), "{out:?}");
+            }
+            assert_eq!(fs::read_link(&dest).unwrap(), other);
+            assert_eq!(fs::read_to_string(&other).ok().as_deref(), content);
+            assert_eq!(f.app_manifest_bytes(), receipt);
+            assert_eq!(
+                fs::read_to_string(real.join("config.txt.shine.bak"))
+                    .ok()
+                    .as_deref(),
+                backup.then_some("original")
+            );
+        }
+        fs::remove_file(&dest).unwrap();
+        fs::write(&dest, "static-v1\n").unwrap();
+        success(&f.run(&["upgrade", "app/demo", "--yes"]));
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+    }
+}
+
+#[test]
+fn missing_static_app_is_reported_before_restore_and_keeps_original_backup() {
+    for backup in [false, true] {
+        let f = Fixture::new();
+        f.app(false);
+        let dest = f.0.join("destination/config.txt");
+        if backup {
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(&dest, "original").unwrap();
+        }
+        success(&f.run(&["app", "install", "demo", "--yes"]));
+        for desired in ["static-v1\n", "static-v2\n"] {
+            let before = f.app_manifest_bytes();
+            fs::remove_file(&dest).unwrap();
+            fs::write(f.0.join("state/presets/app/demo/config.txt"), desired).unwrap();
+            for args in [
+                &["update"][..],
+                &["update", "--diff"],
+                &["update", "--verbose"],
+                &["update", "app/demo"],
+                &["update", "app/demo/config.txt", "--verbose"],
+            ] {
+                let out = f.run(args);
+                success(&out);
+                let text = stdout(&out);
+                assert!(
+                    text.contains("destination missing") && text.contains("shine upgrade app/demo"),
+                    "{args:?} {text}"
+                );
+                assert!(!dest.exists());
+                assert_eq!(f.app_manifest_bytes(), before);
+            }
+            success(&f.run(&["upgrade", "app/demo", "--yes"]));
+            assert_eq!(fs::read_to_string(&dest).unwrap(), desired);
+        }
+        success(&f.run(&["app", "uninstall", "demo", "--yes"]));
+        if backup {
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+        } else {
+            assert!(!dest.exists());
+        }
+    }
+}
+
 #[test]
 fn update_query_reports_only_user_modified_files_that_would_relocate() {
     let fixture = Fixture::new();
@@ -3497,6 +3558,11 @@ fn update_query_reports_only_user_modified_files_that_would_relocate() {
             .filter(|line| line.contains("relocation skipped"))
             .collect::<Vec<_>>();
         assert_eq!(skipped.len(), 1, "{args:?}: {text}");
+        assert_eq!(
+            text.contains("Local changes preserved"),
+            args.contains(&"app/demo")
+        );
+        assert!(!text.contains("personal edits"));
         assert!(skipped[0].contains("demo/config.txt"), "{text}");
         assert!(
             !text.contains("Nothing to update.") && !text.contains("Run `shine upgrade"),
@@ -3859,7 +3925,7 @@ fn update_names_only_layers_contributing_to_the_blocked_app() {
     fs::write(
         fixture.0.join("state/config.toml"),
         format!(
-            "schema_version = 2\npresets_overlay_dir = {:?}\n[env]\nENABLE = '1'\n",
+            "schema_version = 3\npresets_overlay_dir = {:?}\n[env]\nENABLE = '1'\n",
             overlay.to_str().unwrap()
         ),
     )
@@ -3936,7 +4002,7 @@ fn verbose_generator_lint_hint_requires_a_complete_source_tree() {
     fs::write(
         fixture.0.join("state/config.toml"),
         format!(
-            "schema_version = 2\npresets_overlay_dir = {:?}\n[env]\nENABLE = '1'\n",
+            "schema_version = 3\npresets_overlay_dir = {:?}\n[env]\nENABLE = '1'\n",
             overlay.to_str().unwrap()
         ),
     )
@@ -3995,7 +4061,7 @@ fn verbose_update_reports_the_shared_surge_generator_once_before_inventory() {
     fs::create_dir_all(overlay.join("app/surge")).unwrap();
     fs::write(overlay.join("app/surge").join(files[0]), "overlay data").unwrap();
     fs::write(fixture.0.join("state/config.toml"), format!(
-        "schema_version = 2\npresets_overlay_dir = {:?}\n[env]\nSURGE_SUBSCRIPTION_URL = 'private-input'\nW_GET_CLOUD_SURGE_SUBSCRIPTION_URL = 'other-private-input'\n",
+        "schema_version = 3\npresets_overlay_dir = {:?}\n[env]\nSURGE_SUBSCRIPTION_URL = 'private-input'\nW_GET_CLOUD_SURGE_SUBSCRIPTION_URL = 'other-private-input'\n",
         overlay.to_str().unwrap()
     )).unwrap();
     // A local release-cache failure exercises the independent version warning offline.
@@ -4180,7 +4246,7 @@ fn compact_and_verbose_update_group_shared_generator_reports() {
 }
 
 #[tokio::test]
-async fn verbose_status_keeps_current_pending_and_missing_managed_sys_entries() {
+async fn verbose_status_keeps_retired_sys_entries() {
     let fixture = Fixture::new();
     let os_id = cli::sys::detect_os_id().await.unwrap();
     let preset = fixture.0.join("state/presets/sys").join(&os_id);
@@ -4216,69 +4282,16 @@ async fn verbose_status_keeps_current_pending_and_missing_managed_sys_entries() 
         stdout(&listed).lines().any(|line| line.trim() == "demo"),
         "{listed:?}"
     );
-    for expected in [
-        "up-to-date (recorded)",
-        "update available",
-        "preset missing; recorded entry preserved",
-    ] {
-        let output = fixture.run(&["update", "--verbose"]);
-        success(&output);
-        let text = stdout(&output);
-        assert!(
-            text.contains("System Configs") && text.contains("Demo system config"),
-            "{output:?}"
-        );
-        assert!(text.contains(expected), "{output:?}");
-        assert!(!text.contains("Nothing installed yet"), "{output:?}");
-        assert_eq!(
-            text.lines().filter(|line| line.contains("(demo)")).count(),
-            1,
-            "{text}"
-        );
-        assert_eq!(
-            text.lines().filter(|line| line.contains("(other)")).count(),
-            1,
-            "{text}"
-        );
-        assert_eq!(
-            text.matches("up-to-date (recorded)").count(),
-            if expected == "up-to-date (recorded)" {
-                2
-            } else {
-                1
-            },
-            "{text}"
-        );
-        for id in ["demo", "other"] {
-            assert_eq!(
-                fs::read(fixture.0.join("home").join(format!("{id}.txt"))).unwrap(),
-                content
-            );
-        }
-        if expected == "up-to-date (recorded)" {
-            fs::write(preset.join("demo.txt"), b"new desired content\n").unwrap();
-        } else if expected == "update available" {
-            fs::write(preset.join("shine.toml"), &remaining_metadata).unwrap();
-        }
-    }
-    // A removed item is still recorded, but cannot supply a desired state.
-    for args in [&["update"][..], &["update", "--diff"]] {
+    for args in [&["update", "--verbose"][..], &["update", "--diff"]] {
         let out = fixture.run(args);
         success(&out);
-        let text = stdout(&out);
-        assert!(
-            text.contains("sys/demo") && text.contains("preset missing"),
-            "{text}"
+        assert!(!stdout(&out).contains("update available"), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("state/sys-manifest.toml")).unwrap(),
+            receipt
         );
-        assert!(
-            !text.contains("sys/other") && !text.contains("Nothing to update."),
-            "{text}"
-        );
+        fs::write(preset.join("shine.toml"), &remaining_metadata).unwrap();
     }
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("state/sys-manifest.toml")).unwrap(),
-        receipt
-    );
 }
 
 #[test]
@@ -4531,7 +4544,7 @@ async fn available_overview_prints_one_source_header_and_reuses_scoped_catalogs(
     fs::create_dir(state.join("overlay")).unwrap();
     fs::write(
         state.join("config.toml"),
-        "schema_version = 2\npresets_overlay_dir = 'overlay'\n",
+        "schema_version = 3\npresets_overlay_dir = 'overlay'\n",
     )
     .unwrap();
     let shell = state.join("presets/shell/demo");
@@ -4587,7 +4600,7 @@ async fn available_overview_keeps_its_snapshot_when_sources_change_between_secti
     let state = fixture.0.join("state");
     fs::write(
         state.join("config.toml"),
-        "schema_version = 2\npresets_overlay_dir = 'overlay'\n",
+        "schema_version = 3\npresets_overlay_dir = 'overlay'\n",
     )
     .unwrap();
     let shell = state.join("presets/shell/demo");

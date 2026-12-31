@@ -75,6 +75,9 @@ class PathHints(unittest.TestCase):
         subprocess.run(["bash", "-c", command], env=self.env, check=True)
 
     def run_bash_startup(self, flags, command, *, env=None, timeout=None):
+        if "i" in flags:
+            # Suppress Ubuntu's sudo banner while still loading the real startup files.
+            (self.home / ".hushlogin").touch()
         result = subprocess.run(
             ["bash", flags, command],
             env=self.env if env is None else env,

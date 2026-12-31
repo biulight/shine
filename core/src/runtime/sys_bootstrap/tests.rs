@@ -57,7 +57,6 @@ fn request() -> SysBootstrapBatchRequest {
         interactive: false,
         sys_shell: "bash".into(),
         dry_run: false,
-        force_profile: false,
     }
 }
 #[tokio::test]
@@ -678,7 +677,7 @@ async fn bootstrap_preview_rejects_pending_journal_without_running_installers() 
 }
 
 #[tokio::test]
-async fn bootstrap_preview_rejects_unsupported_composition_shell_before_installation() {
+async fn plain_bootstrap_preview_does_not_require_a_composition_shell() {
     let runtime = runtime(false);
     let err = runtime
         .preview_sys_bootstrap(
@@ -694,7 +693,7 @@ async fn bootstrap_preview_rejects_unsupported_composition_shell_before_installa
             &mut NullObserver,
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("ubuntu/fish"));
+        .unwrap();
+    assert!(!err.selection.item_ids.is_empty());
     assert!(runtime.host().process_requests().is_empty());
 }

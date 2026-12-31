@@ -19,7 +19,18 @@ fn run_main() -> Result<()> {
     completion::complete_from_env();
 
     let argv = std::env::args_os().collect::<Vec<_>>();
-    let cli = Cli::parse_from(&argv);
+    let cli = Cli::try_parse_from(&argv).unwrap_or_else(|error| {
+        use clap::error::{ContextKind, ErrorKind};
+        // Never suggest dropping the old scope flag for a user-wide authorization.
+        if error.kind() == ErrorKind::UnknownArgument
+            && error.get(ContextKind::InvalidArg).is_some_and(|v| v.to_string() == "--project")
+            && error.get(ContextKind::Usage).is_some_and(|v| v.to_string().contains(" env proxy install "))
+        {
+            clap::Error::raw(ErrorKind::UnknownArgument,
+                "env proxy install --project was removed. Installation authorizes a user-wide wrapper. --source project only restricts where it reads values.\n").exit();
+        }
+        error.exit()
+    });
     if let Commands::ShellLaunch { target, .. } = &cli.command
         && !argv
             .windows(2)

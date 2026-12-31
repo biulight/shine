@@ -67,6 +67,7 @@ fn request(config: &Config, domain: &str) -> LifecyclePlanRequest {
             input_versions,
         }),
         "sys" => LifecyclePlanRequest::Sys(SysManagedPlanRequest {
+            skip_admin: false,
             operation,
             target: None,
             os_id: "macos".into(),
@@ -130,7 +131,7 @@ async fn upgrade_batch_rejects_non_upgrade_before_preparing_any_domain() {
         .err()
         .unwrap();
     assert!(
-        error.to_string().contains("managed Sys upgrade Plan third"),
+        error.to_string().contains("managed Sys upgrade Plan"),
         "{error:#}"
     );
     assert_only_state_file(&root, "trust.toml");
@@ -209,7 +210,10 @@ async fn prepared_domains_return_their_reports_and_still_revalidate_at_apply() {
         .unwrap();
     assert!(shell.runs.is_empty());
     let app = prepared
-        .app
+        .apps
+        .into_iter()
+        .next()
+        .unwrap()
         .execute(&config, options, &mut NullObserver, &mut Interaction)
         .await
         .unwrap();
@@ -233,7 +237,10 @@ async fn prepared_domains_return_their_reports_and_still_revalidate_at_apply() {
     )
     .unwrap();
     let error = prepared
-        .app
+        .apps
+        .into_iter()
+        .next()
+        .unwrap()
         .execute(&config, options, &mut NullObserver, &mut Interaction)
         .await
         .unwrap_err();
@@ -317,10 +324,11 @@ async fn prepare_install(
     }
     let reviewed = if one_time_consent {
         let runtime_identity = crate::lifecycle_plan::configuration::RuntimeIdentity::default();
-        let revision = crate::lifecycle_plan::verified_config(config, runtime_identity.clone())
-            .await
-            .unwrap()
-            .revision;
+        let revision =
+            crate::lifecycle_plan::verified_config(config, runtime_identity.clone(), false)
+                .await
+                .unwrap()
+                .revision;
         let review = crate::core_runtime::frontend_from_config(config)
             .await
             .unwrap()
@@ -331,6 +339,7 @@ async fn prepare_install(
             .unwrap();
         assert!(review.ensure_automation_allowed().is_err());
         ReviewedLifecyclePlan {
+            sys_records_only: false,
             runtime_identity,
             converged_upgrade: false,
             pending: vec![],
@@ -589,7 +598,7 @@ async fn failed_full_source_check_cannot_be_revived_by_a_later_file() {
         &config,
         &runtime,
         &request(&config, "app"),
-        verified_config(&config, Default::default())
+        verified_config(&config, Default::default(), false)
             .await
             .unwrap()
             .inputs,
@@ -607,67 +616,28 @@ async fn failed_full_source_check_cannot_be_revived_by_a_later_file() {
 }
 
 async fn prepare_sys_first(config: &Config, items: &[&str]) -> PreparedSysManaged {
-    let sys = config.presets_dir().join("sys/macos");
-    std::fs::create_dir_all(&sys).unwrap();
-    let mut text = "version=2\n".to_owned();
-    for &id in items {
-        text.push_str(&format!("[[items]]\nid='{id}'\nlabel='{id}'\nmode='managed'\ndriver='managed-file'\npermissions={{schema_version=1}}\n[items.config]\nsource='data'\ntarget='~/{id}'\n"));
+    let root = config.shine_dir();
+    std::fs::create_dir_all(root).unwrap();
+    let mut data = String::from("schema_version=1\n");
+    for id in items {
+        let path = root.join(id);
+        std::fs::write(&path, b"one").unwrap();
+        data.push_str(&format!("[[entries]]\nos_id='macos'\nitem_id='{id}'\nlabel='{id}'\nstatus='updated'\nupdated_at='1'\nmanaged=true\n[entries.receipt]\ndriver='managed-file'\nversion=1\ndestination={:?}\ncontent_hash={}\nprivileged=false\n",path.to_str().unwrap(),shine_core::install::hash_content(b"one")));
     }
-    std::fs::write(sys.join("shine.toml"), text).unwrap();
-    std::fs::write(sys.join("data"), "one").unwrap();
-    for &id in items {
-        let mut req = request(config, "sys");
-        if let LifecyclePlanRequest::Sys(r) = &mut req {
-            r.operation = LifecycleOperation::Install;
-            r.target = Some(id.into());
-        }
-        let install = crate::lifecycle_plan::review_plans(config, [req], true)
-            .await
-            .unwrap()
-            .remove(0);
-        PreparedSysManaged::prepare(config, install)
-            .await
-            .unwrap()
-            .execute(
-                config,
-                Default::default(),
-                &mut NullObserver,
-                &mut Interaction,
-            )
-            .await
-            .unwrap();
+    std::fs::write(root.join("sys-manifest.toml"), data).unwrap();
+    let mut req = request(config, "sys");
+    if let LifecyclePlanRequest::Sys(r) = &mut req {
+        r.operation = LifecycleOperation::Uninstall;
     }
-    std::fs::write(sys.join("data"), "two").unwrap();
-    let plans = reviews(config, &["shell", "app", "sys"]).await;
-    assert!(
-        plans[0].converged_upgrade && plans[1].converged_upgrade && !plans[2].converged_upgrade
-    );
-    let prepared = prepare_upgrade_plans(config, plans).await.unwrap();
-    prepared
-        .shell
-        .execute(
-            config,
-            Default::default(),
-            &mut NullObserver,
-            &mut Interaction,
-        )
+    let plan = crate::lifecycle_plan::review_plans(config, [req], true)
         .await
-        .unwrap();
-    prepared
-        .app
-        .execute(
-            config,
-            Default::default(),
-            &mut NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
-    prepared.sys.into_managed()
+        .unwrap()
+        .remove(0);
+    PreparedSysManaged::prepare(config, plan).await.unwrap()
 }
 
 #[tokio::test]
-async fn sys_first_write_still_rechecks_a_converged_app_after_waiting() {
+async fn sys_first_write_still_rechecks_the_recorded_file_after_waiting() {
     use shine_core::runtime::FileSystemHost;
     let (root, config) = config();
     let prepared = prepare_sys_first(&config, &["first"]).await;
@@ -685,14 +655,10 @@ async fn sys_first_write_still_rechecks_a_converged_app_after_waiting() {
         _ = &mut execution => panic!("Sys finished before acquiring its lock"),
         _ = wait_for_app_lock(&root) => {}
     }
-    std::fs::write(
-        root.join("app-manifest.toml"),
-        "schema_version = 1\nentries = []\n",
-    )
-    .unwrap();
+    std::fs::write(&target, b"mine").unwrap();
     drop(lock);
     let result = execution.await;
-    assert_eq!(std::fs::read(&target).unwrap(), b"one", "{result:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"mine", "{result:?}");
     assert!(result.is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -760,19 +726,19 @@ async fn stage42_wait_after_two_sys_commits_checks_only_the_remaining_action() {
         drop(lock);
         let result = execution.await;
         for id in ["first", "second"] {
-            assert_eq!(std::fs::read(root.join(id)).unwrap(), b"two");
+            assert!(!root.join(id).exists());
         }
         if edit {
             let error = result.unwrap_err();
             assert_eq!(std::fs::read(&third).unwrap(), b"mine");
             assert_eq!(std::fs::read(&receipt).unwrap(), committed);
             assert!(
-                format!("{error:#}").contains("2 Sys changes were kept"),
+                format!("{error:#}").contains("Sys resource changed after Plan approval"),
                 "{error:#}"
             );
         } else {
-            assert_eq!(result.unwrap().summary.updated, 3);
-            assert_eq!(std::fs::read(&third).unwrap(), b"two");
+            result.unwrap();
+            assert!(!third.exists());
         }
         assert!(!root.join("sys-operation-journal.toml").exists());
         std::fs::remove_dir_all(root).unwrap();

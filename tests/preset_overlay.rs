@@ -36,7 +36,7 @@ impl Fixture {
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        fs::write(root.join("state/config.toml"), "schema_version = 2\n").unwrap();
+        fs::write(root.join("state/config.toml"), "schema_version = 3\n").unwrap();
         cache_stable_version(&root.join("state"));
         fs::write(root.join("gitconfig"), "").unwrap();
         fs::write(
@@ -198,7 +198,7 @@ fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects
     f.git(&["commit", "-qam", "update overlay"]);
     let overlay_head = f.git(&["rev-parse", "HEAD"]);
     let pull = |overlay: Option<(&str, &str)>| {
-        let mut config = String::from("schema_version = 2\n");
+        let mut config = String::from("schema_version = 3\n");
         if let Some((key, target)) = overlay {
             let value = toml::Value::try_from(f.0.join(target)).unwrap();
             config.push_str(&format!("{key} = {value}\n"));
@@ -241,7 +241,7 @@ fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects
     fs::write(outside.join("shine.config.toml"), "bad=[").unwrap();
     fs::write(
         state.join("config.toml"),
-        "schema_version=2\npresets_overlay_dir='../../manual'\n",
+        "schema_version=3\npresets_overlay_dir='../../manual'\n",
     )
     .unwrap();
     fs::write(f.0.join("remote/marker"), "newer overlay").unwrap();
@@ -269,7 +269,7 @@ fn implicit_pull_skips_borrowed_git_metadata_and_still_updates_overlay() {
     fs::write(f.0.join("parent/.git/info/exclude"), "/state/\n").unwrap();
     fs::write(
         state.join("config.toml"),
-        "schema_version=2\npresets_overlay_dir='../../manual'\n",
+        "schema_version=3\npresets_overlay_dir='../../manual'\n",
     )
     .unwrap();
     // A second copy of the tracked files makes both views clean even with a shared index.
@@ -401,7 +401,7 @@ fn source_priority_saved_link_beats_custom_default_but_invocation_wins() {
         fs::write(app.join("config.txt"), name).unwrap();
     }
     let config = f.0.join("state/config.toml");
-    fs::write(&config, "schema_version=2\npresets_dir='../manual'\n").unwrap();
+    fs::write(&config, "schema_version=3\npresets_dir='../manual'\n").unwrap();
     fs::write(
         f.0.join("project/shine.config.toml"),
         "presets_dir='../outside'\n",
@@ -517,7 +517,7 @@ fn managed_overlay_clones_and_updates_with_a_relative_state_directory() {
         let remote = toml::Value::try_from(f.0.join("remote")).unwrap();
         fs::write(
             f.0.join("state/config.toml"),
-            format!("schema_version = 2\npresets_overlay_git = {remote}\n"),
+            format!("schema_version = 3\npresets_overlay_git = {remote}\n"),
         )
         .unwrap();
         let pull = |expected_head: &str, expected_marker: &str| {
@@ -943,7 +943,7 @@ fn project_pull_ignores_shadowing_and_clones_the_user_overlay() {
     fs::write(
         fixture.0.join("state/config.toml"),
         format!(
-            "schema_version = 2\npresets_overlay_git = {}\n",
+            "schema_version = 3\npresets_overlay_git = {}\n",
             toml::Value::String(remote.to_str().unwrap().to_owned())
         ),
     )

@@ -1,12 +1,9 @@
 //! Snapshot-only Sys metadata and referenced-file validation.
 
 use super::super::path_text::preset_path as logical_path;
-use super::{
-    CategoryPath,
-    destinations::{is_portable_absolute_destination, is_portable_relative_path},
-};
+use super::{CategoryPath, destinations::is_portable_relative_path};
 use crate::runtime::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
-use crate::runtime::{CoreRuntime, InMemoryHost, PresetSnapshot, SysDriverKind, SysInstall};
+use crate::runtime::{CoreRuntime, InMemoryHost, PresetSnapshot, SysInstall};
 use std::path::Path;
 
 pub(super) async fn validate_sys_category(
@@ -22,6 +19,16 @@ pub(super) async fn validate_sys_category(
     })?;
     let text = std::str::from_utf8(bytes)?;
     let manifest = super::super::sys_manifest::parse_sys_manifest_for_os(text, &category.name)?;
+    if !manifest.removed_files.is_empty() {
+        anyhow::bail!(MetadataDiagnosticError::new(
+            MetadataDiagnosticKind::RemovedSysFile,
+            format!(
+                "{logical} [{}]: {}",
+                manifest.removed_files.join(", "),
+                crate::runtime::REMOVED_FILE_DRIVER
+            )
+        ));
+    }
     for item in &manifest.items {
         if let Some(SysInstall::Script { path, .. }) = &item.install {
             validate_snapshot_reference(runtime.presets(), &category.name, path, "install script")?;
@@ -37,42 +44,6 @@ pub(super) async fn validate_sys_category(
                 std::str::from_utf8(bytes).map_err(|error| {
                     anyhow::anyhow!("profile fragment must be valid UTF-8: {error}")
                 })?;
-            }
-        }
-        if item.driver == SysDriverKind::ManagedFile {
-            let source = item
-                .config
-                .get("source")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("managed-file requires source"))?;
-            validate_snapshot_reference(
-                runtime.presets(),
-                &category.name,
-                source,
-                "managed-file source",
-            )?;
-            if let Some(transforms) = item
-                .config
-                .get("transforms")
-                .and_then(toml::Value::as_array)
-            {
-                let specs = transforms
-                    .iter()
-                    .map(|value| {
-                        value.as_str().map(str::to_string).ok_or_else(|| {
-                            anyhow::anyhow!("managed-file transforms must be strings")
-                        })
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                crate::install::transforms::validate(&specs)?;
-            }
-            let target = item
-                .config
-                .get("target")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("managed-file requires target"))?;
-            if !is_portable_absolute_destination(target) {
-                anyhow::bail!("managed-file target must resolve to an absolute path");
             }
         }
     }

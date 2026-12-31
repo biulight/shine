@@ -13,6 +13,7 @@ use super::launcher::{prepare_launcher_resources, prepared_launcher_resource_is_
 use super::managed_json::installed_json_hash;
 use super::review_path::{logical_path, review_path};
 use super::shell::shell_link_spec_from_manifest_entry;
+use super::sys_action_executor::ReviewedSysFiles;
 use super::{
     AppArtifactAction, AppArtifactRequest, AppCategory, AppFile, AppLifecycleReport,
     AppLifecycleRequest, AppRefreshRequest, AppUninstallLifecycleRequest,
@@ -21,10 +22,10 @@ use super::{
     RuntimeInteraction, RuntimeObserver, ShellFile, ShellLifecycleReport, ShellLifecycleRequest,
     ShellManifest, ShellManifestEntry, ShellUninstallReport, ShellUninstallRequest,
     ShellUpgradeLifecycleReport, ShellUpgradeRequest, SplitDnsHost, SplitDnsObservationHost,
-    SplitDnsRequest, SysBootstrapBatchReport, SysBootstrapBatchRequest, SysDetection,
-    SysDetectionProbe, SysDriverKind, SysInstall, SysItem, SysItemMode, SysManagedAction,
-    SysManagedReport, SysManagedRequest, SysManifest, SysPackageProvider, SysProfileStateReport,
-    SysProfileStateRequest, SysRunEntry, SysRunManifest, SystemReceipt, command_path_for_name,
+    SysBootstrapBatchReport, SysBootstrapBatchRequest, SysDetection, SysDetectionProbe,
+    SysDriverKind, SysInstall, SysItem, SysItemMode, SysManagedAction, SysManagedReport,
+    SysManagedRequest, SysManifest, SysPackageProvider, SysProfileStateReport,
+    SysProfileStateRequest, SysRunManifest, SystemReceipt, command_path_for_name,
     parse_shell_lifecycle_target, split_dns_receipt,
 };
 use crate::action::{
@@ -109,6 +110,7 @@ pub struct ShellPlanRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SysManagedPlanRequest {
+    pub skip_admin: bool,
     pub operation: LifecycleOperation,
     pub os_id: String,
     pub target: Option<String>,
@@ -120,7 +122,6 @@ pub struct SysBootstrapPlanRequest {
     pub os_id: String,
     pub item_ids: Vec<String>,
     pub sys_shell: String,
-    pub force_profile: bool,
     pub input_versions: PlanningInputVersions,
 }
 
@@ -141,8 +142,9 @@ pub struct AppArtifactPlanRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SysInitPlanRequest {
+    pub migrate: bool,
+    pub attached_only: bool,
     pub os_id: String,
-    pub force_profile: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

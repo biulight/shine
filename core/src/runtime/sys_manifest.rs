@@ -2,12 +2,22 @@ use super::{
     CoreRuntime, FileSystemHost, LoadedSysPreset, SysDetection, SysDetectionProbe, SysDriverKind,
     SysInstall, SysItem, SysItemMode, SysItemStatus, SysManifest,
 };
+use crate::runtime::metadata_diagnostic::COMPATIBILITY_HINT;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 pub fn parse_sys_manifest(content: &str) -> Result<SysManifest> {
-    let mut manifest: SysManifest = toml::from_str(content)?;
+    let mut manifest: SysManifest = crate::runtime::metadata_diagnostic::parse(content.as_bytes())?;
+    // Keep only the identifiers for diagnostics. Never resolve legacy sources or targets.
+    manifest.items.retain(|item| {
+        if item.driver == SysDriverKind::ManagedFile {
+            manifest.removed_files.push(item.id.clone());
+            false
+        } else {
+            true
+        }
+    });
     if let Some(defaults) = &manifest.permission_defaults {
         defaults
             .validate()
@@ -36,17 +46,27 @@ pub(super) fn parse_sys_manifest_for_os(content: &str, os: &str) -> Result<SysMa
     Ok(manifest)
 }
 
+pub(super) fn unsupported_sys_version(version: u32) -> String {
+    format!(
+        "sys preset version {version} is not supported by this Shine release. {COMPATIBILITY_HINT}"
+    )
+}
+
 fn validate_sys_manifest(manifest: &SysManifest) -> Result<()> {
     match manifest.version {
         Some(2) => {}
         None | Some(1) => bail!(
-            "sys preset v1 is unsupported; migrate it to version = 2 by removing the monolithic dispatcher, adding detect/install to every init item, and moving software-specific profile code to item integrations. See docs/manual/guides/sys-preset-v2-migration.md"
+            "sys preset v1 is unsupported; migrate it to version = 2 by removing the monolithic dispatcher, adding detect/install to every init item, and moving software-specific profile code to item integrations. See docs/manual/guides/sys-preset-v2-migration.md. {COMPATIBILITY_HINT}"
         ),
-        Some(version) => {
-            bail!("sys preset version {version} is not supported by this Shine release")
-        }
+        Some(version) => bail!(unsupported_sys_version(version)),
     }
     let mut ids = BTreeSet::new();
+    for id in &manifest.removed_files {
+        validate_item_id(id)?;
+        if !ids.insert(id.clone()) {
+            bail!("duplicate sys bootstrap item id `{id}`");
+        }
+    }
     for item in &manifest.items {
         if let Some(permissions) = &item.permissions {
             permissions
@@ -88,7 +108,7 @@ fn validate_sys_manifest(manifest: &SysManifest) -> Result<()> {
                 .is_some_and(|item| item.mode == SysItemMode::Managed)
             {
                 bail!(
-                    "profile `{name}` references managed item `{item_id}`; enable it with `shine sys apply {item_id}`"
+                    "profile `{name}` references managed item `{item_id}`; enable it with `shine sys enable {item_id}`"
                 );
             }
         }
@@ -111,13 +131,10 @@ impl<H: FileSystemHost> CoreRuntime<H> {
         os_ids
             .into_iter()
             .map(|os_id| {
-                let logical = format!("sys/{os_id}/shine.toml");
-                let bytes = self
-                    .presets()
-                    .get(&logical)
-                    .expect("discovered Sys manifest");
-                let content = std::str::from_utf8(bytes).context("sys manifest must be UTF-8")?;
-                let manifest = parse_sys_manifest_for_os(content, &os_id)?;
+                let manifest = self
+                    .load_optional_sys_preset(&os_id)?
+                    .expect("discovered Sys manifest")
+                    .manifest;
                 Ok((os_id, manifest))
             })
             .collect()
@@ -137,7 +154,7 @@ impl<H> CoreRuntime<H> {
         })
     }
 
-    pub(super) fn load_optional_sys_preset(&self, os_id: &str) -> Result<Option<LoadedSysPreset>> {
+    pub fn load_optional_sys_preset(&self, os_id: &str) -> Result<Option<LoadedSysPreset>> {
         if os_id.contains(['/', '\\']) || os_id.contains("..") {
             bail!("invalid os id: {os_id:?}");
         }
@@ -241,12 +258,12 @@ fn validate_driver(item: &SysItem) -> Result<()> {
     let allowed: &[&str] = match item.driver {
         SysDriverKind::Script => &[],
         SysDriverKind::SplitDns => &["domain_env", "servers_env"],
-        SysDriverKind::ManagedFile => &["source", "target", "transforms", "restart_hint"],
+        SysDriverKind::ManagedFile => bail!(super::REMOVED_FILE_DRIVER),
     };
     for key in item.config.keys() {
         if !allowed.contains(&key.as_str()) {
             bail!(
-                "sys item `{}` has unknown {:?} driver config key `{key}`",
+                "sys item `{}` has unknown {:?} driver config key `{key}`. {COMPATIBILITY_HINT}",
                 item.id,
                 item.driver
             );
@@ -272,24 +289,7 @@ fn validate_driver(item: &SysItem) -> Result<()> {
                 }
             }
         }
-        SysDriverKind::ManagedFile => {
-            config_string(&item.config, "source")?;
-            config_string(&item.config, "target")?;
-            if let Some(values) = item.config.get("transforms") {
-                let values = values.as_array().with_context(|| {
-                    format!(
-                        "sys item `{}` config `transforms` must be an array",
-                        item.id
-                    )
-                })?;
-                if values.iter().any(|value| value.as_str().is_none()) {
-                    bail!(
-                        "sys item `{}` config `transforms` must contain strings",
-                        item.id
-                    );
-                }
-            }
-        }
+        SysDriverKind::ManagedFile => unreachable!(),
     }
     Ok(())
 }

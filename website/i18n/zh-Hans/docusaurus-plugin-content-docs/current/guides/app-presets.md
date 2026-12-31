@@ -48,6 +48,10 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
+如果按整文件复制安装的静态文件被换成符号链接，即使链接已失效，Shine 也会阻止更新和重新安装。
+`--replace-managed` 无法绕过此检查。请先核对链接指向，再决定是否在原路径恢复普通文件。
+父目录可以是符号链接。
+
 如果预设更改了已安装文件的目标路径，请运行 `shine upgrade app/<CATEGORY>` 审阅迁移计划。
 此时重新安装会停止，旧文件及其备份仍保留在原处。
 

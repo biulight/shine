@@ -314,6 +314,7 @@ fn cli_parses_upgrade_flags_and_targets() {
         (None, &[]),
         (None, &["--verbose"]),
         (None, &["--prune-stale"]),
+        (None, &["--skip-admin"]),
         (None, &["--pull"]),
         (None, &["--verbose", "--full-plan"]),
         (Some("app/starship"), &["--review-keys"]),
@@ -329,6 +330,7 @@ fn cli_parses_upgrade_flags_and_targets() {
             pull,
             verbose,
             full_plan,
+            skip_admin,
             review_keys,
             prune_stale,
             yes,
@@ -340,6 +342,7 @@ fn cli_parses_upgrade_flags_and_targets() {
         assert_eq!(pull, flags.contains(&"--pull"), "{flags:?}");
         assert_eq!(verbose, flags.contains(&"--verbose"), "{flags:?}");
         assert_eq!(review_keys, flags.contains(&"--review-keys"));
+        assert_eq!(skip_admin, flags.contains(&"--skip-admin"));
         assert_eq!(full_plan, flags.contains(&"--full-plan"), "{flags:?}");
         assert_eq!(prune_stale, flags.contains(&"--prune-stale"), "{flags:?}");
         assert!(!yes, "{flags:?}");
@@ -369,6 +372,7 @@ fn cli_parses_state_migrate_dry_run() {
         cli.command,
         Commands::State {
             command: StateCommands::Migrate(StateMigrateCommand {
+                yes: false,
                 dry_run: false,
                 convert_project_disables: false,
                 workspace: None
@@ -388,6 +392,7 @@ fn cli_parses_state_migrate_dry_run() {
         cli.command,
         Commands::State {
             command: StateCommands::Migrate(StateMigrateCommand {
+                yes: false,
                 dry_run: true,
                 convert_project_disables: true,
                 workspace: None
@@ -409,10 +414,10 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
         vec!["shine", "app", "artifact", "remove", "demo", "--yes"],
         vec!["shine", "shell", "install", "demo", "--yes"],
         vec!["shine", "shell", "uninstall", "demo", "--yes"],
-        vec!["shine", "sys", "profile", "enable", "demo", "--yes"],
-        vec!["shine", "sys", "profile", "disable", "demo", "--yes"],
-        vec!["shine", "sys", "apply", "demo", "--yes"],
-        vec!["shine", "sys", "uninstall", "demo", "--yes"],
+        vec!["shine", "sys", "enable", "demo", "--yes"],
+        vec!["shine", "sys", "disable", "demo", "--yes"],
+        vec!["shine", "sys", "refresh", "--yes"],
+        vec!["shine", "sys", "detach", "--yes"],
     ] {
         assert!(Cli::try_parse_from(args).is_ok());
     }
@@ -424,26 +429,10 @@ fn lifecycle_commands_accept_yes_and_reject_dry_run_conflicts() {
         vec!["shine", "app", "uninstall", "demo", "--dry-run", "--yes"],
         vec!["shine", "shell", "install", "demo", "--dry-run", "--yes"],
         vec!["shine", "shell", "uninstall", "demo", "--dry-run", "--yes"],
-        vec![
-            "shine",
-            "sys",
-            "profile",
-            "enable",
-            "demo",
-            "--dry-run",
-            "--yes",
-        ],
-        vec![
-            "shine",
-            "sys",
-            "profile",
-            "disable",
-            "demo",
-            "--dry-run",
-            "--yes",
-        ],
-        vec!["shine", "sys", "apply", "demo", "--dry-run", "--yes"],
-        vec!["shine", "sys", "uninstall", "demo", "--dry-run", "--yes"],
+        vec!["shine", "sys", "enable", "demo", "--dry-run", "--yes"],
+        vec!["shine", "sys", "disable", "demo", "--dry-run", "--yes"],
+        vec!["shine", "sys", "refresh", "--dry-run", "--yes"],
+        vec!["shine", "sys", "detach", "--dry-run", "--yes"],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
@@ -1118,6 +1107,7 @@ fn runtime_schema_warning_is_skipped_for_lifecycle_commands() {
     };
     let state = Commands::State {
         command: StateCommands::Migrate(StateMigrateCommand {
+            yes: false,
             dry_run: false,
             convert_project_disables: false,
             workspace: None,
@@ -1132,6 +1122,10 @@ fn runtime_schema_warning_is_skipped_for_lifecycle_commands() {
     assert!(!should_warn_runtime_schema(&completions));
     assert!(!should_warn_runtime_schema(&state));
     assert!(should_warn_runtime_schema(&list));
+    for domain in ["app", "shell", "sys"] {
+        let cli = Cli::try_parse_from(["shine", domain, "recover"]).unwrap();
+        assert!(!should_warn_runtime_schema(&cli.command));
+    }
 }
 
 #[test]
@@ -1194,13 +1188,12 @@ fn cli_accepts_info_command() {
 #[test]
 fn top_level_info_routes_only_explicit_system_targets() {
     assert_eq!(
-        system_info_item("sys/split-dns", false, false).unwrap(),
+        system_info_item("sys/split-dns", false).unwrap(),
         Some("split-dns")
     );
-    assert_eq!(system_info_item("split-dns", false, false).unwrap(), None);
-    assert!(system_info_item("sys/", false, false).is_err());
-    assert!(system_info_item("sys/split-dns", true, false).is_err());
-    assert!(system_info_item("sys/split-dns", false, true).is_err());
+    assert_eq!(system_info_item("split-dns", false).unwrap(), None);
+    assert!(system_info_item("sys/", false).is_err());
+    assert!(system_info_item("sys/split-dns", true).is_err());
 }
 
 #[test]
@@ -1391,7 +1384,6 @@ fn cli_accepts_sys_bootstrap_options() {
         ("", None, none, none),
         ("--verbose", None, none, none),
         ("--dry-run", None, none, none),
-        ("--force-profile", None, none, none),
         ("--proxy", None, none, none),
         ("--preset recommended", Some("recommended"), none, none),
         (
@@ -1411,7 +1403,6 @@ fn cli_accepts_sys_bootstrap_options() {
                     preset,
                     verbose,
                     dry_run,
-                    force_profile,
                     proxy,
                     yes,
                 },
@@ -1425,7 +1416,6 @@ fn cli_accepts_sys_bootstrap_options() {
         for (flag, actual) in [
             ("--verbose", verbose),
             ("--dry-run", dry_run),
-            ("--force-profile", force_profile),
             ("--proxy", proxy),
             ("--yes", yes),
         ] {
@@ -1446,21 +1436,45 @@ fn cli_accepts_sys_bootstrap_options() {
 }
 
 #[test]
-fn cli_accepts_sys_profile_state_commands() {
-    let cli =
-        Cli::try_parse_from(["shine", "sys", "profile", "disable", "mise", "--dry-run"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Sys {
-            command: SysCommands::Profile {
-                command: SysProfileCommands::Disable {
-                    ref item,
-                    dry_run: true,
-                    ..
-                }
-            }
-        } if item == "mise"
-    ));
+fn sys_accepts_only_flat_commands() {
+    for flag in ["--dry-run", "--diff"] {
+        assert!(Cli::try_parse_from(["shine", "upgrade", flag]).is_err());
+        assert!(
+            Cli::try_parse_from(["shine", "sys", "refresh", flag, "--skip-admin"])
+                .unwrap()
+                .command
+                .is_inspection()
+        );
+        assert!(Cli::try_parse_from(["shine", "sys", "refresh", flag, "--yes"]).is_err());
+    }
+    assert!(
+        Cli::try_parse_from([
+            "shine",
+            "sys",
+            "refresh",
+            "--dry-run",
+            "--diff",
+            "--skip-admin"
+        ])
+        .is_ok()
+    );
+
+    for removed in ["profile", "init", "status", "apply", "uninstall"] {
+        assert!(Cli::try_parse_from(["shine", "sys", removed]).is_err());
+    }
+    for removed in [
+        "--force-profile",
+        "--orphaned",
+        "--managed",
+        "--skip-system",
+        "--shell-only",
+        "--status",
+    ] {
+        for cmd in ["bootstrap", "refresh", "detach"] {
+            assert!(Cli::try_parse_from(["shine", "sys", cmd, removed]).is_err());
+        }
+    }
+    assert!(Cli::try_parse_from(["shine", "sys", "detach", "--dry-run"]).is_ok());
 }
 
 #[test]
@@ -1483,29 +1497,29 @@ fn cli_accepts_sys_list_and_info() {
     assert!(matches!(
         cli.command,
         Commands::Sys {
-            command: SysCommands::Info { ref item }
+            command: SysCommands::Info { ref item, .. }
         } if item == "split-dns"
     ));
 }
 
 #[test]
-fn cli_accepts_sys_apply_and_uninstall() {
-    let cli = Cli::try_parse_from(["shine", "sys", "apply", "split-dns", "--dry-run"]).unwrap();
+fn cli_accepts_sys_enable_and_disable() {
+    let cli = Cli::try_parse_from(["shine", "sys", "enable", "split-dns", "--dry-run"]).unwrap();
     assert!(matches!(
         cli.command,
         Commands::Sys {
-            command: SysCommands::Apply {
-                item: Some(ref item),
+            command: SysCommands::Enable {
+                ref item,
                 dry_run: true,
                 yes: false, .. }
         } if item == "split-dns"
     ));
 
-    let cli = Cli::try_parse_from(["shine", "sys", "uninstall", "split-dns"]).unwrap();
+    let cli = Cli::try_parse_from(["shine", "sys", "disable", "split-dns"]).unwrap();
     assert!(matches!(
         cli.command,
         Commands::Sys {
-            command: SysCommands::Uninstall {
+            command: SysCommands::Disable {
                 ref item,
                 dry_run: false,
                 yes: false, .. }
@@ -1563,15 +1577,15 @@ fn cli_rejects_removed_presets_subcommands() {
 }
 
 #[test]
-fn cli_sys_init_accepts_only_independent_refresh_options() {
+fn cli_sys_refresh_accepts_options() {
     assert!(
         Cli::try_parse_from([
             "shine",
             "sys",
-            "init",
+            "refresh",
             "--dry-run",
             "--verbose",
-            "--force-profile"
+            "--skip-admin"
         ])
         .is_ok()
     );
@@ -1583,7 +1597,7 @@ fn cli_sys_init_accepts_only_independent_refresh_options() {
         vec!["--preset", "minimal"],
         vec!["--proxy"],
     ] {
-        let mut command = vec!["shine", "sys", "init"];
+        let mut command = vec!["shine", "sys", "refresh"];
         command.extend(args);
         assert!(Cli::try_parse_from(command).is_err());
     }

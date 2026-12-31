@@ -2,20 +2,14 @@ mod file_claims;
 pub(super) use file_claims::SysFileClaims;
 mod inspect;
 mod lifecycle;
-#[cfg(test)]
-mod privileged_tests;
 mod transaction;
-use super::sys_action_executor::SysReceiptTransitionV1;
+use super::sys_action_executor::{ReviewedSysFiles, SysReceiptTransitionV1};
 use super::sys_manifest::config_string as sys_config_string;
 use crate::action::{
-    ActionIrV1, DeclarativeActionV1, ManagedFileCreationWithBackupSpecV1,
-    ManagedFileRelocationBackupV1, ManagedFileRelocationSpecV1, ManagedFileRemoveSpecV1,
-    ManagedFileRemoveWithBackupSpecV1, ManagedFileUpdateSpecV1, SysSplitDnsStateV1,
+    ActionIrV1, DeclarativeActionV1, ManagedFileRemoveSpecV1, ManagedFileRemoveWithBackupSpecV1,
+    SysSplitDnsStateV1,
 };
-use crate::install::file_ops::{
-    InstallOutcome, UninstallOutcome, install_bytes_with_host, uninstall_entry_with_host,
-};
-use crate::install::{AppEntry, AppInstallStrategy, hash_content};
+use crate::install::hash_content;
 use crate::lifecycle::LifecycleEffect;
 use crate::lifecycle::{
     LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
@@ -32,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub const REMOVED_FILE_DRIVER: &str = "Sys managed-file was removed in Shine 3.0. Move file delivery to an App preset or remove the old declaration.";
 pub const RECEIPT_VERSION: u32 = 1;
 pub const SYS_MANIFEST_FILE: &str = "sys-manifest.toml";
 pub const SYS_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -121,20 +116,8 @@ pub struct ManagedFileReceipt {
     pub privileged: bool,
     pub restart_hint: Option<String>,
 }
-
 impl ManagedFileReceipt {
-    fn with_desired_privilege(&self, privileged: bool) -> ResourceOutcome {
-        ResourceOutcome {
-            changed: self.privileged != privileged,
-            effects: Vec::new(),
-            detail: self.destination.display().to_string(),
-            receipt: Some(SystemReceipt::ManagedFile(Self {
-                privileged,
-                ..self.clone()
-            })),
-            restart_hint: None,
-        }
-    }
+    pub const BACKUP_REQUIRES_TARGET: &'static str = "Resource missing. A backup is recorded. Shine cannot restore it without the managed file. Keep the backup and receipt, and restore the exact managed file before disabling.";
 }
 
 #[derive(Clone, Debug)]
@@ -207,15 +190,7 @@ pub(in crate::runtime) fn split_dns_receipt(
 ) -> Result<SplitDnsReceipt> {
     let domain = normalize_dns_domain(&request.domain)?;
     let servers = normalize_dns_servers(&request.servers)?;
-    let resource = match request.os_id.as_str() {
-        "macos" => format!("/etc/resolver/{domain}"),
-        "ubuntu" => format!(
-            "/etc/systemd/resolved.conf.d/shine-split-dns-{}.conf",
-            request.item_id
-        ),
-        "windows" => format!(".{domain}"),
-        other => bail!("split-dns is unsupported on `{other}`"),
-    };
+    let resource = split_dns_resource(&request.os_id, &request.item_id, &domain)?;
     Ok(SplitDnsReceipt {
         version: RECEIPT_VERSION,
         os_id: request.os_id.clone(),
@@ -224,6 +199,15 @@ pub(in crate::runtime) fn split_dns_receipt(
         servers,
         resource,
         content_hash: None,
+    })
+}
+
+fn split_dns_resource(os: &str, id: &str, domain: &str) -> Result<String> {
+    Ok(match os {
+        "macos" => format!("/etc/resolver/{domain}"),
+        "ubuntu" => format!("/etc/systemd/resolved.conf.d/shine-split-dns-{id}.conf"),
+        "windows" => format!(".{domain}"),
+        other => bail!("split-dns is unsupported on `{other}`"),
     })
 }
 
@@ -302,7 +286,7 @@ fn split_dns_content(receipt: &SplitDnsReceipt) -> Vec<u8> {
     }
 }
 
-fn split_dns_host_request(receipt: &SplitDnsReceipt) -> SplitDnsRequest {
+pub(super) fn split_dns_host_request(receipt: &SplitDnsReceipt) -> SplitDnsRequest {
     SplitDnsRequest {
         os_id: receipt.os_id.clone(),
         item_id: receipt.item_id.clone(),
@@ -454,8 +438,14 @@ impl SplitDnsReceipt {
     }
 }
 
-fn split_dns_owned(state: &SplitDnsState, receipt: &SplitDnsReceipt) -> bool {
-    String::from_utf8_lossy(&state.content).contains(&split_dns_marker(&receipt.item_id))
+pub(super) fn split_dns_owned(state: &SplitDnsState, receipt: &SplitDnsReceipt) -> bool {
+    let marker = split_dns_marker(&receipt.item_id);
+    let expected = if receipt.os_id == "windows" {
+        marker
+    } else {
+        format!("# {marker}")
+    };
+    String::from_utf8_lossy(&state.content).lines().next() == Some(expected.as_str())
 }
 
 fn split_dns_state_matches(state: &SplitDnsState, request: &SplitDnsRequest) -> bool {
@@ -470,16 +460,9 @@ impl ResourceConflict {
     }
 }
 
-pub(super) struct ManagedFileDesired {
-    pub(super) destination: PathBuf,
-    pub(super) content: Vec<u8>,
-    restart_hint: Option<String>,
-}
-
 struct PreparedSysTransaction {
     action_ir: ActionIrV1,
     receipt: SysReceiptTransitionV1,
-    desired_content: Option<Vec<u8>>,
     outcome: ResourceOutcome,
 }
 
@@ -489,34 +472,13 @@ where
 {
     /// Core-owned managed Sys lifecycle. Selection and receipt assessment are
     /// performed once and reused for authorization, mutation and reporting.
-    async fn sys_managed_up_to_date(
-        &self,
-        os_id: &str,
-        item: &SysItem,
-        previous: Option<&SystemReceipt>,
-    ) -> Result<bool> {
+    async fn sys_managed_up_to_date(&self, os_id: &str, item: &SysItem) -> Result<bool> {
         match item.driver {
             SysDriverKind::SplitDns => {
                 let request = self.split_dns_item_request(os_id, item, false)?;
                 self.split_dns_up_to_date(&request).await
             }
-            SysDriverKind::ManagedFile => {
-                let Some(SystemReceipt::ManagedFile(previous)) = previous else {
-                    return Ok(false);
-                };
-                let desired = self.managed_file_desired(os_id, item)?;
-                if previous.destination != desired.destination
-                    || previous.privileged != item.requires_admin
-                {
-                    return Ok(false);
-                }
-                let current = match self.host.read(&desired.destination).await {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.is_not_found() => return Ok(false),
-                    Err(error) => return Err(error.into_anyhow("reading managed Sys file")),
-                };
-                Ok(hash_content(&current) == previous.content_hash && current == desired.content)
-            }
+            SysDriverKind::ManagedFile => bail!(REMOVED_FILE_DRIVER),
             SysDriverKind::Script => Ok(false),
         }
     }
@@ -533,10 +495,7 @@ where
                 self.apply_split_dns(self.split_dns_item_request(os_id, item, dry_run)?, previous)
                     .await
             }
-            SysDriverKind::ManagedFile => {
-                self.apply_managed_file_item(os_id, item, previous, dry_run)
-                    .await
-            }
+            SysDriverKind::ManagedFile => bail!(REMOVED_FILE_DRIVER),
             SysDriverKind::Script => bail!("script is not a built-in system resource driver"),
         }
     }
@@ -549,154 +508,16 @@ where
         receipt.ensure_supported()?;
         match receipt {
             SystemReceipt::SplitDns(receipt) => self.remove_split_dns(receipt, dry_run).await,
-            SystemReceipt::ManagedFile(receipt) => {
-                self.remove_managed_file_receipt(receipt, dry_run).await
-            }
+            SystemReceipt::ManagedFile(_) => bail!("File removal requires a reviewed transaction"),
             SystemReceipt::Script { .. } => {
                 bail!("script receipt is not a managed system resource")
             }
         }
     }
-
-    async fn apply_managed_file_item(
-        &self,
-        os_id: &str,
-        item: &SysItem,
-        previous: Option<&SystemReceipt>,
-        dry_run: bool,
-    ) -> Result<ResourceOutcome> {
-        let desired = self.managed_file_desired(os_id, item)?;
-        let previous = match previous {
-            Some(SystemReceipt::ManagedFile(receipt)) => Some(receipt),
-            Some(other) => bail!("managed-file received {:?} receipt", other.driver()),
-            None => None,
-        };
-        if dry_run {
-            if let Some(file) = previous
-                && file.destination == desired.destination
-                && file.privileged != item.requires_admin
-                && file.content_hash == hash_content(&desired.content)
-                && self
-                    .host
-                    .read(&desired.destination)
-                    .await
-                    .is_ok_and(|current| current == desired.content)
-            {
-                return Ok(file.with_desired_privilege(item.requires_admin));
-            }
-            return Ok(ResourceOutcome {
-                changed: true,
-                effects: vec![LifecycleEffect::ResourceWritePreviewed],
-                detail: desired.destination.display().to_string(),
-                receipt: None,
-                restart_hint: desired.restart_hint,
-            });
-        }
-        let mut effects = Vec::new();
-        if let Some(previous) = previous {
-            if previous.destination != desired.destination {
-                effects.extend(
-                    self.remove_managed_file_receipt(previous, false)
-                        .await?
-                        .effects,
-                );
-            } else if let Ok(current) = self.host.read(&desired.destination).await {
-                if hash_content(&current) != previous.content_hash {
-                    return Err(ResourceConflict::user_modified(format!(
-                        "managed file {} was modified; keeping user content",
-                        desired.destination.display()
-                    ))
-                    .into());
-                }
-                if current == desired.content {
-                    return Ok(previous.with_desired_privilege(item.requires_admin));
-                }
-            }
-        }
-        let is_managed = previous.is_some_and(|receipt| receipt.destination == desired.destination);
-        let outcome = install_sys_bytes(
-            &self.action_io(),
-            &desired.content,
-            &desired.destination,
-            is_managed,
-            item.requires_admin,
-        )
-        .await?;
-        let backup = match outcome {
-            InstallOutcome::BackedUpAndInstalled { ref backup, .. } => {
-                effects.push(LifecycleEffect::BackupCreated);
-                Some(backup.clone())
-            }
-            _ => previous.and_then(|receipt| receipt.backup.clone()),
-        };
-        let changed = !matches!(outcome, InstallOutcome::AlreadyManaged);
-        if changed {
-            effects.push(LifecycleEffect::ResourceWritten);
-        }
-        Ok(ResourceOutcome {
-            changed,
-            effects,
-            detail: desired.destination.display().to_string(),
-            receipt: Some(SystemReceipt::ManagedFile(ManagedFileReceipt {
-                version: RECEIPT_VERSION,
-                destination: desired.destination,
-                backup,
-                content_hash: hash_content(&desired.content),
-                privileged: item.requires_admin,
-                restart_hint: desired.restart_hint.clone(),
-            })),
-            restart_hint: desired.restart_hint,
-        })
-    }
-
-    async fn remove_managed_file_receipt(
-        &self,
-        receipt: &ManagedFileReceipt,
-        dry_run: bool,
-    ) -> Result<ResourceOutcome> {
-        if dry_run {
-            return Ok(ResourceOutcome {
-                changed: true,
-                effects: vec![LifecycleEffect::ResourceRemovePreviewed],
-                detail: receipt.destination.display().to_string(),
-                receipt: None,
-                restart_hint: receipt.restart_hint.clone(),
-            });
-        }
-        let outcome = uninstall_sys_entry(
-            &self.action_io(),
-            &app_entry_from_receipt(receipt),
-            receipt.privileged,
-        )
-        .await?;
-        if matches!(outcome, UninstallOutcome::UserModified) {
-            return Err(ResourceConflict::user_modified(format!(
-                "managed file {} was modified; keeping user content",
-                receipt.destination.display()
-            ))
-            .into());
-        }
-        let changed = !matches!(outcome, UninstallOutcome::NotFound);
-        let effects = match outcome {
-            UninstallOutcome::Removed | UninstallOutcome::ForceRemoved => {
-                vec![LifecycleEffect::ResourceRemoved]
-            }
-            UninstallOutcome::RestoredBackup { .. }
-            | UninstallOutcome::ForceRestoredBackup { .. } => vec![LifecycleEffect::BackupRestored],
-            _ => Vec::new(),
-        };
-        Ok(ResourceOutcome {
-            changed,
-            effects,
-            detail: receipt.destination.display().to_string(),
-            receipt: None,
-            restart_hint: receipt.restart_hint.clone(),
-        })
-    }
 }
 
 impl<H> CoreRuntime<H> {
-    fn split_dns_item_request(
+    pub(super) fn split_dns_item_request(
         &self,
         os_id: &str,
         item: &SysItem,
@@ -722,74 +543,6 @@ impl<H> CoreRuntime<H> {
             dry_run,
         })
     }
-
-    pub(super) fn managed_file_desired(
-        &self,
-        os_id: &str,
-        item: &SysItem,
-    ) -> Result<ManagedFileDesired> {
-        let source = safe_managed_source(&sys_config_string(&item.config, "source")?)?;
-        let logical = format!(
-            "sys/{os_id}/{}",
-            source
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        let raw = self
-            .presets
-            .get(&logical)
-            .with_context(|| format!("reading {logical}"))?;
-        let destination = captured_sys_path(
-            &sys_config_string(&item.config, "target")?,
-            &self.context.home_dir,
-        )?;
-        let transforms = item
-            .config
-            .get("transforms")
-            .and_then(toml::Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_string)
-                            .context("managed-file transforms must be strings")
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let content = crate::install::apply_transforms(&transforms, raw, &self.context.env)?;
-        Ok(ManagedFileDesired {
-            destination,
-            content,
-            restart_hint: item
-                .config
-                .get("restart_hint")
-                .and_then(toml::Value::as_str)
-                .map(str::to_string),
-        })
-    }
-}
-
-fn safe_managed_source(value: &str) -> Result<PathBuf> {
-    let path = Path::new(value);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        bail!("managed-file source must stay within its preset directory");
-    }
-    Ok(path.to_path_buf())
 }
 
 pub(super) fn captured_sys_path(raw: &str, home: &Path) -> Result<PathBuf> {
@@ -819,42 +572,13 @@ pub(super) fn captured_sys_path(raw: &str, home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-async fn install_sys_bytes<H>(
-    host: &H,
-    content: &[u8],
-    destination: &Path,
-    is_managed: bool,
-    privileged: bool,
-) -> Result<InstallOutcome>
-where
-    H: FileSystemHost + PrivilegedFileSystemHost,
-{
-    if !privileged {
-        return install_bytes_with_host(host, content, destination, is_managed, false, true).await;
+impl SysRunEntry {
+    pub fn legacy_file(&self) -> Option<&ManagedFileReceipt> {
+        match &self.receipt {
+            Some(SystemReceipt::ManagedFile(file)) => Some(file),
+            _ => None,
+        }
     }
-    super::privileged_files::install_bytes(
-        host,
-        content,
-        destination,
-        is_managed,
-        false,
-        super::privileged_files::SYS,
-    )
-    .await
-}
-
-async fn uninstall_sys_entry<H>(
-    host: &H,
-    entry: &AppEntry,
-    privileged: bool,
-) -> Result<UninstallOutcome>
-where
-    H: FileSystemHost + PrivilegedFileSystemHost,
-{
-    if !privileged {
-        return uninstall_entry_with_host(host, entry, false, false).await;
-    }
-    super::privileged_files::uninstall_entry(host, entry, false, super::privileged_files::SYS).await
 }
 
 impl SysRunManifest {
@@ -865,7 +589,7 @@ impl SysRunManifest {
             .any(|entry| entry.os_id == os_id && entry.item_id == item_id && entry.managed)
         {
             anyhow::bail!(
-                "sys item `{item_id}` still has a managed installation; run `shine sys uninstall -- {item_id}` before bootstrapping it"
+                "sys item `{item_id}` still has a managed installation; run `shine sys disable -- {item_id}` before bootstrapping it"
             );
         }
         Ok(())
@@ -882,10 +606,16 @@ impl SysRunManifest {
         let recorded: BTreeSet<_> = self
             .entries
             .iter()
-            .filter(|entry| entry.os_id == os_id && entry.managed)
+            .filter(|entry| entry.os_id == os_id && entry.managed && entry.legacy_file().is_none())
             .map(|entry| entry.item_id.as_str())
             .collect();
         if let Some(id) = target {
+            let entry = self.unique_entry(os_id, id)?;
+            if entry.is_some_and(|e| e.legacy_file().is_some()) {
+                bail!(
+                    "{REMOVED_FILE_DRIVER} Review the old record with shine sys info {id} before using shine sys disable -- {id}."
+                );
+            }
             let Some(item) = items.iter().find(|item| item.id == id) else {
                 if recorded.contains(id) {
                     bail!(
@@ -899,10 +629,15 @@ impl SysRunManifest {
                     "sys item `{id}` is a bootstrap item and cannot be applied as a managed setting"
                 );
             }
+            if entry.is_some_and(|e| !e.managed && e.profile_enabled) {
+                bail!(
+                    "sys item {id:?} still has an enabled software integration. Run shine sys disable -- {id} before changing its type."
+                );
+            }
             if operation == LifecycleOperation::Upgrade && !recorded.contains(id) {
                 let separator = if id.starts_with('-') { "-- " } else { "" };
                 bail!(
-                    "managed sys item `{id}` is not installed for {os_id}. Run `shine sys apply {separator}{id}` first."
+                    "managed sys item `{id}` is not installed for {os_id}. Run `shine sys enable {separator}{id}` first."
                 );
             }
             return Ok(vec![item]);
@@ -965,6 +700,20 @@ fn default_profile_enabled() -> bool {
 }
 
 impl SysRunManifest {
+    /// Software and managed settings share one identity per operating system.
+    pub fn unique_entry(&self, os: &str, id: &str) -> Result<Option<&SysRunEntry>> {
+        let mut matching = self
+            .entries
+            .iter()
+            .filter(|e| e.os_id == os && e.item_id == id);
+        let entry = matching.next();
+        anyhow::ensure!(
+            matching.next().is_none(),
+            "Conflicting Sys installation records. Preserve the receipts."
+        );
+        Ok(entry)
+    }
+
     /// Normalize the container schema independently of inner receipt versions.
     pub(super) fn normalize_schema_version(&mut self) -> Result<()> {
         match self.schema_version {
@@ -1007,18 +756,6 @@ impl SysRunManifest {
     }
 }
 
-fn app_entry_from_receipt(receipt: &ManagedFileReceipt) -> AppEntry {
-    AppEntry {
-        source: "sys/managed-file".into(),
-        destination: receipt.destination.clone(),
-        backup: receipt.backup.clone(),
-        content_hash: receipt.content_hash,
-        install_strategy: AppInstallStrategy::Copy,
-        uses_env: false,
-        requires_admin: receipt.privileged,
-    }
-}
-
 fn split_dns_action_state(receipt: &SplitDnsReceipt) -> Result<SysSplitDnsStateV1> {
     let content_hash = receipt
         .content_hash
@@ -1031,26 +768,6 @@ fn split_dns_action_state(receipt: &SplitDnsReceipt) -> Result<SysSplitDnsStateV
         resource: PathBuf::from(&receipt.resource),
         content_hash,
     })
-}
-
-async fn read_regular_sys_file(
-    host: &impl crate::runtime::FileSystemObservationHost,
-    path: &Path,
-    context: &'static str,
-) -> Result<Option<(Vec<u8>, Option<u32>)>> {
-    let metadata = match host.metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error.into_anyhow(context)),
-    };
-    if metadata.kind != crate::runtime::FileKind::File {
-        bail!("managed Sys path {} is not a regular file", path.display());
-    }
-    let bytes = host
-        .read(path)
-        .await
-        .map_err(|error| error.into_anyhow(context))?;
-    Ok(Some((bytes, metadata.unix_mode)))
 }
 
 pub(crate) async fn load_manifest_with_host(

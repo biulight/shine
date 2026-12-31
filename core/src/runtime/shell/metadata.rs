@@ -37,7 +37,9 @@ impl ShellFileToml {
         let runtime = match self.runtime.as_deref() {
             None | Some("native") => LinkRuntime::Native,
             Some("bun") => LinkRuntime::Bun,
-            Some(other) => bail!("unsupported runtime `{other}` (expected `bun`)"),
+            Some(other) => {
+                bail!("unsupported runtime `{other}` (expected `bun`). {COMPATIBILITY_HINT}")
+            }
         };
         let source_rel = normalize_shell_metadata_source(&self.source, runtime)
             .with_context(|| format!("invalid source in {metadata_path}"))?;
@@ -58,7 +60,7 @@ pub fn shell_catalog_command_names(
     shell: ShellType,
 ) -> Result<BTreeSet<String>> {
     let manifest = manifest
-        .map(toml::from_slice::<ShellCategoryToml>)
+        .map(crate::runtime::metadata_diagnostic::parse::<ShellCategoryToml>)
         .transpose()?;
     let mut names = BTreeSet::new();
     if let Some(files) = manifest.and_then(|metadata| metadata.files) {
@@ -124,7 +126,7 @@ impl<H> CoreRuntime<H> {
         let metadata = self.presets().get(&metadata_path);
         let parsed = metadata
             .map(|bytes| {
-                toml::from_slice::<ShellCategoryToml>(bytes)
+                crate::runtime::metadata_diagnostic::parse::<ShellCategoryToml>(bytes)
                     .with_context(|| format!("failed to parse {metadata_path}"))
             })
             .transpose()?;
@@ -263,7 +265,7 @@ pub(super) fn shell_platform_matches(
     };
     if platforms.is_empty() {
         bail!(
-            "{context} platforms must not be empty; expected `macos`, `linux`, `windows`, or `unix`"
+            "{context} platforms must not be empty; expected `macos`, `linux`, `windows`, or `unix`. {COMPATIBILITY_HINT}"
         );
     }
     let mut matches = false;
@@ -274,7 +276,7 @@ pub(super) fn shell_platform_matches(
             "windows" => matches |= current == RuntimePlatform::Windows,
             "unix" => matches |= current.is_unix(),
             _ => bail!(
-                "{context} has unsupported platform `{platform}`; expected `macos`, `linux`, `windows`, or `unix`"
+                "{context} has unsupported platform `{platform}`; expected `macos`, `linux`, `windows`, or `unix`. {COMPATIBILITY_HINT}"
             ),
         }
     }
@@ -305,8 +307,8 @@ pub(in crate::runtime) fn validate_declared_shell_sources(
 ) -> Result<()> {
     let manifest = format!("shell/{category}/shine.toml");
     if let Some(bytes) = snapshot.get(&manifest) {
-        let metadata: ShellCategoryToml =
-            toml::from_slice(bytes).with_context(|| format!("failed to parse {manifest}"))?;
+        let metadata: ShellCategoryToml = crate::runtime::metadata_diagnostic::parse(bytes)
+            .with_context(|| format!("failed to parse {manifest}"))?;
         for file in metadata.files.into_iter().flatten() {
             declared_source_bytes(snapshot, category, &normalize_source_path(&file.source)?)?;
         }

@@ -12,8 +12,8 @@ Shine 随附一组 Shell 脚本、应用配置和系统安装方案，可按需�
 | --- | --- | --- | --- |
 | Shell | `shine shell list` / `shine shell info <name>` | `shine shell install <name>`（写入前展示完整计划并默认选「否」） | `shine shell uninstall <name> --dry-run` |
 | 应用（App） | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`，确认后去掉 `--dry-run` | `shine app uninstall <name> --dry-run` |
-| 系统（安装工具） | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`，确认后去掉 `--dry-run` | `shine sys profile disable <item>`（停用 Shell 集成；软件本体由系统包管理器卸载） |
-| 系统（受管设置） | `shine sys list` / `shine sys info <item>` | `shine sys apply <item> --dry-run`，确认后去掉 `--dry-run` | `shine sys uninstall <item> --dry-run` |
+| 系统（安装工具） | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item>` | `shine sys disable <item>`（停用 Shell 集成；软件本体由系统包管理器卸载） |
+| 系统（受管设置） | `shine sys list` / `shine sys info <item>` | `shine sys enable <item>` | `shine sys disable <item>` |
 
 ## Shell 预设
 

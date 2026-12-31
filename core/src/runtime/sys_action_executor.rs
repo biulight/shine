@@ -15,14 +15,15 @@ use split_dns::{
 mod file_ops;
 use file_ops::{
     FileState, ObservedFile, assess_file_steps, mode_matches, move_path, observe_file,
-    remove_exact, remove_path, write_path,
+    remove_exact, remove_path,
 };
 mod journal_io;
 use journal_io::{
     load_sys_operation_journal, remove_sys_operation_journal, save_sys_operation_journal,
 };
 mod observations;
-use observations::{ReviewedSysFiles, add_action_observations};
+pub(super) use observations::ReviewedSysFiles;
+use observations::add_action_observations;
 
 use super::inspection::RecoverySnapshot;
 use super::review_path::review_path;
@@ -78,6 +79,8 @@ pub struct SysRecoveryReportV1 {
     pub summary: super::RecoverySummary,
     /// The files matched on entry, so a prior service restart cannot be confirmed.
     pub verify_systemd_resolved: bool,
+    /// Profile rollback restores startup entries but may leave generated scripts stale.
+    pub review_profile_scripts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -459,7 +462,6 @@ where
         approval: &PlanApprovalV1,
         action_ir: ActionIrV1,
         receipt: SysReceiptTransitionV1,
-        desired_content: Option<&[u8]>,
     ) -> Result<SysOperationExecutionV1> {
         approval.validate(plan)?;
         action_ir.validate()?;
@@ -500,10 +502,10 @@ where
         {
             bail!("Sys action requires its exact previous receipt boundary");
         }
-        preflight_sys_action(self.host(), &action_kind, desired_content).await?;
+        preflight_sys_action(self.host(), &action_kind).await?;
         let mut journal = SysOperationJournalV1::new(action_ir, approval.clone(), receipt.clone());
         save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
-        apply_sys_action(&self.io(), &action_kind, desired_content).await?;
+        apply_sys_action(&self.io(), &action_kind).await?;
         journal.state = SysJournalStateV1::Applied;
         save_sys_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         Ok(SysOperationExecutionV1 {
@@ -673,7 +675,8 @@ where
         if !boundary.allows_recovery(journal.state) {
             bail!("Sys receipt state changed after recovery approval");
         }
-        let assessment = if matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. }) {
+        let is_profile = matches!(action.kind, ActionKindV1::ReconcileSysProfileBlocks { .. });
+        let assessment = if is_profile {
             let (assessment, profile) =
                 profile::review_profile(self.host(), &action.kind, journal.state).await?;
             anyhow::ensure!(
@@ -770,6 +773,8 @@ where
                 if previous.iter().chain(desired).any(|dns| dns.os_id == "ubuntu"));
         Ok(SysRecoveryReportV1 {
             verify_systemd_resolved,
+            // A retry may finish a rollback without restoring any more files.
+            review_profile_scripts: is_profile && !committed,
             operation_id: journal.action_ir.operation_id,
             rolled_back_actions,
             summary,
@@ -834,14 +839,7 @@ async fn receipt_boundary<H: FileSystemObservationHost>(
         .as_deref()
         .or(transition.desired.as_deref())
         .context("Sys receipt transition identity")?;
-    let mut matching = manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.os_id == identity.os_id && entry.item_id == identity.item_id);
-    let current = matching.next();
-    if matching.next().is_some() {
-        bail!("duplicate Sys records for the receipt transition");
-    }
+    let current = manifest.unique_entry(&identity.os_id, &identity.item_id)?;
     if let Some(receipt) = current.and_then(|entry| entry.receipt.as_ref()) {
         receipt.ensure_supported()?;
     }

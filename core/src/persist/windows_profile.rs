@@ -269,7 +269,7 @@ pub(super) mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[tokio::test]
-    async fn sys_init_native_repeated_conflicts_preserve_profile_and_artifact_acls() {
+    async fn sys_refresh_and_migration_preserve_profile_and_backup_acls() {
         use crate::plan::PlanApprovalV1;
         use crate::runtime::{
             CoreRuntime, PresetSnapshot, PresetSourceKind, RealHost, RuntimeContext,
@@ -294,8 +294,9 @@ pub(super) mod tests {
                 .build()
         };
         let request = SysInitPlanRequest {
+            attached_only: false,
+            migrate: false,
             os_id: "windows".into(),
-            force_profile: false,
         };
         let startup = home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1");
         std::fs::write(&startup, "\u{feff}# private user startup\r\n").unwrap();
@@ -334,36 +335,19 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(outcome.status, SysItemStatus::NeedsAction);
-            assert_eq!(std::fs::read(&active).unwrap(), user_content);
-            for phase in ["new", "merge"] {
-                let artifact = home.join(format!(".shine/profile/windows-sys.pre.{phase}.ps1"));
-                assert_eq!(
-                    acl_script(
-                        &artifact,
-                        "(Get-Acl -LiteralPath $env:SHINE_ACL_TEST_PATH).Sddl"
-                    ),
-                    private_acl
-                );
-                if phase == "merge" {
-                    assert!(
-                        std::fs::read(&artifact)
-                            .unwrap()
-                            .windows(user_content.len())
-                            .any(|bytes| bytes == user_content)
-                    );
-                }
-            }
+            assert_eq!(outcome.status, SysItemStatus::Updated);
+            assert!(std::fs::read(&active).unwrap().ends_with(b"new\nkeep\n"));
+            assert_eq!(
+                acl_script(
+                    &active,
+                    "(Get-Acl -LiteralPath $env:SHINE_ACL_TEST_PATH).Sddl"
+                ),
+                private_acl
+            );
         }
-        assert_eq!(
-            acl_script(
-                &active,
-                "(Get-Acl -LiteralPath $env:SHINE_ACL_TEST_PATH).Sddl"
-            ),
-            private_acl
-        );
+        std::fs::write(&active, b"user three\n").unwrap();
         let forced = SysInitPlanRequest {
-            force_profile: true,
+            migrate: true,
             ..request
         };
         let plan = runtime.plan_sys_init(forced.clone()).await.unwrap();
@@ -371,7 +355,7 @@ pub(super) mod tests {
             .init_sys_profile_approved(forced, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&active).unwrap(), b"new\nkeep\n");
+        assert!(std::fs::read(&active).unwrap().ends_with(b"new\nkeep\n"));
         assert_eq!(
             acl_script(
                 &active,
@@ -393,7 +377,7 @@ pub(super) mod tests {
             ),
             private_acl
         );
-        // A clean merge must preserve the active ACL as well as force and conflict paths.
+
         std::fs::write(&active, b"new\nkeep\nuser addition\n").unwrap();
         let runtime = CoreRuntime::new(
             RealHost,
@@ -401,18 +385,16 @@ pub(super) mod tests {
             snapshot(b"newer\nkeep\n"),
         );
         let request = SysInitPlanRequest {
+            attached_only: false,
+            migrate: false,
             os_id: "windows".into(),
-            force_profile: false,
         };
         let plan = runtime.plan_sys_init(request.clone()).await.unwrap();
         runtime
             .init_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
             .await
             .unwrap();
-        assert_eq!(
-            std::fs::read(&active).unwrap(),
-            b"newer\nkeep\nuser addition\n"
-        );
+        assert!(std::fs::read(&active).unwrap().ends_with(b"newer\nkeep\n"));
         assert_eq!(
             acl_script(
                 &active,

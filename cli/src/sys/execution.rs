@@ -21,7 +21,7 @@ pub(super) fn sys_item_label_width(
 }
 
 pub(super) fn print_run_header(os_id: &str, sys_shell: &str, selection: &ResolvedSelection) {
-    println!("{}", colors::bold("System Init"));
+    println!("{}", colors::bold("System Bootstrap"));
     println!("  OS: {os_id}");
     println!("  Shell: {sys_shell}");
     println!(
@@ -130,12 +130,6 @@ pub(super) fn bootstrap_outcome_lines(
     let symbol = colors::symbol(status_symbol(outcome.status));
     lines[0] = lines[0].replacen(&format!("  {symbol} "), &format!("  {symbol} [shine] "), 1);
     lines
-}
-
-pub(super) fn print_item_outcome(outcome: &SysItemOutcome, label_width: usize) {
-    for line in item_outcome_lines(outcome, label_width) {
-        println!("{line}");
-    }
 }
 
 pub(super) fn item_outcome_lines(outcome: &SysItemOutcome, label_width: usize) -> Vec<String> {

@@ -93,7 +93,38 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await;
         }
+        if !request.enabled && !self.attached_sys_profile(&request.os_id).await? {
+            let change = existing.is_some_and(|e| e.profile_enabled);
+            if change {
+                add_shine_write_permission(
+                    self.context(),
+                    &mut permissions,
+                    &self.context().shine_dir.join("sys-manifest.toml"),
+                    FilesystemPurposeV1::Maintenance,
+                    "installation state",
+                );
+            }
+            return finish_specialized_plan(
+                self,
+                operation,
+                state,
+                permissions,
+                vec![PlanStepV1::new(
+                    format!("sys/{}", request.item_id),
+                    Some("intent-only"),
+                    if change {
+                        PlanActionV1::Update
+                    } else {
+                        PlanActionV1::None
+                    },
+                )],
+            )
+            .await;
+        }
         let sys_shell: &'static str = self.context().shell.into();
+        if request.enabled && item.is_some_and(|i| !i.integrates_with(sys_shell)) {
+            bail!("no integration for {sys_shell}");
+        }
         self.validate_sys_profile_target(&request.os_id, sys_shell)?;
         let detected = if request.enabled {
             let item = item.context("missing profile item to enable")?;
@@ -116,7 +147,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let mut enabled = self
             .enabled_profile_items(
                 &loaded.manifest,
-                &manifest.entries,
+                &manifest,
                 &request.os_id,
                 (!request.enabled).then_some(request.item_id.as_str()),
             )
@@ -144,14 +175,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
             }
         }
-        let claim_owner = capture_sys_profile_state(
+        capture_sys_profile_state(
             self,
             &request.os_id,
             sys_shell,
             self.login_profile(&request.os_id, &loaded, &enabled)
                 .await?,
             &mut state,
-            &mut permissions,
         )
         .await?;
         // With no retained item, the base is the only code delivered by the toggle.
@@ -161,7 +191,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             Vec::new()
         };
         let external_code_blocked =
-            sys_profile_code_blocked_for_enabled(self, &request.os_id, &loaded.manifest, &enabled)?
+            !self.sys_profile_code_trusted(&request.os_id, &loaded, &enabled)?
                 || base_requirements
                     .iter()
                     .any(|req| !self.trust_decision(req).is_trusted());
@@ -169,12 +199,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let writes = if external_code_blocked {
             ProfileWriteReview::default()
         } else {
-            self.review_profile_toggle(&request.os_id, &loaded, &enabled, sys_shell, &manifest)
-                .await?
+            self.review_profile_write(
+                &request.os_id,
+                &loaded,
+                &enabled,
+                sys_shell,
+                &manifest,
+                crate::runtime::sys_profile::ProfileWrite::Toggle,
+            )
+            .await?
         };
 
-        let files_change =
-            claim_owner || !writes.startup_changes.is_empty() || !writes.phase_effects.is_empty();
+        let files_change = !writes.startup_changes.is_empty() || !writes.phase_effects.is_empty();
         if state_changes || files_change {
             add_shine_write_permission(
                 self.context(),
@@ -269,9 +305,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if external_code_blocked {
             profile_step = profile_step.with_diagnostic_code("sys_external_code_not_allowed");
         }
-        if writes.needs_action {
-            profile_step = profile_step.with_diagnostic_code("sys_profile_merge_needs_action");
-        }
         if let Some(reason) = writes.conflict {
             profile_step = profile_step.with_diagnostic_code(reason);
         }
@@ -280,7 +313,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
         if !writes.phase_effects.is_empty() {
             profile_step =
-                profile_step.with_diagnostic_code("sys_profile_merge_recovery_unsupported");
+                profile_step.with_diagnostic_code("sys_profile_script_recovery_unsupported");
         }
         let mut plan = finish_specialized_plan(
             self,
@@ -336,7 +369,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .find(|item| item.id == *item_id)
                 .with_context(|| format!("unknown sys bootstrap item `{item_id}`"))?;
             if item.mode != SysItemMode::Init {
-                bail!("`{item_id}` is a managed system resource; use `shine sys apply {item_id}`");
+                bail!("`{item_id}` is a managed system resource; use `shine sys enable {item_id}`");
             }
             selected.push(item);
         }
@@ -360,7 +393,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         state.public("os-id", &request.os_id)?;
         state.public("items", serde_json::to_vec(&request.item_ids)?)?;
         state.public("sys-shell", &request.sys_shell)?;
-        state.public("force-profile", request.force_profile.to_string())?;
         state.public(
             "path-env",
             self.context()
@@ -376,7 +408,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         for item in &selected {
             run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &item.id)?;
         }
-        if !selected.is_empty() && !custom_authoring_category {
+        let integrates = selected
+            .iter()
+            .any(|i| i.integrates_with(&request.sys_shell));
+        if integrates && !custom_authoring_category {
             self.validate_sys_profile_target(&request.os_id, &request.sys_shell)?;
         }
         capture_manifest_selection(
@@ -425,8 +460,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .as_ref()
                 .with_context(|| format!("sys item `{}` has no standard installer", item.id))?;
             if (!present && matches!(install, SysInstall::Script { .. }))
-                || sys_item_has_executable_profile_code(item)
-                || sys_profile_base_code_present(self, &request.os_id)
+                || (item.integrates_with(&request.sys_shell)
+                    && (sys_item_has_executable_profile_code(item)
+                        || sys_profile_base_code_present(self, &request.os_id)))
             {
                 item_permissions.opaque_code_declaration(
                     item.permissions.as_ref(),
@@ -487,24 +523,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
 
         if !selected.is_empty() {
-            // Composition preserves integrations outside this batch. Their PATH-only
-            // changes need not affect permissions or executable-code boundaries.
-            let mut enabled = self
-                .enabled_profile_items(
-                    &loaded.manifest,
-                    &run_manifest.entries,
-                    &request.os_id,
-                    None,
-                )
-                .await?;
-            state.public("profile-enabled-items", serde_json::to_vec(&enabled)?)?;
-            enabled.extend(
-                selected
-                    .iter()
-                    .filter(|item| !item.shell.is_empty())
-                    .map(|item| item.id.clone()),
-            );
-            let mut profile_permissions = PermissionAccumulator::default();
             add_shine_write_permission(
                 self.context(),
                 &mut shared_permissions,
@@ -512,24 +530,32 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 FilesystemPurposeV1::Maintenance,
                 "installation state",
             );
+        }
+        let mut affected = BTreeSet::new();
+        if integrates {
+            // Composition preserves integrations outside this batch. Their PATH-only
+            // changes need not affect permissions or executable-code boundaries.
+            let mut enabled = self
+                .enabled_profile_items(&loaded.manifest, &run_manifest, &request.os_id, None)
+                .await?;
+            state.public("profile-enabled-items", serde_json::to_vec(&enabled)?)?;
+            enabled.extend(
+                selected
+                    .iter()
+                    .filter(|item| item.integrates_with(&request.sys_shell))
+                    .map(|item| item.id.clone()),
+            );
+            let mut profile_permissions = PermissionAccumulator::default();
             let login = self
                 .login_profile(&request.os_id, &loaded, &enabled)
                 .await?;
-            capture_sys_profile_state(
-                self,
-                &request.os_id,
-                &request.sys_shell,
-                login,
-                &mut state,
-                &mut profile_permissions,
-            )
-            .await?;
+            capture_sys_profile_state(self, &request.os_id, &request.sys_shell, login, &mut state)
+                .await?;
 
             add_sys_profile_refresh_permissions(
                 self.context(),
                 &request.os_id,
                 login,
-                request.force_profile,
                 &mut profile_permissions,
             );
             let mut profile = PlanStepV1::new(
@@ -537,13 +563,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 Some(request.sys_shell.clone()),
                 PlanActionV1::Update,
             );
-            if sys_profile_code_blocked(
-                self,
-                &request.os_id,
-                &loaded.manifest,
-                &selected,
-                &run_manifest,
-            )? {
+            affected = enabled.clone();
+            if !self.sys_profile_code_trusted(&request.os_id, &loaded, &enabled)? {
                 profile = profile.with_diagnostic_code("sys_external_code_not_allowed");
                 profile.action = PlanActionV1::Blocked;
             }
@@ -554,9 +575,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         &loaded,
                         &enabled,
                         &request.sys_shell,
-                        crate::runtime::sys_profile::ProfileWrite::Bootstrap {
-                            force: request.force_profile,
-                        },
+                        crate::runtime::sys_profile::ProfileWrite::Bootstrap,
                         &run_manifest,
                     )
                     .await?
@@ -593,14 +612,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         plan.author_capabilities = author;
         attach_code_boundaries(self, &mut plan, BTreeMap::new())?;
         plan.permission_scopes = permission_scopes;
-        let affected = run_manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.os_id == request.os_id && !entry.managed && entry.profile_enabled)
-            .map(|entry| entry.item_id.clone())
-            .chain(selected.iter().map(|item| item.id.clone()))
-            .collect();
-        if !selected.is_empty() {
+        if integrates {
             attach_sys_profile_boundaries(
                 self,
                 &mut plan,
@@ -614,6 +626,44 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    /// Explicit refresh may attach new content or retire an existing attachment.
+    /// A foreign owner alone never creates work for the current runtime.
+    pub async fn needs_sys_profile_refresh(&self, os: &str) -> Result<bool> {
+        if sys_profile_base_code_present(self, os) {
+            return Ok(true);
+        }
+        match self.recorded_profile_owner_matches(os).await? {
+            Some(true) => return Ok(true),
+            None if self.has_sys_profile_artifacts(os, false).await? => return Ok(true),
+            _ => {}
+        }
+        let manifest = self.inspect_sys_run_manifest().await?;
+        let preset = self
+            .load_optional_sys_preset(os)?
+            .map(|p| p.manifest)
+            .unwrap_or_default();
+        let enabled = self
+            .enabled_profile_items(&preset, &manifest, os, None)
+            .await?;
+        let shell = crate::runtime::SysShellKind::from_runtime(self.context().shell.into());
+        Ok(preset
+            .items
+            .iter()
+            .filter(|i| enabled.contains(&i.id))
+            .flat_map(|i| &i.shell)
+            .filter(|s| shell.is_some_and(|kind| s.shells.contains(&kind)))
+            .any(|s| {
+                // Only a known empty, unguarded fragment can be discarded here.
+                // Missing inputs and command guards still require normal review.
+                s.when_command.is_some()
+                    || s.fragment.as_ref().is_none_or(|path| {
+                        self.presets()
+                            .get(&format!("sys/{os}/{}", path.replace('\\', "/")))
+                            .is_none_or(crate::runtime::sys_profile::has_code)
+                    })
+            }))
+    }
+
     pub async fn plan_sys_init(&self, request: SysInitPlanRequest) -> Result<PlanV1> {
         let shell: &'static str = self.context().shell.into();
         self.validate_sys_profile_target(&request.os_id, shell)?;
@@ -623,7 +673,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         capture_context(&mut state, self.context())?;
         state.public("os-id", &request.os_id)?;
         state.public("sys-shell", shell)?;
-        state.public("force-profile", request.force_profile.to_string())?;
         if let Some(bytes) = self.sys_operation_journal_bytes().await? {
             state.bytes("journal:sys-operation", Some(&bytes))?;
             return finish_specialized_plan(
@@ -641,7 +690,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let (manifest, bytes) = load_sys_manifest(self.host(), &self.context().shine_dir).await?;
         state.bytes("manifest:sys-init", bytes.as_deref())?;
         let enabled = self
-            .enabled_profile_items(&loaded.manifest, &manifest.entries, &request.os_id, None)
+            .enabled_profile_items(&loaded.manifest, &manifest, &request.os_id, None)
             .await?;
         let mut permissions = PermissionAccumulator::default();
         for item in loaded
@@ -658,33 +707,43 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let login = self
             .login_profile(&request.os_id, &loaded, &enabled)
             .await?;
-        capture_sys_profile_state(
-            self,
-            &request.os_id,
-            shell,
-            login,
-            &mut state,
-            &mut permissions,
-        )
-        .await?;
+        capture_sys_profile_state(self, &request.os_id, shell, login, &mut state).await?;
 
-        add_sys_profile_refresh_permissions(
-            self.context(),
-            &request.os_id,
-            login,
-            request.force_profile,
-            &mut permissions,
-        );
+        state.public("attached-only", request.attached_only.to_string())?;
+        if request.attached_only {
+            anyhow::ensure!(
+                !request.migrate && self.attached_sys_profile(&request.os_id).await?,
+                "Sys integration was detached or changed; retry upgrade"
+            );
+        }
+        state.public("migrate", request.migrate.to_string())?;
+        if request.migrate {
+            let legacy = self.legacy_profile(&request.os_id).await?;
+            for (index, path) in legacy.inputs.iter().enumerate() {
+                capture_path_state(self.host(), &mut state, format!("legacy:{index}"), path)
+                    .await?;
+            }
+            for (set, access) in [
+                (&legacy.backups, FilesystemAccessV1::Write),
+                (&legacy.cleanup, FilesystemAccessV1::Remove),
+            ] {
+                for (path, _) in set {
+                    permissions.implicit_for(
+                        PermissionV1::Filesystem {
+                            access,
+                            path: review_path(self.context(), path),
+                        },
+                        FilesystemPurposeV1::Maintenance,
+                        "sys/profile",
+                    );
+                }
+            }
+        }
         let requirements = self.sys_base_profile_requirements(&request.os_id)?;
         let blocked = requirements
             .iter()
             .any(|requirement| !self.trust_decision(requirement).is_trusted())
-            || sys_profile_code_blocked_for_enabled(
-                self,
-                &request.os_id,
-                &loaded.manifest,
-                &enabled,
-            )?;
+            || !self.sys_profile_code_trusted(&request.os_id, &loaded, &enabled)?;
         let mut step = PlanStepV1::new(
             "sys/profile",
             Some(shell),
@@ -698,22 +757,45 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if blocked {
             step = step.with_diagnostic_code("sys_external_code_not_allowed");
         }
-        if !blocked
-            && let Some(reason) = self
-                .refresh_sys_profile_conflict(
+        if !blocked {
+            let review = self
+                .review_profile_write(
                     &request.os_id,
                     &loaded,
                     &enabled,
                     shell,
-                    crate::runtime::sys_profile::ProfileWrite::Init {
-                        force: request.force_profile,
-                    },
                     &manifest,
+                    crate::runtime::sys_profile::ProfileWrite::Refresh,
                 )
-                .await?
-        {
-            step.action = PlanActionV1::Blocked;
-            step = step.with_diagnostic_code(reason);
+                .await?;
+            if let Some(reason) = review.conflict {
+                step.action = PlanActionV1::Blocked;
+                step = step.with_diagnostic_code(reason);
+            } else if review.phase_effects.is_empty()
+                && review.startup_changes.is_empty()
+                && !request.migrate
+            {
+                step.action = PlanActionV1::None;
+            }
+            for (path, access) in review.phase_effects {
+                permissions.implicit_for(
+                    PermissionV1::Filesystem {
+                        access,
+                        path: review_path(self.context(), &path),
+                    },
+                    FilesystemPurposeV1::Installation,
+                    "sys/profile",
+                );
+            }
+            for path in review.startup_changes {
+                add_shine_write_permission(
+                    self.context(),
+                    &mut permissions,
+                    &path,
+                    FilesystemPurposeV1::UserTarget,
+                    &review_path(self.context(), &path),
+                );
+            }
         }
         let mut steps = vec![step];
         steps.extend(enabled.iter().map(|item| {

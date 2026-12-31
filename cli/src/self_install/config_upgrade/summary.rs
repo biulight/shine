@@ -43,18 +43,12 @@ impl TargetUpgradeSummary {
         }
     }
 
-    pub(super) fn from_sys(
-        report: &shine_core::runtime::SysUpgradeReport,
-        lifecycle: &LifecycleResultV1,
-    ) -> Self {
+    pub(super) fn from_sys(summary: shine_core::lifecycle::LifecycleSummaryV1) -> Self {
         Self {
-            updated: 0,
-            other_updates: lifecycle.summary().changed,
-            maintenance: false,
-            user_modified: lifecycle.summary().preserved + lifecycle.summary().conflicts,
-            link_conflicts: 0,
-            failed: report.failed,
-            restart_hints: BTreeSet::new(),
+            other_updates: summary.changed,
+            user_modified: summary.preserved + summary.conflicts,
+            failed: summary.failed,
+            ..Default::default()
         }
     }
 }

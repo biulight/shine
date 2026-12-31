@@ -2,11 +2,21 @@ use crate::install::eol_eq;
 use crate::runtime::{ShellProfileBlockPosition, SysProfilePhase};
 use anyhow::Result;
 
+#[cfg(test)]
 pub(crate) fn desired_sys_profile_content(
     content: &str,
     os_id: &str,
     shell_name: Option<&str>,
     install: bool,
+) -> Result<String> {
+    desired_phases(content, os_id, shell_name, [install; 2])
+}
+
+pub(super) fn desired_phases(
+    content: &str,
+    os_id: &str,
+    shell_name: Option<&str>,
+    phases: [bool; 2],
 ) -> Result<String> {
     let (bom, text) = content
         .strip_prefix('\u{feff}')
@@ -20,51 +30,36 @@ pub(crate) fn desired_sys_profile_content(
             "unexpected macOS login block in interactive profile"
         );
     }
-    if !install {
-        return Ok(format!("{bom}{}", without_sys_blocks(text, owned, false)));
-    }
-    let pre_block = sys_shell_profile_block(os_id, SysProfilePhase::Pre, shell_name);
-    let post_block = sys_shell_profile_block(os_id, SysProfilePhase::Post, shell_name);
-    let block_matches = |actual: &str, expected: &str| {
-        eol_eq(
-            actual
-                .trim_start_matches('\u{feff}')
-                .trim_end_matches(['\r', '\n'])
-                .as_bytes(),
-            expected.trim_end_matches(['\r', '\n']).as_bytes(),
-        )
-    };
-    if let [pre, post] = owned.as_slice()
-        && block_matches(&text[pre.clone()], &pre_block)
-        && block_matches(&text[post.clone()], &post_block)
+    let bom = if owned
+        .iter()
+        .any(|r| text[r.clone()].starts_with('\u{feff}'))
     {
-        // Preserve the exact loader bytes (including CRLF) while moving only a
-        // misplaced loader. Move post first so the original pre range stays valid.
-        let mut updated = text.to_owned();
-        if !text[post.end..].trim().is_empty() {
-            let block = &text[post.clone()];
-            let newline = if block.contains("\r\n") { "\r\n" } else { "\n" };
-            updated.replace_range(post.clone(), "");
-            if !updated.ends_with('\n') {
-                updated.push_str(newline);
-            }
-            updated.push_str(newline);
-            updated.push_str(block);
+        "\u{feff}"
+    } else {
+        bom
+    };
+    let mut next = without_sys_blocks(text, owned);
+    for (enabled, phase, position) in [
+        (
+            phases[0],
+            SysProfilePhase::Pre,
+            ShellProfileBlockPosition::Start,
+        ),
+        (
+            phases[1],
+            SysProfilePhase::Post,
+            ShellProfileBlockPosition::End,
+        ),
+    ] {
+        if enabled {
+            let block = sys_shell_profile_block(os_id, phase, shell_name);
+            next = insert_shell_profile_block(&next, &block, position);
         }
-        if !text[..pre.start].trim().is_empty() {
-            let block = &text[pre.clone()];
-            let newline = if block.contains("\r\n") { "\r\n" } else { "\n" };
-            updated.replace_range(pre.clone(), "");
-            updated.insert_str(0, newline);
-            updated.insert_str(0, block);
-        }
-        return Ok(format!("{bom}{updated}"));
     }
-    let mut updated = without_sys_blocks(text, owned, true);
-    updated = insert_shell_profile_block(&updated, &pre_block, ShellProfileBlockPosition::Start);
-    updated = insert_shell_profile_block(&updated, &post_block, ShellProfileBlockPosition::End);
-    updated.insert_str(0, bom);
-    Ok(updated)
+    if eol_eq(next.as_bytes(), text.as_bytes()) {
+        return Ok(content.to_owned());
+    }
+    Ok(format!("{bom}{next}"))
 }
 
 const LOGIN_SENTINEL: (&str, &str) = (
@@ -102,7 +97,7 @@ pub(super) fn desired_login_content(content: &str, install: bool) -> Result<Stri
             return Ok(content.to_owned());
         }
     }
-    let mut updated = without_sys_blocks(text, ranges, false);
+    let mut updated = without_sys_blocks(text, ranges);
     if install {
         append_login_block(&mut updated, &block);
     }
@@ -110,10 +105,7 @@ pub(super) fn desired_login_content(content: &str, install: bool) -> Result<Stri
 }
 
 fn append_login_block(text: &mut String, block: &str) {
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(block);
+    *text = insert_shell_profile_block(text, block, ShellProfileBlockPosition::End);
 }
 
 /// Keep a new Shell loader ahead of an existing trailing Sys post phase.
@@ -196,6 +188,13 @@ fn ordered_block_identity(content: &str, blocks: &[std::ops::Range<usize>]) -> S
         .join("\n")
 }
 
+pub(super) fn owned_text(content: &str, os: &str) -> Result<String> {
+    Ok(ordered_block_identity(
+        content,
+        &sys_block_ranges(content, os)?,
+    ))
+}
+
 pub(crate) fn sys_owned_blocks_hash(
     content: &str,
     os_id: &str,
@@ -247,7 +246,7 @@ pub(crate) fn restore_sys_owned_blocks(
     // Login loaders have no blank separator. Every surrounding LF belongs to the user.
     let login = os_id == "macos"
         && (has_login_marker(text.as_bytes()) || has_login_marker(previous.as_bytes()));
-    let mut restored = without_sys_blocks(text, current_blocks, !login);
+    let mut restored = without_sys_blocks(text, current_blocks);
     for (index, range) in blocks.iter().enumerate() {
         let block = &previous[range.clone()];
         if login {
@@ -270,17 +269,10 @@ pub(crate) fn restore_sys_owned_blocks(
     Ok(restored)
 }
 
-// insert_block separates the loader and adjacent commands by one blank line.
-// When replacing loaders, consume at most that separator at the file edges.
-fn without_sys_blocks(content: &str, blocks: Vec<std::ops::Range<usize>>, replace: bool) -> String {
+// Separators are personal bytes. A loader owns only its complete marker lines and body.
+fn without_sys_blocks(content: &str, blocks: Vec<std::ops::Range<usize>>) -> String {
     let mut result = content.to_owned();
-    for mut range in blocks.into_iter().rev() {
-        if replace && range.end == result.len() && result[..range.start].ends_with("\n\n") {
-            range.start -= 1;
-        }
-        if replace && range.start == 0 && result[range.end..].starts_with('\n') {
-            range.end += 1;
-        }
+    for range in blocks.into_iter().rev() {
         result.replace_range(range, "");
     }
     result
@@ -359,21 +351,7 @@ pub fn detach_sys_loader(
             "modified Sys loader"
         );
     }
-    Ok(Some(without_sys_blocks(content, ranges, false)))
-}
-
-/// Keep modified phases intact even when a different phase is safe to detach.
-pub fn detach_account_sys_loaders(content: &str, os: &str, shell: &str) -> Result<(String, bool)> {
-    let mut ranges = sys_block_ranges(content, os)?;
-    let total = ranges.len();
-    ranges.retain(|range| {
-        matches!(
-            detach_sys_loader(&content[range.clone()], os, Some(shell)),
-            Ok(Some(_))
-        )
-    });
-    let retained = ranges.len() != total;
-    Ok((without_sys_blocks(content, ranges, false), retained))
+    Ok(Some(without_sys_blocks(content, ranges)))
 }
 
 fn sys_shell_profile_block(
@@ -442,11 +420,28 @@ fn insert_shell_profile_block(
     desired_block: &str,
     position: ShellProfileBlockPosition,
 ) -> String {
-    let at = match position {
-        ShellProfileBlockPosition::Start => crate::sentinel::InsertAt::Start,
-        ShellProfileBlockPosition::End => crate::sentinel::InsertAt::End,
+    let crlf = content
+        .split_inclusive('\n')
+        .next()
+        .is_some_and(|l| l.ends_with("\r\n"));
+    let block = if crlf {
+        desired_block.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        desired_block.to_owned()
     };
-    crate::sentinel::insert_block(content, desired_block, at)
+    match position {
+        ShellProfileBlockPosition::Start => format!("{block}{content}"),
+        ShellProfileBlockPosition::End => {
+            let sep = if content.is_empty() || content.ends_with('\n') {
+                ""
+            } else if crlf {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            format!("{content}{sep}{block}")
+        }
+    }
 }
 
 fn extract_sentinel_block<'a>(content: &'a str, sentinel: (&str, &str)) -> Option<&'a str> {
@@ -493,10 +488,10 @@ mod tests {
     fn inserting_profile_block_separates_it_from_existing_content() {
         use ShellProfileBlockPosition::{End, Start};
         for (position, existing, expected) in [
-            (Start, "rest", "BLOCK\n\nrest"),
+            (Start, "rest", "BLOCK\nrest"),
             (Start, "", "BLOCK\n"),
-            (End, "rest\n", "rest\n\nBLOCK\n"),
-            (End, "rest", "rest\n\nBLOCK\n"),
+            (End, "rest\n", "rest\nBLOCK\n"),
+            (End, "rest", "rest\nBLOCK\n"),
             (End, "", "BLOCK\n"),
         ] {
             assert_eq!(
@@ -529,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             desired_sys_profile_content(&marked, "ubuntu", Some("bash"), true).unwrap(),
-            format!("\u{feff}{pre}\npersonal\n{post}")
+            format!("\u{feff}{pre}personal\n{post}")
         );
 
         let reversed = format!("{post}{pre}");
@@ -555,6 +550,7 @@ mod tests {
             shell,
             os,
             super::super::LoginProfile::Inactive,
+            [true; 2],
         )
         .await?;
         publish_startup_changes(&RealHost, changes).await
@@ -583,15 +579,7 @@ mod tests {
         let installed = format!("{personal}{login}");
         assert_eq!(desired_login_content(&installed, true).unwrap(), installed);
         assert_eq!(desired_login_content(&installed, false).unwrap(), personal);
-        assert_eq!(
-            detach_account_sys_loaders(&installed, "macos", "zsh").unwrap(),
-            (personal.into(), false)
-        );
         let edited = installed.replace("source ", "echo ");
-        assert_eq!(
-            detach_account_sys_loaders(&edited, "macos", "zsh").unwrap(),
-            (edited.clone(), true)
-        );
         for invalid in [
             edited,
             login.repeat(2),
@@ -605,15 +593,28 @@ mod tests {
     }
 
     #[test]
-    fn account_cleanup_keeps_edited_phase_and_removes_intact_phase() {
+    fn detach_rejects_a_partially_edited_pair() {
         let pre = sys_shell_profile_block("macos", SysProfilePhase::Pre, None)
             .replace("source ", "echo ");
         let post = sys_shell_profile_block("macos", SysProfilePhase::Post, None);
-        let personal = format!("{pre}user command\r\n");
-        assert_eq!(
-            detach_account_sys_loaders(&format!("{personal}{post}"), "macos", "zsh").unwrap(),
-            (personal, true)
-        );
+        assert!(detach_sys_loader(&format!("{pre}personal\n{post}"), "macos", None).is_err());
+    }
+
+    #[test]
+    fn repeated_phase_cycles_preserve_personal_lines() {
+        for phases in [[true, true], [true, false], [false, true]] {
+            for original in ["personal\n", "personal\r\n", "\u{feff}\r\npersonal\r\n\r\n"] {
+                let mut text = original.to_string();
+                for _ in 0..3 {
+                    text = desired_phases(&text, "macos", None, phases).unwrap();
+                    if original.contains('\r') {
+                        assert!(!text.replace("\r\n", "").contains('\n'));
+                    }
+                    text = detach_sys_loader(&text, "macos", None).unwrap().unwrap();
+                    assert_eq!(text, original);
+                }
+            }
+        }
     }
 
     #[test]
@@ -662,6 +663,7 @@ mod tests {
                 ShellType::Zsh,
                 "ubuntu",
                 super::super::LoginProfile::Inactive,
+                [true; 2],
             )
             .await
             .unwrap();
@@ -687,8 +689,8 @@ mod tests {
     async fn removing_valid_sys_loader_keeps_surrounding_personal_blank_lines() {
         let dir = make_temp_dir("shine-inactive-shell").await;
         let path = dir.join(".bashrc");
-        let (start, end) = sys_sentinel("ubuntu", SysProfilePhase::Pre);
-        tokio::fs::write(&path, format!("\n\npersonal\n\n{start}\nloader\n{end}\n\n"))
+        let loader = sys_shell_profile_block("ubuntu", SysProfilePhase::Pre, Some("bash"));
+        tokio::fs::write(&path, format!("\n\npersonal\n\n{loader}\n"))
             .await
             .unwrap();
         assert!(
@@ -718,8 +720,9 @@ mod tests {
     async fn removing_inactive_sys_blocks_keeps_bytes_after_a_bom_marked_delimiter() {
         let dir = make_temp_dir("shine-inactive-shell-bom").await;
         let path = dir.join(".bashrc");
-        let (start, end) = sys_sentinel("ubuntu", SysProfilePhase::Pre);
-        let input = format!("\u{feff}before\r\n{start}\r\nloader\r\n\u{feff}{end}\r\nafter\r\n");
+        let loader = sys_shell_profile_block("ubuntu", SysProfilePhase::Pre, Some("bash"))
+            .replace('\n', "\r\n");
+        let input = format!("\u{feff}before\r\n{loader}after\r\n");
         tokio::fs::write(&path, input).await.unwrap();
         assert!(
             apply_startup_changes(&dir, ShellType::Zsh, "ubuntu")

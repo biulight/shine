@@ -7,18 +7,76 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
-### Added
+## [3.0.0-rc.2] — 2026-12-30
 
-- macOS Zsh Sys presets can declare `phase = "login"` to load an integration from
-  `~/.zprofile`. Homebrew now runs `brew shellenv zsh` when `HOMEBREW_PREFIX` is missing or
-  empty, including in standalone interactive shells. If Homebrew integration is already
-  enabled, preview with `shine sys init --dry-run` and apply with `shine sys init`.
+This prerelease builds on RC.1. If you are upgrading from 2.x, read the
+[migration guide](docs/manual/guides/upgrading.md) and the RC.1 breaking changes
+below before replacing Shine. The stable updater skips release candidates.
 
 ### Breaking Changes
 
+- Sys no longer installs or updates `managed-file` items. Replace external declarations
+  with App presets or remove them. Review old files with `shine sys info <ITEM>`
+  and release them with `shine sys disable <ITEM>` before installing replacements.
+  `shine state migrate` checks pending operations. Use the indicated recovery command
+  in the same runtime if migration stops, including `shine sys recover` for old file transactions.
+
+- Run `shine state migrate` once for existing runtimes, including RC.1. Schema 3
+  preserves changed generated scripts in backups. Move personal changes into an
+  overlay or outside managed startup blocks before relying on them again.
+- Use `sys list` for status, `sys enable` and `sys disable` for individual items,
+  and `sys refresh` for startup integration and enabled settings. The old commands
+  and forced profile replacement option have been removed. Run `sys detach` from
+  the owner before switching runtimes.
+
+- **Update Shine before updating an external macOS Sys preset.** RC.1 and 2.14.2
+  reject `phase = "login"` even though the preset format still says `version = 2`.
+  Confirm `shine --version` reports `3.0.0-rc.2` before using the new preset.
+  Older binaries also cannot recognize the new login entry in `~/.zprofile`.
+  Before downgrading, finish pending recovery with the version that wrote the
+  changes and restore matching presets and startup files.
 - `shine-core` callers matching `SysProfilePhase` exhaustively must handle `Login`.
-  `SYS_PROFILE_PHASES` now contains three entries. Older binaries cannot read Sys presets
-  that declare the new phase.
+  `SYS_PROFILE_PHASES` now contains three entries. Callers constructing
+  `SysRecoveryReportV1` must supply `review_profile_scripts`.
+
+### Features
+
+- `sys list` checks enabled resources and connected startup scripts. Use
+  `sys info <ITEM> --diff` or `info sys/<ITEM> --diff` for a private, read-only
+  comparison. Shared Shell changes appear in `update --diff`.
+- `shine update --diff` checks live managed settings and attached Sys scripts.
+  `shine upgrade` refreshes existing attachments. Preview explicit attachment
+  with `shine sys refresh --diff`. Both upgrade and refresh accept `--skip-admin`.
+- Targeted Sys updates now check for overlapping destinations across enabled settings.
+  Refresh and upgrade keep local edits without counting them as failures. If a managed
+  file is missing, check `sys info <ITEM>` before attempting to restore a backup.
+- Software-only bootstrap leaves startup files alone. If delivery fails after
+  installation, retry with `shine sys refresh` without reinstalling software.
+
+- macOS Sys presets can use `phase = "login"` with `shells = ["zsh"]` to load
+  enabled integrations at the end of `~/.zprofile`, including in non-interactive
+  login shells. Disabling the last login integration removes Shine's login entry
+  and preserves personal commands.
+- The Homebrew integration runs `brew shellenv zsh` when `HOMEBREW_PREFIX` is
+  unset or empty. Standalone interactive shells get the same fallback through
+  `~/.zshrc`. If the integration is already enabled, preview the startup files
+  with `shine sys refresh --dry-run`, then run `shine sys refresh` and open a new login
+  shell. If you have both Homebrew installations, check `brew --prefix` because
+  the base Zsh profile now preserves their inherited search order.
+
+### Bug Fixes
+
+- `env run` and `env secret seal` now reject `--dry-run` without `--file-group`.
+  Previously, some argument combinations could run a command or replace an environment file.
+- `shine update` now reports missing installed App files even when the preset has not changed.
+  Recovery commands no longer suggest migrating before recovery.
+
+- After rolling back a shell integration change, `shine sys recover` now recommends
+  previewing `shine sys refresh --dry-run`. Generated scripts can still reflect the
+  interrupted change even after the startup entries have been restored.
+- When the installed Surge module differs from the reviewed preset, Shine now
+  explains how to resolve the mismatch. Review local edits before running
+  `shine app install surge` and retrying `shine app artifact apply surge`.
 
 ## [3.0.0-rc.1] — 2026-12-29
 

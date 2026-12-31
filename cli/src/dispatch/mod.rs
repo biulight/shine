@@ -21,7 +21,7 @@ use commands::{
     EnvBrokerPolicySubcommand, EnvBrokerSubcommand, EnvCommands, EnvIdentitySubcommand,
     EnvProxySubcommand, EnvSecretSubcommand, EnvWorkspaceSubcommand, LocalCommands,
     OverlayCommands, PresetCommands, PresetTemplateKind, ResourceKind, SelfCommands, ShellCommands,
-    StateCommands, SysCommands, SysProfileCommands, TaskCommands, ThemeCommands, TrustCommands,
+    StateCommands, SysCommands, TaskCommands, ThemeCommands, TrustCommands,
 };
 #[cfg(test)]
 use commands::{
@@ -54,6 +54,12 @@ async fn run_command(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Sys {
+        command: SysCommands::Detach { dry_run, yes, .. },
+    } = &cli.command
+    {
+        return sys::handle_detach(*dry_run, *yes).await;
+    }
     let inspect = cli.command.is_inspection();
     if !inspect {
         cli::maintenance::maybe_notify(&cli.command).await;
@@ -180,9 +186,13 @@ async fn run_command(cli: Cli) -> Result<()> {
                 }
             }
             Commands::Env { .. } => Box::pin(Config::load_read_only()).await?,
-            Commands::ShellLaunch { .. } | Commands::ShellRender { .. } | Commands::Update(_) => {
-                Box::pin(Config::load_user_read_only()).await?
+            // Disabling recorded state must not initialize a retired presets directory.
+            Commands::Sys {
+                command: SysCommands::Disable { .. },
             }
+            | Commands::ShellLaunch { .. }
+            | Commands::ShellRender { .. }
+            | Commands::Update(_) => Box::pin(Config::load_user_read_only()).await?,
             _ if inspect => Box::pin(Config::load_user_read_only()).await?,
             _ => Box::pin(Config::load_or_init()).await?,
         }
@@ -262,17 +272,32 @@ async fn run_command(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Upgrade(cmd) => {
-            handle_config_upgrade(
-                &config,
-                cmd.target.as_deref(),
-                cmd.verbose,
-                cmd.prune_stale,
-                cmd.yes,
-                cmd.review_keys,
-            )
-            .await
-        }
+        Commands::Upgrade(cmd) => handle_config_upgrade(
+            &config,
+            cmd.target.as_deref(),
+            cmd.verbose,
+            cmd.prune_stale,
+            cmd.yes,
+            cmd.review_keys,
+            cmd.skip_admin,
+        )
+        .await
+        .map_err(|error| {
+            if !cmd.skip_admin
+                && error.chain().any(|e| {
+                    let cause = e.to_string().to_ascii_lowercase();
+                    ["administrator", "elevation", "sudo", "permission denied"]
+                        .iter()
+                        .any(|s| cause.contains(s))
+                })
+            {
+                error.context(
+                    "Run shine upgrade --skip-admin to upgrade without administrator access.",
+                )
+            } else {
+                error
+            }
+        }),
         Commands::Preset { command } => preset::dispatch(&config, command).await,
         Commands::List { available, kind } => {
             if available {
@@ -287,11 +312,11 @@ async fn run_command(cli: Cli) -> Result<()> {
             verbose,
             run_generators,
         } => {
-            if let Some(item) = system_info_item(&target, diff, verbose)? {
+            if let Some(item) = system_info_item(&target, verbose)? {
                 if run_generators {
                     anyhow::bail!("--run-generators requires an App target");
                 }
-                Box::pin(sys::handle_info(&config, item)).await
+                Box::pin(sys::handle_info(&config, item, diff)).await
             } else {
                 Box::pin(info::handle_info(
                     &config,
@@ -402,15 +427,15 @@ async fn handle_available_list(config: &Config, kind: Option<ResourceKind>) -> R
     }
 }
 
-fn system_info_item(target: &str, diff: bool, verbose: bool) -> Result<Option<&str>> {
+fn system_info_item(target: &str, verbose: bool) -> Result<Option<&str>> {
     let Some(item) = target.strip_prefix("sys/") else {
         return Ok(None);
     };
     if item.is_empty() {
         bail!("system info target must not be empty; use `shine info sys/<ITEM>`");
     }
-    if diff || verbose {
-        bail!("`--diff` and `--verbose` apply only to installed app and shell targets");
+    if verbose {
+        bail!("`--verbose` applies only to installed app and shell targets");
     }
     Ok(Some(item))
 }
@@ -430,10 +455,11 @@ fn warn_runtime_schema(config: &Config) {
 }
 
 fn should_warn_runtime_schema(command: &Commands) -> bool {
-    !matches!(
-        command,
-        Commands::Init(_) | Commands::Completions { .. } | Commands::State { .. }
-    )
+    !command.is_recovery()
+        && !matches!(
+            command,
+            Commands::Init(_) | Commands::Completions { .. } | Commands::State { .. }
+        )
 }
 
 #[cfg(test)]

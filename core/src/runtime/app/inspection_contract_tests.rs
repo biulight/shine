@@ -235,6 +235,10 @@ async fn app_entry_status_reports_missing_when_destination_absent() {
     seed_copy(&runtime, "dest.txt", "dest", b"hello", None).await;
     let inspection = inspect(&runtime).await;
     assert_eq!(inspection.files[0].status, InspectionFileStatus::Missing);
+    assert_eq!(
+        app_update_operation(&inspection.files[0]),
+        Some(InspectionOperationV1::Upgrade)
+    );
     let outcome = dest_file_outcome(&inspection);
     assert_eq!(outcome.status, LifecycleStatus::Pending);
     assert_eq!(

@@ -348,11 +348,22 @@ impl Config {
             self.initialize_runtime_dirs().await?;
             return Ok(Initialization::Ready);
         }
+        anyhow::ensure!(
+            self.schema_version == super::CURRENT_RUNTIME_SCHEMA_VERSION,
+            "Missing runtime configuration with existing ownership or recovery evidence. Run shine state migrate before initializing settings."
+        );
         // A blocked bin or preset directory must fail before publishing defaults.
         self.initialize_runtime_dirs().await?;
         let initial = toml::to_string_pretty(&Self::default().serialize_table_for_save()?)?;
+        let root = self.shine_dir().to_owned();
         match guard
-            .publish(initial.as_bytes().to_vec(), false, || Ok(()))
+            .publish(initial.as_bytes().to_vec(), false, move || {
+                for (name,domain) in crate::state::JOURNALS {
+                    anyhow::ensure!(!super::ConfigInput::is_present(&root.join(name))?,
+                        "Pending recovery. Review shine {domain} recover before initializing settings.");
+                }
+                Ok(())
+            })
             .await
         {
             Ok(()) => Ok(Initialization::Created(super::ConfigInput {
@@ -515,7 +526,7 @@ impl Config {
             });
             Ok(config)
         } else {
-            let config = Config {
+            let mut config = Config {
                 config_path: config_path.clone(),
                 write_runtime: Some(runtime),
                 is_project_config: false,
@@ -529,6 +540,20 @@ impl Config {
                 config_inputs: vec![global_input],
                 ..Config::default()
             };
+            // Missing settings alone do not prove this is a fresh account.
+            if crate::state::JOURNALS.iter().any(|(name, _)| {
+                super::ConfigInput::is_present(&config.shine_dir().join(name)).unwrap_or(true)
+            }) {
+                config.schema_version = 2;
+            } else if let Ok(os) = crate::sys::detect_os_id().await
+                && matches!(os.as_str(), "macos" | "ubuntu" | "arch" | "windows")
+                && crate::core_runtime::account_runtime(&config)
+                    .await?
+                    .owns_sys_profile(&os)
+                    .await?
+            {
+                config.schema_version = 2;
+            }
             Ok(config)
         }
     }
@@ -540,7 +565,7 @@ impl Config {
         let content = match fs::read_to_string(&config_path).await {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(super::CURRENT_RUNTIME_SCHEMA_VERSION);
+                return Ok(Self::load_global_runtime_base().await?.schema_version);
             }
             Err(e) => {
                 return Err(e).with_context(|| {

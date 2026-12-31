@@ -15,9 +15,9 @@ Use [candidate evidence](../operations/shine-3.0-acceptance.md#证据与放行) 
 
 Use `shine sys list --all` to inspect the active catalog across operating systems and shells.
 For the shipped profile contents, see the [built-in selections](../../manual/built-in-presets/index.md#system-presets).
-A bootstrap profile selects installation items. `shine sys init` refreshes shell integration
+A bootstrap profile selects installation items. `shine sys refresh` refreshes Shell integration and enabled settings
 independently of package installation. Where provided, `split-dns` is a managed resource
-applied with `shine sys apply split-dns`. [Sys initialization](../decisions/0172-independent-sys-init.md) ·
+applied with `shine sys enable split-dns`. [Sys refresh](../decisions/0236-sys-refresh-and-migration.md) ·
 [Split DNS prerequisites](../../manual/built-in-presets/split-dns.md)
 
 ## Other platform boundaries

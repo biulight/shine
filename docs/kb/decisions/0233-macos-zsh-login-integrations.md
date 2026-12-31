@@ -21,22 +21,10 @@ system-first PATH. Keep inherited search order between the two prefixes in the b
 ## Ownership and compatibility
 
 Append an exact Sys login loader at the end of `~/.zprofile`. Planning binds that file and
-the applicable generated files to approval. A conflicting merge cannot attach a previously
-inactive script. On last disable, detach the loader and retain the inactive script and merge
-base. This preserves user edits and lets [toggle recovery](0178-sys-profile-rollback-progress.md)
-restore a functioning loader. Reconcile those files on reactivation. Generated files and
-bootstrap/init delivery retain their existing non-transactional boundary. Final self-uninstall
-includes the exact login loader in account cleanup.
-
-A linked `~/.zprofile` cannot prove detachment. Check the recorded login sections against
-the current owner's enabled receipts without reading the link target. Refuse to record
-a disable or transfer ownership while an active section could still run. If the previous
-owner's manifest is missing, require a regular startup file before taking over retained
-login sections. A confirmed disable leaves unrelated links alone.
-
-Recomposition after a partial bootstrap may need fewer startup files than planned. Check
-the final destinations against the approved write permissions before publishing phases.
-A loader that appears during installation cannot grant a new write permission.
+the applicable generated files to approval. [ADR 0234](0234-macos-login-profile-owner.md)
+binds all three phases to the same runtime. Remove obsolete generated files after
+detaching the loader and committing any toggle journal. Reject unsafe startup paths.
+Keep final bootstrap destinations within the reviewed permissions even on partial success.
 
 Login insertion uses only a required line ending. Rollback after personal edits must
 preserve every blank line beside the loader.

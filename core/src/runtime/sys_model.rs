@@ -13,8 +13,23 @@ pub struct SysManifest {
     pub permission_defaults: Option<PermissionDeclarationV1>,
     #[serde(default)]
     pub items: Vec<SysItem>,
+    #[serde(skip)]
+    pub removed_files: Vec<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, SysProfile>,
+}
+
+// Recognize the old name for diagnostics without advertising it as a supported value.
+fn preset_driver<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SysDriverKind, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "script" => Ok(SysDriverKind::Script),
+        "split-dns" => Ok(SysDriverKind::SplitDns),
+        "managed-file" => Ok(SysDriverKind::ManagedFile),
+        other => Err(serde::de::Error::unknown_variant(
+            other,
+            &["script", "split-dns"],
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -31,7 +46,7 @@ pub struct SysItem {
     pub requires_admin: bool,
     #[serde(default)]
     pub required_env: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "preset_driver")]
     pub driver: SysDriverKind,
     #[serde(default)]
     pub config: toml::Table,
@@ -47,6 +62,10 @@ pub struct SysItem {
 
 impl SysItem {
     /// Visibility and automatic bootstrap selection only, not installation support or permission.
+    pub fn integrates_with(&self, shell: &str) -> bool {
+        self.mode == SysItemMode::Init && !self.shell.is_empty() && self.matches_shell(shell)
+    }
+
     pub fn matches_shell(&self, sys_shell: &str) -> bool {
         self.mode == SysItemMode::Managed
             || self.shell.is_empty()
@@ -268,6 +287,19 @@ pub const SYS_PROFILE_PHASES: [SysProfilePhase; 3] = [
     SysProfilePhase::Pre,
     SysProfilePhase::Post,
 ];
+
+impl LoadedSysPreset {
+    pub fn removed_file_notice(&self) -> Option<String> {
+        (!self.manifest.removed_files.is_empty()).then(|| {
+            format!(
+                "{} [{}]: {}",
+                self.root.join("shine.toml").display(),
+                self.manifest.removed_files.join(", "),
+                super::REMOVED_FILE_DRIVER
+            )
+        })
+    }
+}
 
 impl SysManifest {
     pub(super) fn login_enabled(&self, enabled: &std::collections::BTreeSet<String>) -> bool {

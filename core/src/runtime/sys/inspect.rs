@@ -67,18 +67,19 @@ impl<H> CoreRuntime<H> {
         item: &SysItem,
         entry: &SysRunEntry,
     ) -> Result<(Option<SysUpdateRow>, LifecycleOutcomeV1)> {
-        let mut details =
-            self.managed_update_details(&entry.os_id, item, entry.receipt.as_ref())?;
-        let resource_changes = !details.is_empty();
-        if let Some(SystemReceipt::ManagedFile(file)) = &entry.receipt
-            && item.driver == SysDriverKind::ManagedFile
-            && file.privileged != item.requires_admin
-        {
-            details.push(format!(
-                "Administrator access: {} -> {}",
-                file.privileged, item.requires_admin
+        if entry.legacy_file().is_some() || item.driver == SysDriverKind::ManagedFile {
+            return Ok((
+                None,
+                LifecycleOutcomeV1::new(
+                    format!("sys/{}", entry.item_id),
+                    None::<String>,
+                    LifecycleStatus::Skipped,
+                    [],
+                )
+                .with_diagnostic_code("sys_managed_file_retired"),
             ));
         }
+        let details = self.managed_update_details(&entry.os_id, item, entry.receipt.as_ref())?;
         let target = format!("sys/{}", item.id);
         if details.is_empty() {
             return Ok((
@@ -90,10 +91,10 @@ impl<H> CoreRuntime<H> {
             target,
             None::<String>,
             LifecycleStatus::Pending,
-            resource_changes
-                .then_some(LifecycleEffect::ResourceWritePreviewed)
-                .into_iter()
-                .chain([LifecycleEffect::ReceiptWritePreviewed]),
+            [
+                LifecycleEffect::ResourceWritePreviewed,
+                LifecycleEffect::ReceiptWritePreviewed,
+            ],
         );
         Ok((
             Some(SysUpdateRow {
@@ -141,23 +142,7 @@ impl<H> CoreRuntime<H> {
                 }
                 Ok(details)
             }
-            SysDriverKind::ManagedFile => {
-                let desired = self.managed_file_desired(os_id, item)?;
-                let Some(SystemReceipt::ManagedFile(previous)) = previous else {
-                    return Ok(vec![
-                        "Receipt: missing or incompatible -> desired managed file state"
-                            .to_string(),
-                    ]);
-                };
-                let mut details = Vec::new();
-                if previous.destination != desired.destination {
-                    details.push("Destination: changed".to_string());
-                }
-                if previous.content_hash != hash_content(&desired.content) {
-                    details.push("Content: changed".to_string());
-                }
-                Ok(details)
-            }
+            SysDriverKind::ManagedFile => bail!(REMOVED_FILE_DRIVER),
             SysDriverKind::Script => Ok(Vec::new()),
         }
     }

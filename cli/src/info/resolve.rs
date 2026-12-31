@@ -161,6 +161,16 @@ fn ambiguity(target: &str, matches: Vec<&TargetCandidate>) -> Result<Vec<InfoRef
 }
 
 fn missing_target_message(target: &str, candidates: &[TargetCandidate]) -> String {
+    if let Some(item) = target.strip_prefix("sys/")
+        && !item.is_empty()
+        && !item.contains('/')
+        && !item.chars().any(char::is_control)
+    {
+        return format!(
+            "Check this Sys item with `shine sys info --diff {}`.",
+            crate::shell_quote::command_positionals(&[item])
+        );
+    }
     let suggestions = suggested_targets(target, candidates);
     let mut message = format!("installed item not found: {target}");
 
@@ -288,6 +298,7 @@ mod tests {
 
     fn app_file(category: &str, source: &str, dest: &str) -> AppInfoFile {
         AppInfoFile {
+            restore: false,
             secret: None,
             source_path: PathBuf::from(source),
             category: crate::apps::AppCategory {

@@ -5,11 +5,12 @@ use crate::config::Config;
 use crate::presentation::{
     LifecycleReporter, PresentationEvent, TerminalInteraction, TerminalRenderer,
 };
+#[cfg(all(test, unix))]
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::lifecycle::{LifecycleResultV1, LifecycleStatus};
-use shine_core::runtime::{
-    AppFileAction, AppPlanRequest, PlanningInputVersions, RuntimeEvent, RuntimeObserver,
-};
+use shine_core::runtime::{AppFileAction, RuntimeEvent, RuntimeObserver};
+#[cfg(all(test, unix))]
+use shine_core::runtime::{AppPlanRequest, PlanningInputVersions};
 
 use super::report;
 
@@ -64,6 +65,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result(
     .await
 }
 
+#[cfg(all(test, unix))]
 pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
     config: &Config,
     category_filter: Option<&str>,
@@ -86,6 +88,7 @@ pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
     .await
 }
 
+#[cfg(all(test, unix))]
 async fn handle_upgrade_installed_target_with_reporter(
     config: &Config,
     category_filter: Option<&str>,

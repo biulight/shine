@@ -1,51 +1,75 @@
-//! Selection keeps missing-preset receipts distinct from current executable metadata.
+//! Select executors separately from the enabled declarations that can conflict with them.
 use super::*;
-pub(super) enum ManagedSysSelection {
-    Current(Vec<SysItem>),
-    Removal(Vec<SysRunEntry>),
+use crate::runtime::FileSystemObservationHost;
+
+pub(in crate::runtime) struct ManagedSysSelection {
+    pub items: Vec<SysItem>,
+    pub removals: Vec<SysRunEntry>,
+    pub claims: SysFileClaims,
 }
-impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H> {
-    pub(super) async fn select_managed_sys(
+
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn select_managed_sys(
         &self,
-        request: &SysManagedRequest,
+        operation: LifecycleOperation,
+        os: &str,
+        target: Option<&str>,
         manifest: &SysRunManifest,
     ) -> Result<ManagedSysSelection> {
-        if request.action == SysManagedAction::Remove {
-            let entries: Vec<_> = manifest
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.managed
-                        && entry.os_id == request.os_id
-                        && request
-                            .target
-                            .as_ref()
-                            .is_none_or(|id| *id == entry.item_id)
-                })
-                .cloned()
-                .collect();
-            if let Some(target) = &request.target
-                && entries.is_empty()
-            {
-                bail!("unknown or unrecorded managed sys item `{target}`");
+        let mut removals = Vec::new();
+        let loaded = if operation == LifecycleOperation::Uninstall {
+            removals.extend(
+                manifest
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.managed && e.os_id == os && target.is_none_or(|id| e.item_id == id)
+                    })
+                    .cloned(),
+            );
+            for entry in &removals {
+                manifest.unique_entry(os, &entry.item_id)?;
+                if let Some(receipt) = &entry.receipt {
+                    receipt.ensure_supported()?;
+                }
             }
-            return Ok(ManagedSysSelection::Removal(entries));
+            if let Some(id) = target
+                && removals.is_empty()
+            {
+                bail!("unknown or unrecorded managed sys item `{id}`");
+            }
+            None
+        } else {
+            self.load_optional_sys_preset(os)?
+        };
+        if let (Some(id), Some(preset)) = (target, &loaded)
+            && preset.manifest.removed_files.iter().any(|old| old == id)
+        {
+            bail!("{}", preset.removed_file_notice().unwrap());
         }
-        let loaded = self.load_optional_sys_preset(&request.os_id)?;
         let available = loaded
             .as_ref()
-            .map(|loaded| loaded.manifest.items.as_slice())
+            .map(|p| p.manifest.items.as_slice())
             .unwrap_or_default();
-        let selected: Vec<_> = manifest
-            .selected_managed_items(
-                request.operation,
-                &request.os_id,
-                request.target.as_deref(),
-                available,
-            )?
-            .into_iter()
-            .cloned()
-            .collect();
-        Ok(ManagedSysSelection::Current(selected))
+        let items = if operation == LifecycleOperation::Uninstall {
+            Vec::new()
+        } else {
+            manifest
+                .selected_managed_items(operation, os, target, available)?
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        let claims = if items.is_empty() && removals.is_empty() {
+            SysFileClaims::default()
+        } else {
+            self.sys_file_claims(os, manifest, &items, available, target)
+                .await?
+        };
+        Ok(ManagedSysSelection {
+            items,
+            removals,
+            claims,
+        })
     }
 }

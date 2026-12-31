@@ -82,7 +82,7 @@ impl Fixture {
         self.write(
             "state/config.toml",
             &format!(
-                "schema_version = 2\nshell_type = '{shell}'\n[env]\nTOKEN = {}\n",
+                "schema_version = 3\nshell_type = '{shell}'\n[env]\nTOKEN = {}\n",
                 toml::Value::String(value.into())
             ),
         );
@@ -138,7 +138,7 @@ fn assert_display_path(text: &str) {
 #[test]
 fn proxy_uninstall_omits_invalid_manifest_contents_without_mutating_rules_or_launchers() {
     let f = Fixture::new();
-    let config = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n";
+    let config = "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n";
     f.write("state/config.toml", config);
     fs::create_dir_all(f.0.join("state/bin")).unwrap();
     f.write("state/bin/demo", "# shine-env-proxy original\n");
@@ -213,7 +213,7 @@ const SEAL_HYBRID: &str = "backend='hybrid'\nage_recipients=['age1test']\ngpg_re
 fn seal_fixture(policy: &str, source: &str) -> Fixture {
     let f = Fixture::new();
     fake_encryption_tools(&f);
-    f.write("state/config.toml", "schema_version=2\n");
+    f.write("state/config.toml", "schema_version=3\n");
     f.write(
         "outside/shine.workspace.toml",
         &format!("[env]\nfiles=['first.toml','last.toml']\n[env.encryption]\n{policy}"),
@@ -390,7 +390,7 @@ fn f09_seal_hybrid_rejects_empty_probes_and_wrappers_at_the_failing_tool() {
             // Re-seal the valid envelope through the synthetic GPG wrapper.
             f.write(
                 "state/config.toml",
-                "schema_version=2\nhybrid_decrypt_backend='gpg'\n",
+                "schema_version=3\nhybrid_decrypt_backend='gpg'\n",
             );
             f.write("calls", "");
             let resealed = ordinary_seal(&f).output().unwrap();
@@ -748,7 +748,7 @@ fn workspace_readers_omit_invalid_document_contents_before_execution_or_export()
         ),
     ] {
         let f = Fixture::new();
-        f.write("state/config.toml", "schema_version=2\n");
+        f.write("state/config.toml", "schema_version=3\n");
         f.write(
             "outside/shine.workspace.toml",
             "version=2\n[env]\nfiles=['values.toml']\n",
@@ -814,7 +814,7 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
     use std::process::Stdio;
     for case in ["malformed", "directory", "write", "mirror"] {
         let f = output_path_fixture();
-        f.write("state/config.toml", "schema_version=2\n");
+        f.write("state/config.toml", "schema_version=3\n");
         let mut workspace =
             "version=2\n[env]\nfiles=['values.toml']\noverride_process_env=true\n".to_owned();
         if matches!(case, "write" | "mirror") {
@@ -905,7 +905,7 @@ fn workspace_cache_warnings_preserve_fallback_binary_streams_and_exit_status() {
         assert!(!stderr.contains("CACHE_WARNING_CANARY"), "{stderr}");
         assert_eq!(f.read("outside/shine.workspace.toml"), workspace);
         assert_eq!(f.read("outside/values.toml"), source);
-        assert_eq!(f.read("state/config.toml"), "schema_version=2\n");
+        assert_eq!(f.read("state/config.toml"), "schema_version=3\n");
         if case == "write" {
             assert_eq!(
                 fs::read(cache.parent().unwrap()).unwrap(),
@@ -931,7 +931,7 @@ fn proxy_install_encodes_receipt_without_changing_target_or_rule() {
     let f = output_path_fixture();
     f.write(
         "state/config.toml",
-        "schema_version=2\n# keep comment\n[env]\nOTHER='preserved'\n",
+        "schema_version=3\n# keep comment\n[env]\nOTHER='preserved'\n",
     );
     let name = format!("probe{}", std::env::consts::EXE_SUFFIX);
     let target = f.0.join("tools").join(&name);
@@ -1014,7 +1014,7 @@ fn f17_proxy_rebind_retains_the_source_until_explicitly_changed() {
         assert_eq!(same_file::Handle::from_path(&wrapper).unwrap(), original);
         assert!(
             f.ok(false, &["proxy", "list"])
-                .contains("demo: TOKEN (disabled)")
+                .contains("demo: TOKEN (disabled by user)")
         );
     }
 }
@@ -1159,7 +1159,7 @@ fn write_legacy_proxy(f: &Fixture, name: &str, target: &Path) {
         fs::write(bin.join(format!("{name}.ps1")),format!("# shine-env-proxy\n& shine --config-dir '{}' env proxy exec --target '{}' {name} @args\nexit $LASTEXITCODE\n",root.replace('\'',"''"),path.replace('\'',"''"))).unwrap();
     }
     let config = fs::read_to_string(state.join("config.toml"))
-        .unwrap_or_else(|_| "schema_version=2\n".into());
+        .unwrap_or_else(|_| "schema_version=3\n".into());
     f.write(
         "state/config.toml",
         &format!("{config}[[env_proxy]]\ncommand='{name}'\nwith=['VALUE']\n"),
@@ -1200,7 +1200,7 @@ fn f17_proxy_rebind_keeps_legacy_mapping_comments() {
         let f = Fixture::new();
         let target = legacy_installation(&f, "demo");
         let neighbor = "[[env_proxy]]\ncommand='other'\nwith=['KEEP'] # neighbor\n";
-        f.write("state/config.toml", &format!("schema_version=2\n[[env_proxy]]\ncommand='demo'\n# account for export\nwith=['TOKEN=CHILD'] # mapping\nenabled=false # remain off\n{neighbor}"));
+        f.write("state/config.toml", &format!("schema_version=3\n[[env_proxy]]\ncommand='demo'\n# account for export\nwith=['TOKEN=CHILD'] # mapping\nenabled=false # remain off\n{neighbor}"));
         let text = rebind_demo(&f, &target, &[mapping]);
         assert!(text.contains("# account for export\nmappings="), "{text}");
         assert!(
@@ -1220,7 +1220,7 @@ fn f17_proxy_rebind_keeps_notes_with_multiline_mapping_items() {
         f.write(
             "state/config.toml",
             &format!(
-                r#"schema_version=2
+                r#"schema_version=3
 [[env_proxy]]
 command='demo'
 # account
@@ -1285,7 +1285,7 @@ enabled=false # remain off
 fn f04_proxy_list_includes_project_only_legacy_installations_outside_the_project() {
     let f = Fixture::new();
     let target = legacy_installation(&f, "demo");
-    f.write("state/config.toml", "schema_version=2\n");
+    f.write("state/config.toml", "schema_version=3\n");
     f.write("state/shine.env.toml", "invalid=[");
     f.write("project/shine.env.toml", "invalid=[");
     f.write(
@@ -1313,7 +1313,10 @@ fn f04_proxy_list_includes_project_only_legacy_installations_outside_the_project
     fs::rename(&moved, &target).unwrap();
     assert_eq!(f.ok(false, &["proxy", "list"]), list);
     f.write("project/shine.config.toml", "[proxy]\ndisable=['demo']\n");
-    assert_eq!(f.ok(true, &["proxy", "list"]).trim(), "demo: disabled");
+    assert_eq!(
+        f.ok(true, &["proxy", "list"]).trim(),
+        "demo: disabled by project"
+    );
     fs::remove_file(f.0.join("state/bin/demo")).unwrap();
     assert!(f.ok(false, &["proxy", "list"]).contains("demo: blocked"));
     f.ok(false, &["proxy", "uninstall", "demo"]);
@@ -1324,7 +1327,7 @@ fn f04_proxy_list_includes_project_only_legacy_installations_outside_the_project
 fn f03_proxy_never_uses_a_hybrid_rule_as_disabled_legacy_pass_through() {
     let f = Fixture::new();
     let target = legacy_installation(&f, "demo");
-    let rule = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nenabled=false\nwith=['VALUE']\nmappings=['PRIVATE_CANARY']\ngrant_id='7cd318e3-5b25-411b-a534-8184e580a5ce'\nsource='project'\n";
+    let rule = "schema_version=3\n[[env_proxy]]\ncommand='demo'\nenabled=false\nwith=['VALUE']\nmappings=['PRIVATE_CANARY']\ngrant_id='7cd318e3-5b25-411b-a534-8184e580a5ce'\nsource='project'\n";
     f.write("state/config.toml", rule);
     let result = proxy_probe(&f, &target, "demo");
     assert!(
@@ -1597,7 +1600,7 @@ fn f03_proxy_interrupted_grant_precedes_user_and_project_sidecars() {
         &target,
     )
     .unwrap();
-    let rule = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=true\n[env]\nVALUE_SECRET='age:YQ=='\n";
+    let rule = "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=true\n[env]\nVALUE_SECRET='age:YQ=='\n";
     let receipt = interrupted_receipt(&target);
     f.write("state/config.toml", rule);
     f.write("state/proxy-manifest.toml", &receipt);
@@ -1636,7 +1639,7 @@ fn f03_proxy_interrupted_grant_precedes_user_and_project_sidecars() {
 #[test]
 fn f03_proxy_list_omits_invalid_orphan_names_and_keeps_valid_commands() {
     let f = Fixture::new();
-    let rule = "schema_version=2\n[[env_proxy]]\ncommand='old'\nwith=['VALUE']\nenabled=false\n";
+    let rule = "schema_version=3\n[[env_proxy]]\ncommand='old'\nwith=['VALUE']\nenabled=false\n";
     let receipt = r#"[entries."demo\nPRIVATE_CANARY\u001b"]
 format="bound-v1"
 target="/tools/demo"
@@ -1670,7 +1673,7 @@ binding="sha256:invalid"
     #[cfg(unix)]
     assert!(text.contains("trailing.: blocked"), "{out:?}");
     assert!(
-        text.contains("old: VALUE (disabled)")
+        text.contains("old: VALUE (disabled by user)")
             && text.contains("orphan: blocked")
             && text.contains("invalid proxy command"),
         "{out:?}"
@@ -1732,7 +1735,7 @@ fn f03_proxy_toggles_do_not_edit_the_legacy_half_of_an_interrupted_grant() {
     f.write("state/proxy-manifest.toml", &receipt);
     for (action, enabled) in [("enable", false), ("disable", true)] {
         let rule = format!(
-            "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled={enabled}\n"
+            "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled={enabled}\n"
         );
         f.write("state/config.toml", &rule);
         f.fail(false, &["proxy", action, "demo"], "bound proxy");
@@ -1766,14 +1769,14 @@ fn f03_proxy_mixed_receipts_verify_binding_without_enabling_a_new_launcher() {
         toml::Value::try_from(&target).unwrap()
     );
     let rules = format!(
-        "schema_version=2\n[[env_proxy]]\ncommand='old'\nwith=['OLD']\nenabled=false\n[[env_proxy]]\ncommand='demo'\ngrant_id='{id}'\nmappings=['VALUE=CHILD']\nsource='project'\nenabled=false\n"
+        "schema_version=3\n[[env_proxy]]\ncommand='old'\nwith=['OLD']\nenabled=false\n[[env_proxy]]\ncommand='demo'\ngrant_id='{id}'\nmappings=['VALUE=CHILD']\nsource='project'\nenabled=false\n"
     );
     f.write("state/config.toml", &rules);
     f.write("state/proxy-manifest.toml", &receipt);
     let list = f.ok(false, &["proxy", "list"]);
     assert!(
         list.contains("demo: blocked (bound proxy launchers")
-            && list.contains("old: OLD (disabled)"),
+            && list.contains("old: OLD (disabled by user)"),
         "{list}"
     );
     let out = proxy_probe(&f, &old, "old");
@@ -1993,7 +1996,10 @@ fn f02_proxy_missing_launchers_require_explicit_repair_or_removal() {
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
             assert!(f.read("state/bin/probe").contains("__launch -- 'probe'"));
-            assert!(f.ok(false, &["proxy", "list"]).contains("(disabled)"));
+            assert!(
+                f.ok(false, &["proxy", "list"])
+                    .contains("(disabled by user)")
+            );
         }
     }
     f.ok(false, &["proxy", "uninstall", "probe"]);
@@ -2152,7 +2158,7 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
         let target = legacy_installation(&f, "probe");
         let enabled = mode == "enabled";
         let rule = if mode == "missing" { "other" } else { "probe" };
-        f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
+        f.write("state/config.toml",&format!("schema_version=3\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
         let before = fs::read(f.0.join("state/config.toml")).unwrap();
         for code in [
             0,
@@ -2233,7 +2239,7 @@ fn installed_proxy_forwards_every_argument_after_the_command() {
     let f = Fixture::new();
     f.write(
         "state/config.toml",
-        "schema_version=2\n[env]\nTEST='value'\n",
+        "schema_version=3\n[env]\nTEST='value'\n",
     );
     f.write("tools/probe", "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
     fs::set_permissions(f.0.join("tools/probe"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -2278,7 +2284,7 @@ fn proxy_pass_through_ignores_unrelated_value_layers() {
     legacy_installation(&f, "unmatched");
     f.write(
         "state/config.toml",
-        "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
+        "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\n",
     );
     f.write("project/shine.env.toml", "broken=[");
     let run = |name: &str| {
@@ -2320,7 +2326,7 @@ fn proxy_pass_through_ignores_unrelated_value_layers() {
 #[test]
 fn f10_proxy_install_rejects_runtime_targets_before_target_discovery() {
     let f = Fixture::new();
-    f.write("state/config.toml", "schema_version=2\n");
+    f.write("state/config.toml", "schema_version=3\n");
     for spec in ["SHINE_PRESETS", "TOKEN=SHINE_CONFIG_DIR"] {
         f.fail(
             false,
@@ -2328,7 +2334,7 @@ fn f10_proxy_install_rejects_runtime_targets_before_target_discovery() {
             "proxy mappings cannot override",
         );
     }
-    assert_eq!(f.read("state/config.toml"), "schema_version=2\n");
+    assert_eq!(f.read("state/config.toml"), "schema_version=3\n");
     assert!(!f.0.join("state/bin/demo").exists());
 }
 
@@ -2405,7 +2411,7 @@ fn f04_proxy_project_disable_only_restricts_and_skips_unrelated_layers() {
     f.write("state/shine.env.toml", "PRIVATE_CANARY=[");
     let list = f.ok(true, &["proxy", "list"]);
     assert!(
-        list.contains("demo: VALUE (disabled)") && list.contains("other: disabled"),
+        list.contains("demo: VALUE (disabled by project)") && list.contains("other: disabled"),
         "{list}"
     );
     let out = proxy_probe_in(&f, &target, "demo", true);
@@ -2443,7 +2449,7 @@ fn f04_proxy_project_disable_only_restricts_and_skips_unrelated_layers() {
 fn f04_proxy_new_project_entries_cannot_hide_conflicts_or_grant_access() {
     let f = Fixture::new();
     let target = legacy_installation(&f, "demo");
-    let global = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
+    let global = "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
     f.write("state/config.toml", global);
     for project in [
         "[proxy]\ndisable=['demo','demo']\n",
@@ -2454,7 +2460,7 @@ fn f04_proxy_new_project_entries_cannot_hide_conflicts_or_grant_access() {
         let list = f.ok(true, &["proxy", "list"]);
         assert!(
             list.contains("demo: blocked")
-                && list.contains("safe: SAFE (disabled)")
+                && list.contains("safe: SAFE (disabled by user)")
                 && !list.contains("OTHER=ALIAS"),
             "{list}"
         );
@@ -2584,7 +2590,7 @@ fn f05_proxy_duplicate_management_requires_explicit_repair_and_preserves_disable
     );
     assert!(
         f.ok(false, &["proxy", "list"])
-            .contains("demo: NEW (disabled)")
+            .contains("demo: NEW (disabled by user)")
     );
     f.ok(false, &["proxy", "enable", "demo"]);
     assert!(
@@ -2598,7 +2604,7 @@ fn f05_proxy_duplicate_management_requires_explicit_repair_and_preserves_disable
 #[test]
 fn proxy_ambiguous_rules_stop_only_the_affected_command_before_env_loading() {
     let f = Fixture::new();
-    let base = "schema_version=2\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
+    let base = "schema_version=3\n[[env_proxy]]\ncommand='safe'\nwith=['SAFE']\nenabled=false\n";
     let one = "[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n";
     let off = format!("{one}enabled=false\n");
     let on = format!("{one}enabled=true\n");
@@ -2622,7 +2628,7 @@ fn proxy_ambiguous_rules_stop_only_the_affected_command_before_env_loading() {
             f.write("project/shine.config.toml", local);
             let list = f.ok(true, &["proxy", "list"]);
             assert!(
-                list.contains("ambiguous") && list.contains("safe: SAFE (disabled)"),
+                list.contains("ambiguous") && list.contains("safe: SAFE (disabled by user)"),
                 "{list}"
             );
             for action in ["enable", "disable"] {
@@ -2651,7 +2657,7 @@ fn proxy_ambiguous_rules_stop_only_the_affected_command_before_env_loading() {
 #[test]
 fn proxy_legacy_project_mappings_cannot_grant_or_restore_access() {
     let f = Fixture::new();
-    let user = "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['USER_TOKEN']\n";
+    let user = "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['USER_TOKEN']\n";
     f.write("state/config.toml", user);
     let legacy = "[[env_proxy]]\ncommand='demo'\nwith=['OTHER=ALIAS']\n";
     let disabled = format!("{legacy}enabled=false\n");
@@ -2667,7 +2673,7 @@ fn proxy_legacy_project_mappings_cannot_grant_or_restore_access() {
         list.contains("blocked") && !list.contains("OTHER=ALIAS"),
         "{list}"
     );
-    f.write("state/config.toml", "schema_version=2\n");
+    f.write("state/config.toml", "schema_version=3\n");
     f.fail(
         true,
         &["proxy", "exec", "--target", "missing", "demo"],
@@ -2697,7 +2703,7 @@ fn disabled_user_proxy_refuses_unverifiable_project_conflicts() {
     let exe = env!("CARGO_BIN_EXE_shine");
     let args = ["proxy", "exec", "--target", exe, "demo", "--version"];
     for enabled in [true, false] {
-        f.write("state/config.toml",&format!("schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled={enabled}\n"));
+        f.write("state/config.toml",&format!("schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\nenabled={enabled}\n"));
         let out = f.run(true, &args);
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
         let error = String::from_utf8_lossy(&out.stderr);
@@ -2713,7 +2719,7 @@ fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
     let f = Fixture::new();
     f.write(
         "state/config.toml",
-        "schema_version=2\npresets_overlay_git='fixture'\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n",
+        "schema_version=3\npresets_overlay_git='fixture'\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n",
     );
     let target = legacy_installation(&f, "demo");
     let install = f
@@ -2761,7 +2767,7 @@ fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
 #[test]
 fn proxy_legacy_overlay_blocks_automatic_fallback_without_opening_the_old_source() {
     let f = Fixture::new();
-    f.write("state/config.toml", "schema_version=2\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n");
+    f.write("state/config.toml", "schema_version=3\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n");
     f.write("overlay/shine.env.toml", "TOKEN='PRIVATE_USER_CANARY'\n");
     f.write("project/shine.config.toml", "presets_overlay_dir='old'\n");
     for value in [
@@ -2827,7 +2833,7 @@ printf PRIVATE_DECRYPTED_CANARY
     ] {
         f.write(
             "state/config.toml",
-            &format!("schema_version=2\n{user}{rules}"),
+            &format!("schema_version=3\n{user}{rules}"),
         );
         f.write("project/shine.config.toml", project);
         let out = run();
@@ -2837,7 +2843,7 @@ printf PRIVATE_DECRYPTED_CANARY
         );
         assert!(!f.0.join("log").exists());
     }
-    f.write("state/config.toml", "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['FIRST']\n[env]\nFIRST_SECRET='YQ=='\n");
+    f.write("state/config.toml", "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['FIRST']\n[env]\nFIRST_SECRET='YQ=='\n");
     for project in [
         "[[env_proxy]]\ncommand='demo'\nwith=['FIRST=ALIAS']\n",
         "env_proxy=[{command='demo',with=['FIRST']},{command='demo',with=[]}]",
@@ -2862,7 +2868,11 @@ fn proxy_first_global_rule_uses_current_runtime_schema() {
     let f = Fixture::new();
     let install = ["proxy", "install", "rustc", "--with", "RUST_LOG"];
     f.write("project/shine.config.toml", "");
-    f.fail(true, &[&install[..], &["--project"]].concat(), "--project");
+    f.fail(
+        true,
+        &[&install[..], &["--project"]].concat(),
+        "--source project",
+    );
     assert_eq!(f.read("project/shine.config.toml"), "");
     assert!(!f.0.join("state/bin").exists());
     assert!(!f.0.join("state/proxy-manifest.toml").exists());
@@ -2892,7 +2902,7 @@ fn proxy_rule_edits_retain_comments_and_unrelated_definitions() {
         "[[env_proxy]]\ncommand='demo'\nwith=['KEY']\nenabled=false # switch\n[[env_proxy]]\ncommand='other'\nwith=['OTHER'] # unrelated note\n",
         "env_proxy = [\n  { command='demo', with=['KEY'], enabled=false }, # switch\n  { command='other', with=['OTHER'] }, # unrelated note\n]\n",
     ] {
-        let original = format!("schema_version=2\n{rules}");
+        let original = format!("schema_version=3\n{rules}");
         f.write("state/config.toml", &original);
         f.ok(false, &["proxy", "disable", "demo"]);
         assert_eq!(f.read("state/config.toml"), original);
@@ -2903,7 +2913,7 @@ fn proxy_rule_edits_retain_comments_and_unrelated_definitions() {
         );
     }
     let base =
-        "schema_version=2\nenv_proxy = [\n  { command='keep', with=['KEEP'] }, # keep this note\n";
+        "schema_version=3\nenv_proxy = [\n  { command='keep', with=['KEEP'] }, # keep this note\n";
     f.write(
         "state/config.toml",
         &format!("{base}  {{ command='other', with=['OTHER'] }},\n]\n"),
@@ -2917,7 +2927,7 @@ fn proxy_rule_edits_retain_comments_and_unrelated_definitions() {
 #[test]
 fn proxy_uninstall_removes_only_the_selected_inline_rule_and_its_note() {
     let f = Fixture::new();
-    let header = "schema_version=2\nenv_proxy = [\n";
+    let header = "schema_version=3\nenv_proxy = [\n";
     let keep = "  { command='keep', with=['KEEP'] },\n";
     let demo = "  { command='demo', with=['DEMO'] }, # demo-specific override\n";
     let other = "  # explanation for other\n  { command='other', with=['OTHER'] }, # other note\n";
@@ -2943,7 +2953,7 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
         let f = Fixture::new();
         f.write(
             "state/config.toml",
-            "schema_version = 2\n[env]\nCHILD_SOURCE = 'injected'\n",
+            "schema_version = 3\n[env]\nCHILD_SOURCE = 'injected'\n",
         );
         f.write("project/shine.config.toml", "# project-only rule\n");
         f.write("tools/probe", "#!/bin/sh\nprintf '\\000OUT:%s:%s\\n' \"$CHILD_VALUE\" \"$2\"\nprintf '\\000ERR\\n' >&2\ncase \"$1\" in\nterm) kill -TERM \"$$\";;\nkill) kill -KILL \"$$\";;\nexit7) exit 7;;\nesac\n");
@@ -2972,7 +2982,7 @@ fn installed_proxy_preserves_signal_status_binary_output_and_runtime_state() {
             // Recreate a 2.x project-only installation without granting new project authority.
             f.write(
                 "state/config.toml",
-                "schema_version=2\n[env]\nCHILD_SOURCE='injected'\n",
+                "schema_version=3\n[env]\nCHILD_SOURCE='injected'\n",
             );
             f.write(
                 "project/shine.config.toml",
@@ -3154,7 +3164,7 @@ exit "$result"
 
         f.write(
             "state/config.toml",
-            "schema_version = 2\nsync_terminal_theme = false\n",
+            "schema_version = 3\nsync_terminal_theme = false\n",
         );
         let disabled = helper(&["--auto"]);
         assert!(disabled.status.success(), "{shell}: {disabled:?}");
@@ -3188,7 +3198,7 @@ fn shell_export_preset_preserves_failures_and_only_evaluates_success() {
             f.write(
                 "state/config.toml",
                 &format!(
-                    "schema_version = 2\nshell_type = 'bash'\n[env]\nTOKEN = {}\n",
+                    "schema_version = 3\nshell_type = 'bash'\n[env]\nTOKEN = {}\n",
                     toml::Value::String(value.into())
                 ),
             );
@@ -3278,7 +3288,7 @@ fn shell_export_powershell_preset_round_trips_native_pipeline_values() {
             f.write(
                 "state/config.toml",
                 &format!(
-                    "schema_version = 2\nshell_type = 'powershell'\n[env]\nTOKEN = {}\n",
+                    "schema_version = 3\nshell_type = 'powershell'\n[env]\nTOKEN = {}\n",
                     toml::Value::String(value.into())
                 ),
             );
@@ -3331,7 +3341,7 @@ fn shell_export_checks_the_decrypted_winner_without_changing_decrypt_output() {
         b"safe-decrypted",
     ] {
         let f = Fixture::new();
-        f.write("state/config.toml", "schema_version = 2\nshell_type = 'bash'\nsecret_backend = 'age'\n[env]\nTOKEN = \"plaintext-\\u0000-fallback\"\nTOKEN_SECRET = 'eA=='\n");
+        f.write("state/config.toml", "schema_version = 3\nshell_type = 'bash'\nsecret_backend = 'age'\n[env]\nTOKEN = \"plaintext-\\u0000-fallback\"\nTOKEN_SECRET = 'eA=='\n");
         let before = fs::read(f.0.join("state/config.toml")).unwrap();
         let payload = f.0.join("payload");
         fs::write(&payload, value).unwrap();
@@ -3388,7 +3398,7 @@ fn queries_are_read_only_and_defaults_are_not_persisted() {
     let saved = f.read("state/config.toml");
     assert!(saved.contains("HTTP_PROXY_PORT"));
     let table: toml::Table = toml::from_str(&saved).unwrap();
-    assert_eq!(table["schema_version"].as_integer(), Some(2));
+    assert_eq!(table["schema_version"].as_integer(), Some(3));
     assert!(!saved.contains("SOCKS5_PROXY_PORT"));
     assert!(
         f.ok(false, &["explain", "HTTP_PROXY_PORT"])
@@ -3405,6 +3415,7 @@ fn six_layers_descriptions_and_manual_inheritance_are_deterministic() {
     f.layers();
     let explanation = f.ok(true, &["explain", "HTTP_PROXY_PORT"]);
     assert!(explanation.contains("Value source: project env file"));
+    assert!(explanation.contains("Shared preset input: global env file"));
     assert!(explanation.contains("Description source: global config"));
     for value in [
         "6152",
@@ -3428,7 +3439,8 @@ fn six_layers_descriptions_and_manual_inheritance_are_deterministic() {
     ] {
         let mut args = vec!["delete", "HTTP_PROXY_PORT"];
         args.extend(flags);
-        f.ok(project, &args);
+        let saved = f.ok(project, &args);
+        assert_eq!(saved.contains("shine update"), !project, "{saved}");
         assert_eq!(f.ok(project, &["get", "HTTP_PROXY_PORT"]), expected);
     }
     assert!(f.read("state/config.toml").contains("# global comment"));
@@ -3461,6 +3473,7 @@ fn implicit_shadow_protection_and_explicit_maintenance_preserve_other_layers() {
     assert!(!output.contains("PROJECT_CANARY"));
     assert!(output.contains("Current effective source: project env file"));
     assert!(output.contains("Current value unchanged"));
+    assert!(!output.contains("shine update"));
     assert!(
         f.read("state/config.toml")
             .contains("description = 'global description'")
@@ -4484,7 +4497,7 @@ fn user_proxy_management_skips_broken_projects_and_rule_queries_skip_env_files()
     assert_eq!(f.read("project/shine.config.toml"), broken);
     assert!(
         f.ok(false, &["proxy", "list"])
-            .contains("rustc: RUST_LOG (disabled)")
+            .contains("rustc: RUST_LOG (disabled by user)")
     );
     f.fail(true, &["proxy", "list"], "project config");
     f.fail(
@@ -4504,7 +4517,7 @@ fn user_proxy_management_skips_broken_projects_and_rule_queries_skip_env_files()
     assert!(!config.contains_key("env_proxy"));
     assert!(
         f.ok(true, &["proxy", "list"])
-            .contains("rustc: RUST_LOG (disabled)")
+            .contains("rustc: RUST_LOG (disabled by project)")
     );
     f.ok(true, &["proxy", "enable", "rustc", "--project"]);
     assert!(
@@ -4522,7 +4535,7 @@ fn inactive_mirror_rejects_project_proxy_toggle_before_lock() {
     let f = Fixture::new();
     f.write(
         "state/config.toml",
-        "schema_version=2\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n",
+        "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['TOKEN']\n",
     );
     let project = f.0.join("state/overlay/sub");
     fs::create_dir_all(&project).unwrap();
@@ -4556,9 +4569,9 @@ fn proxy_toggle_reports_write_scope_and_never_overrides_a_disable() {
         [("disable", false, true), ("enable", true, false)]
     {
         let f = output_path_fixture();
-        f.write("state/config.toml", &format!("schema_version = 2\n[[env_proxy]]\ncommand = 'demo'\nwith = ['DEMO']\nenabled = {}\n", !global_enabled));
+        f.write("state/config.toml", &format!("schema_version = 3\n[[env_proxy]]\ncommand = 'demo'\nwith = ['DEMO']\nenabled = {}\n", !global_enabled));
         let project = format!(
-            "schema_version = 2\n[[env_proxy]]\ncommand = 'demo'\nwith = ['DEMO']\nenabled = {project_enabled}\n"
+            "schema_version = 3\n[[env_proxy]]\ncommand = 'demo'\nwith = ['DEMO']\nenabled = {project_enabled}\n"
         );
         f.write("project/shine.config.toml", &project);
         let text = f.quiet_stdout(true, &["proxy", action, "demo"]);
@@ -4596,7 +4609,7 @@ fn proxy_toggle_reports_write_scope_and_never_overrides_a_disable() {
         assert_eq!(f.read("state/config.toml"), global_bytes);
         let list = f.ok(true, &["proxy", "list"]);
         assert!(
-            list.contains(&format!("demo: DEMO ({effective})")),
+            list.contains(&format!("demo: DEMO ({effective} by project")),
             "{list}"
         );
     }
@@ -4607,7 +4620,7 @@ fn env_list_escapes_cells_aligns_display_columns_and_preserves_raw_values() {
     let f = output_path_fixture();
     f.write(
         "state/config.toml",
-        r#"schema_version = 2
+        r#"schema_version = 3
 [env]
 ASCII = { value = "abc", description = "marker-ascii" }
 WIDE = { value = "中文中文", description = "marker-wide" }
@@ -4640,7 +4653,7 @@ API_TOKEN = { value = "hidden\nvalue", description = "marker-secret" }
     assert!(revealed.contains(r"hidden\nvalue"), "{revealed}");
     assert_eq!(f.ok(false, &["get", "MULTILINE"]), "first\nsecond\tend\n");
     assert_eq!(f.read("state/config.toml"), before);
-    let project = "schema_version=2\n[env]\nPROJECT='public'\n";
+    let project = "schema_version=3\n[env]\nPROJECT='public'\n";
     f.write("project/shine.config.toml", project);
     let listed = f.ok(true, &["list"]);
     assert!(listed.contains("Project root:"), "{listed:?}");
@@ -4655,7 +4668,7 @@ fn env_read_errors_encode_key_labels_without_changing_lookup_or_plain_output() {
     let key = "key\nFORGED\r\t\u{1b}";
     let value = "value\nRAW\r\t\u{1b}";
     let original = format!(
-        "schema_version=2\n[env]\n{}={}\n",
+        "schema_version=3\n[env]\n{}={}\n",
         serde_json::to_string(key).unwrap(),
         serde_json::to_string(value).unwrap()
     );
@@ -4695,7 +4708,7 @@ fn env_read_errors_encode_key_labels_without_changing_lookup_or_plain_output() {
 fn directed_write_messages_encode_keys_without_changing_storage_or_shadowing() {
     let f = output_path_fixture();
     let key = "KEY\nFORGED\r\t\u{1b}";
-    let config = "schema_version=2\n";
+    let config = "schema_version=3\n";
     f.write("state/config.toml", config);
     let sidecar = format!("{}='PRIVATE_VALUE'\n", serde_json::to_string(key).unwrap());
     f.write("state/shine.env.toml", &sidecar);
@@ -4748,7 +4761,7 @@ fn directed_delete_hint_round_trips_special_keys_through_native_shell() {
         let entry = format!("{}='retain'\n", serde_json::to_string(key).unwrap());
         f.write(
             "state/config.toml",
-            &format!("schema_version=2\n[env]\n{entry}"),
+            &format!("schema_version=3\n[env]\n{entry}"),
         );
         f.write("state/shine.env.toml", &entry);
         let refused = f.run(false, &["delete", "--", key]);
@@ -4820,7 +4833,7 @@ fn f13_ignored_project_fields_are_inert_but_preserve_legacy_restrictions() {
     let f = Fixture::new();
     f.write(
         "state/config.toml",
-        "schema_version=2\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['MARK']\n",
+        "schema_version=3\npresets_overlay_dir='../overlay'\n[[env_proxy]]\ncommand='demo'\nwith=['MARK']\n",
     );
     f.write("overlay/shine.env.toml", "MARK='USER_CANARY'\n");
     f.write(
@@ -4904,7 +4917,7 @@ fn stage3_unbound_user_rule_cannot_release_to_a_matching_replacement_launcher() 
             .unwrap()
     };
     for stored in ["X='private'", "X_SECRET='YQ=='", "X_SECRET='age:YQ=='"] {
-        f.write("state/config.toml",&format!("schema_version=2\nage_identity={id}\n[[env_proxy]]\ncommand='demo'\nwith=['X=TOKEN']\n[env]\n{stored}\n"));
+        f.write("state/config.toml",&format!("schema_version=3\nage_identity={id}\n[[env_proxy]]\ncommand='demo'\nwith=['X=TOKEN']\n[env]\n{stored}\n"));
         let out = call();
         assert!(
             !out.status.success() && out.stdout.is_empty() && !log.exists(),

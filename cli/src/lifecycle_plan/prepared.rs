@@ -8,41 +8,76 @@ use shine_core::runtime::{CoreRuntime, RealHost, RuntimeInteraction, RuntimeObse
 
 pub(crate) struct PreparedUpgradePlans {
     pub(crate) shell: PreparedShellUpgrade,
-    pub(crate) app: PreparedAppUpgrade,
+    pub(crate) apps: Vec<PreparedAppUpgrade>,
     pub(crate) sys: PreparedSysUpgrade,
+    pub(crate) profile: Option<(CoreRuntime<RealHost>, ReviewedLifecyclePlan)>,
 }
 
 // The complete batch shape is validated before capturing or preparing any runtime.
 // Keep the existing review/prevalidation order rather than sorting partially valid input.
 pub(crate) async fn prepare_upgrade_plans(
     config: &Config,
-    reviewed: Vec<ReviewedLifecyclePlan>,
+    mut reviewed: Vec<ReviewedLifecyclePlan>,
 ) -> Result<PreparedUpgradePlans> {
-    let [shell, app, sys]: [ReviewedLifecyclePlan; 3] = reviewed
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("upgrade requires exactly one Shell, App and Sys Plan"))?;
+    let profile = if matches!(
+        reviewed.last().map(ReviewedLifecyclePlan::request),
+        Some(LifecyclePlanRequest::SysInit(r)) if r.attached_only && !r.migrate
+    ) {
+        reviewed.pop()
+    } else {
+        None
+    };
     ensure!(
-        is_shell_upgrade(&shell.request),
-        "upgrade requires a Shell upgrade Plan first"
+        reviewed.len() >= 2 && is_shell_upgrade(&reviewed[0].request),
+        "upgrade requires Shell first and Sys last"
     );
+    let sys = reviewed.pop().unwrap();
+    let LifecyclePlanRequest::Sys(r) = &sys.request else {
+        bail!("upgrade requires managed Sys last")
+    };
     ensure!(
-        is_app_upgrade(&app.request),
-        "upgrade requires an App upgrade Plan second"
+        r.operation == LifecycleOperation::Upgrade,
+        "upgrade requires a managed Sys upgrade Plan"
     );
+    let shell = reviewed.remove(0);
+    let mut categories = std::collections::BTreeSet::new();
+    let valid_apps = reviewed.iter().all(|a| {
+        let LifecyclePlanRequest::App(app) = &a.request else {
+            return false;
+        };
+        app.operation == LifecycleOperation::Upgrade
+            && (reviewed.len() == 1 || app.target.as_ref().is_some_and(|id| categories.insert(id)))
+    });
     ensure!(
-        matches!(&sys.request, LifecyclePlanRequest::Sys(request) if request.operation == LifecycleOperation::Upgrade),
-        "upgrade requires a managed Sys upgrade Plan third"
+        valid_apps && (reviewed.len() == 1 || r.skip_admin),
+        "upgrade requires one App plan or distinct filtered categories"
     );
     let mut shell = PreparedShellUpgrade::prepare(config, shell).await?;
-    let mut app = PreparedAppUpgrade::prepare(config, app).await?;
+    let mut apps = Vec::new();
+    for app in reviewed {
+        apps.push(PreparedAppUpgrade::prepare(config, app).await?);
+    }
     let mut sys = PreparedSysUpgrade(PreparedSysManaged::prepare(config, sys).await?);
-    // No-ops, permission-only reviews and preserves can precede the first write.
-    // Keep their observations after consuming the one-shot handoffs.
-    let batch = [
-        (&mut shell.reviewed, &shell.runtime),
-        (&mut app.reviewed, &app.runtime),
-        (&mut sys.0.reviewed, &sys.0.runtime),
-    ];
+    let mut profile = match profile {
+        Some(p) => Some((prepare_runtime(config, &p).await?, p)),
+        None => None,
+    };
+    let mut batch = vec![(&mut shell.reviewed, &shell.runtime)];
+    batch.extend(apps.iter_mut().map(|a| (&mut a.reviewed, &a.runtime)));
+    batch.push((&mut sys.0.reviewed, &sys.0.runtime));
+    if let Some((rt, p)) = &mut profile {
+        batch.insert(0, (p, rt));
+    }
+    bind_first_write(batch);
+    Ok(PreparedUpgradePlans {
+        shell,
+        apps,
+        sys,
+        profile,
+    })
+}
+
+fn bind_first_write(mut batch: Vec<(&mut ReviewedLifecyclePlan, &CoreRuntime<RealHost>)>) {
     if let Some(first) = batch.iter().position(|(plan, _)| plan.has_upgrade_action) {
         let checks = batch
             .iter()
@@ -52,7 +87,19 @@ pub(crate) async fn prepare_upgrade_plans(
             .collect();
         batch[first].0.pending = checks;
     }
-    Ok(PreparedUpgradePlans { shell, app, sys })
+}
+
+pub(crate) async fn prepare_refresh(
+    config: &Config,
+    plans: Vec<ReviewedLifecyclePlan>,
+) -> Result<Vec<(CoreRuntime<RealHost>, ReviewedLifecyclePlan)>> {
+    let mut prepared = Vec::new();
+    for p in plans {
+        let rt = prepare_runtime(config, &p).await?;
+        prepared.push((rt, p));
+    }
+    bind_first_write(prepared.iter_mut().map(|(r, p)| (p, &*r)).collect());
+    Ok(prepared)
 }
 
 fn is_shell_upgrade(request: &LifecyclePlanRequest) -> bool {

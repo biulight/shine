@@ -84,6 +84,14 @@ struct HeldLock {
 }
 
 impl HeldLocks {
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lock| lock.path == path && lock.file.strong_count() != 0 && !lock.stale)
+    }
+
     pub async fn acquire_for_publication(&self, path: &Path) -> Result<PublicationLocks> {
         let _guard = self.acquire(&super::RealHost, path).await?;
         let files = self

@@ -28,10 +28,10 @@ Inspect what it includes, then run install:
 
 ```bash
 shine info shell/utils
-shine shell install utils
+shine install shell/utils
 ```
 
-Before writing anything, `shine shell install` shows the full plan (files, command entries, profile
+Before writing anything, `shine install shell/utils` shows the full plan (files, command entries, profile
 changes, and permissions) and defaults to No. Review the plan and confirm to install.
 
 Open a new terminal or reload your shell profile so the new commands are available:
@@ -60,35 +60,27 @@ shine info shell/utils
 
 ## 3. Provide a variable to one command
 
-Shine can store variables and pass them only to a single command without changing your terminal
-environment:
+Run `shine env explain HTTP_PROXY_PORT` first. Continue only if the source is `builtin` and
+Shine does not report a preference for `HTTP_PROXY_PORT_SECRET`. The example passes the
+built-in port to one child process as `DEMO_PORT`. It requires no proxy server and leaves
+your configuration and terminal environment unchanged.
 
 <Tabs groupId="os">
 <TabItem value="unix" label="macOS / Linux">
 
 ```bash
-shine env set DEMO_GREETING "hello-shine"
-shine env run --no-workspace --with DEMO_GREETING -- printenv DEMO_GREETING
+shine env run --no-workspace --with HTTP_PROXY_PORT=DEMO_PORT -- printenv DEMO_PORT
 ```
 
 </TabItem>
 <TabItem value="windows" label="Windows PowerShell">
 
 ```powershell
-shine env set DEMO_GREETING "hello-shine"
-shine env run --no-workspace --with DEMO_GREETING -- powershell -NoProfile -Command '$env:DEMO_GREETING'
+shine env run --no-workspace --with HTTP_PROXY_PORT=DEMO_PORT -- powershell -NoProfile -Command '$env:DEMO_PORT'
 ```
-
-If you use PowerShell 7, you can replace `powershell` with `pwsh`.
 
 </TabItem>
 </Tabs>
-
-Clean up the demo variable when finished:
-
-```bash
-shine env delete DEMO_GREETING
-```
 
 To encrypt real API keys and secrets so they are decrypted only on demand, see
 [Encrypt secrets and project workspaces](./guides/secrets-and-workspaces.md).

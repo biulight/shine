@@ -1,4 +1,4 @@
-use crate::commands::{AppCommands, Commands, ShellCommands, SysCommands, TaskCommands};
+use crate::commands::{Commands, TaskCommands};
 use crate::{config::Config, version};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -170,24 +170,7 @@ fn skip_background_update_check(command: &Commands) -> bool {
             | Commands::Env { .. }
             | Commands::Run(..)
     ) || matches!(command, Commands::Upgrade(cmd) if cmd.pull)
-        || matches!(
-            command,
-            Commands::App {
-                command: AppCommands::Recover { .. }
-            }
-        )
-        || matches!(
-            command,
-            Commands::Shell {
-                command: ShellCommands::Recover { .. }
-            }
-        )
-        || matches!(
-            command,
-            Commands::Sys {
-                command: SysCommands::Recover { .. }
-            }
-        )
+        || command.is_recovery()
         || matches!(
             command,
             Commands::Task {
@@ -376,6 +359,7 @@ fn unix_timestamp_now() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{AppCommands, ShellCommands, SysCommands};
     use std::path::PathBuf;
 
     async fn make_temp_dir() -> PathBuf {

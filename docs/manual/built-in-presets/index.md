@@ -13,8 +13,8 @@ You can choose or customize them as needed.
 | --- | --- | --- | --- |
 | Shell | `shine shell list` / `shine shell info <name>` | `shine shell install <name>` (shows the full plan before writing; defaults to No) | `shine shell uninstall <name> --dry-run` |
 | Application | `shine app list` / `shine app info <name>` | `shine app install <name> --dry-run`, then remove `--dry-run` | `shine app uninstall <name> --dry-run` |
-| System (tools) | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item> --dry-run`, then remove `--dry-run` | `shine sys profile disable <item>` (disable shell integration; remove software via its package manager) |
-| System (managed settings) | `shine sys list` / `shine sys info <item>` | `shine sys apply <item> --dry-run`, then remove `--dry-run` | `shine sys uninstall <item> --dry-run` |
+| System (tools) | `shine sys list` / `shine sys info <item>` | `shine sys bootstrap <item>` | `shine sys disable <item>` (disable shell integration; remove software via its package manager) |
+| System (managed settings) | `shine sys list` / `shine sys info <item>` | `shine sys enable <item>` | `shine sys disable <item>` |
 
 ## Shell presets
 

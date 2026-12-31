@@ -23,12 +23,11 @@ shine env set PRIVATE_DNS_SERVERS "10.0.0.53,10.0.0.54" --global
 ```
 
 在项目之外用 `shine env explain PRIVATE_DNS_DOMAIN` 和 `shine env explain PRIVATE_DNS_SERVERS`
-核对来源，再预览要应用的规则。
+核对来源。启用时请在确认前检查规则。
 
 ```bash
 shine sys info split-dns
-shine sys apply split-dns --dry-run
-shine sys apply split-dns
+shine sys enable split-dns
 ```
 
 应用后可按平台检查解析规则是否生效：
@@ -37,11 +36,10 @@ shine sys apply split-dns
 - **Ubuntu：** `resolvectl status`
 - **Windows PowerShell：** `Get-DnsClientNrptRule`
 
-如需移除配置，同样先预览再执行：
+如需移除配置，请执行以下命令。
 
 ```bash
-shine sys uninstall split-dns --dry-run
-shine sys uninstall split-dns
+shine sys disable split-dns
 ```
 
 Ubuntu 上，`split-dns` 要求本机 DNS 查询经过 `systemd-resolved` 的 `127.0.0.53`。

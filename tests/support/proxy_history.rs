@@ -100,17 +100,12 @@ impl Case {
     }
 
     // Exclude coordination locks and the maintenance cache.
-    fn runtime_files(&self) -> Vec<Vec<u8>> {
+    fn installed(&self) -> (Vec<Vec<u8>>, Vec<u8>, Vec<u8>) {
         let mut files = self.launchers();
-        for path in [USER, MANIFEST] {
-            files.push(fs::read(self.0.join(path)).unwrap());
-        }
-        files
-    }
-
-    fn installed(&self) -> (Vec<Vec<u8>>, Vec<u8>) {
+        files.push(fs::read(self.0.join(MANIFEST)).unwrap());
         (
-            self.runtime_files(),
+            files,
+            fs::read(self.0.join(USER)).unwrap(),
             fs::read(self.0.join(PROJECT)).unwrap(),
         )
     }
@@ -219,7 +214,7 @@ impl Case {
     }
 
     fn migrate(&self, convert: bool, preview: bool) -> String {
-        let before = self.installed();
+        let (files, mut user, project) = self.installed();
         let mut cmd = self.cli(Path::new(CURRENT), true);
         cmd.args(["state", "migrate"]);
         if convert {
@@ -227,11 +222,14 @@ impl Case {
         }
         if preview {
             cmd.arg("--dry-run");
+        } else {
+            user = super::fixture::migrated_config(&user);
         }
         let (out, _) = self.run(&mut cmd, 0);
-        assert!(self.runtime_files() == before.0);
+        let (after, config, local) = self.installed();
+        assert!(after == files && config == user);
         if preview || !convert {
-            assert!(fs::read(self.0.join(PROJECT)).unwrap() == before.1);
+            assert!(local == project);
         }
         self.events("");
         out

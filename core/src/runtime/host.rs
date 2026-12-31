@@ -1304,6 +1304,16 @@ impl SplitDnsObservationHost for RealHost {
             if request.os_id == "windows" {
                 return inspect_windows_split_dns(request).await;
             }
+            match tokio::fs::symlink_metadata(&request.resource).await {
+                Ok(m) => anyhow::ensure!(
+                    m.is_file(),
+                    "Cannot inspect a linked or non-regular DNS resource"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(SplitDnsState::default());
+                }
+                Err(e) => return Err(e.into()),
+            }
             match tokio::fs::read(&request.resource).await {
                 Ok(content) => Ok(SplitDnsState {
                     exists: true,
@@ -1386,14 +1396,48 @@ struct WindowsNrptQuery {
     rules: Vec<WindowsNrptRule>,
 }
 
+#[cfg(windows)]
+fn nrpt_query_command() -> anyhow::Result<tokio::process::Command> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 32768];
+    // SAFETY: the buffer holds the declared number of writable UTF-16 code units.
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    anyhow::ensure!(
+        len > 0 && len < buf.len(),
+        "Cannot resolve Windows system directory"
+    );
+    let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    let ps = system.join("WindowsPowerShell/v1.0");
+    let mut cmd = tokio::process::Command::new(ps.join("powershell.exe"));
+    cmd.current_dir(&system)
+        .env("PSModulePath", ps.join("Modules"));
+    Ok(cmd)
+}
+
+#[cfg(not(windows))]
+fn nrpt_query_command() -> anyhow::Result<tokio::process::Command> {
+    anyhow::bail!("Windows NRPT observation requires Windows")
+}
+
 async fn inspect_windows_split_dns(request: &SplitDnsRequest) -> anyhow::Result<SplitDnsState> {
     let marker = split_dns_marker(&request.item_id);
     let query = format!(
         "$ErrorActionPreference='Stop'; $rules=@(Get-DnsClientNrptRule | Where-Object {{$_.Comment -ceq '{}'}} | ForEach-Object {{[PSCustomObject]@{{Comment=$_.Comment;Namespace=@($_.Namespace | ForEach-Object {{$_.ToString()}});NameServers=@($_.NameServers | ForEach-Object {{$_.ToString()}})}}}}); [PSCustomObject]@{{Rules=@($rules)}} | ConvertTo-Json -Compress -Depth 3",
         powershell_quote(&marker),
     );
-    let output = tokio::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &query])
+    let output = nrpt_query_command()?
+        .args([
+            "-NoLogo",
+            "-NonInteractive",
+            "-NoProfile",
+            "-Command",
+            &query,
+        ])
         .output()
         .await?;
     decode_windows_split_dns_state(request, output.status, &output.stdout)
@@ -1410,6 +1454,10 @@ pub(super) fn decode_windows_split_dns_state(
     if query.rules.is_empty() {
         return Ok(SplitDnsState::default());
     }
+    anyhow::ensure!(
+        query.rules.len() == 1 && query.rules[0].comment == marker,
+        "Ambiguous Windows NRPT ownership"
+    );
     let exact = query.rules.as_slice()
         == [WindowsNrptRule {
             comment: marker.clone(),
@@ -1421,7 +1469,12 @@ pub(super) fn decode_windows_split_dns_state(
         content: if exact {
             request.content.clone()
         } else {
-            marker.into_bytes()
+            let rule = &query.rules[0];
+            format!(
+                "{marker}\n{}",
+                serde_json::to_string(&(&rule.namespace, &rule.name_servers))?
+            )
+            .into_bytes()
         },
     })
 }

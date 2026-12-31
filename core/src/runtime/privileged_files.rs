@@ -13,11 +13,6 @@ pub(super) const APP: FileContext = FileContext {
     inspect: "inspecting privileged App destination",
     read: "reading privileged App destination",
 };
-pub(super) const SYS: FileContext = FileContext {
-    inspect: "inspecting privileged managed Sys file",
-    read: "reading privileged managed Sys file",
-};
-
 pub(super) async fn install_bytes<H>(
     host: &H,
     content: &[u8],

@@ -16,6 +16,16 @@ pub(super) async fn dispatch(config: &Config, command: AppCommands) -> Result<()
             yes,
             ..
         } => {
+            if let Some(name) = category.as_deref().and_then(|c| c.strip_prefix("app/"))
+                && !name.is_empty()
+                && !name.contains('/')
+                && !name.chars().any(char::is_control)
+            {
+                bail!(
+                    "Inside `shine app install`, omit the app/ prefix. Inspect with `shine app info {}`.",
+                    crate::shell_quote::command_positionals(&[name])
+                );
+            }
             Box::pin(apps::handle_install_approved(
                 config,
                 category.as_deref(),

@@ -605,14 +605,27 @@ fn plan_sys(target: &str, original: &[u8], diagnostics: &mut Vec<PresetMigration
         ));
         return;
     };
-    if value.get("version").and_then(toml::Value::as_integer) != Some(2) {
-        diagnostics.push(diagnostic(
-            PresetMigrationSeverityV1::Blocker,
+    let version = value
+        .get("version")
+        .map_or(Some(1), |v| v.as_integer()?.try_into().ok());
+    let (code, message) = match version {
+        Some(2) => return,
+        Some(1) => (
             "sys_v1_manual_migration_required",
-            target,
-            "Sys v1 dispatchers must be split into v2 detect/install items; see the Sys Preset v2 migration guide",
-        ));
-    }
+            "Sys v1 dispatchers must be split into v2 detect/install items; see the Sys Preset v2 migration guide".to_owned(),
+        ),
+        Some(version) => (
+            "unsupported_sys_version",
+            super::sys_manifest::unsupported_sys_version(version),
+        ),
+        _ => ("invalid_sys_metadata", "Sys version must be an unsigned integer".to_owned()),
+    };
+    diagnostics.push(diagnostic(
+        PresetMigrationSeverityV1::Blocker,
+        code,
+        target,
+        &message,
+    ));
 }
 
 fn push_edit(

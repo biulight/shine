@@ -2,17 +2,78 @@
 
 mod summary;
 use crate::config::{self, Config};
+use crate::lifecycle_plan::{self as review, LifecyclePlanRequest as Request};
 use crate::{apps, colors, output, shells, sys};
 use anyhow::{Context, Result, bail};
 use shine_core::lifecycle::LifecycleOperation;
+use shine_core::plan::PermissionV1;
 use shine_core::runtime::{
     AppPlanRequest, PlanningInputVersions, ShellPlanRequest, SysManagedPlanRequest,
 };
 use summary::{
-    TargetUpgradeSummary, app_upgrade_failure_count, cache_updated, changed_app_categories,
-    changed_shell_categories, config_upgrade_summary_parts, preserved_app_resources,
+    TargetUpgradeSummary, cache_updated, changed_shell_categories, config_upgrade_summary_parts,
 };
 
+fn verify_privileges(plans: &[review::ReviewedLifecyclePlan], skip: bool) -> Result<()> {
+    anyhow::ensure!(
+        !skip
+            || plans
+                .iter()
+                .all(|p| !p.permissions().contains(&PermissionV1::Administrator)),
+        "Privilege requirements changed. Retry --skip-admin."
+    );
+    Ok(())
+}
+
+// Sys filters after full ownership checks. Only split an App batch when it actually
+// needs elevation. Each category retains its hooks, secrets and stale-resource policy.
+async fn without_admin(config: &Config, requests: Vec<Request>) -> Result<(Vec<Request>, usize)> {
+    let mut skipped = 0;
+    let service = crate::core_runtime::frontend_from_config(config).await?;
+    let mut selected = Vec::new();
+    let mut queue = std::collections::VecDeque::from(requests);
+    while let Some(mut req) = queue.pop_front() {
+        if let Request::Sys(r) = &mut req {
+            r.skip_admin = true;
+        } else if let Request::App(r) = &req {
+            let plan = service
+                .review(&req.service_request())
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?
+                .plan;
+            if plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+            {
+                review::ensure_preview_ready(&plan)?;
+                if let Some(id) = &r.target {
+                    skipped += 1;
+                    println!(
+                        "Skip app/{} (administrator required)",
+                        output::escape_controls(id)
+                    );
+                } else {
+                    for id in crate::core_runtime::installed_app_categories(&service)
+                        .await?
+                        .into_iter()
+                        .rev()
+                    {
+                        queue.push_front(Request::App(AppPlanRequest {
+                            target: Some(id),
+                            ..r.clone()
+                        }));
+                    }
+                }
+                continue;
+            }
+        }
+        selected.push(req);
+    }
+    Ok((selected, skipped))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_config_upgrade(
     config: &Config,
     target: Option<&str>,
@@ -20,6 +81,7 @@ pub async fn handle_config_upgrade(
     prune_stale: bool,
     yes: bool,
     review_keys: bool,
+    skip_admin: bool,
 ) -> Result<()> {
     let (canonical, compatibility) =
         crate::preset_migration::prepare_upgrade_target(config, target).await?;
@@ -39,6 +101,7 @@ pub async fn handle_config_upgrade(
             prune_stale,
             yes,
             review_keys,
+            skip_admin,
         )
         .await;
     }
@@ -53,19 +116,26 @@ pub async fn handle_config_upgrade(
         output::SectionSeparator::with_preamble(colors::bold("Upgrading installed configs"))
     };
 
-    let reviewed = crate::lifecycle_plan::review_upgrade_plans(
-        config,
-        upgrade_plan_requests(config, None, prune_stale).await?,
-        yes,
-        verbose,
-        review_keys,
-    )
-    .await?;
+    let mut requests = upgrade_plan_requests(config, None, prune_stale).await?;
+    let mut skipped = 0;
+    if skip_admin {
+        (requests, skipped) = without_admin(config, requests).await?;
+    }
+    let reviewed =
+        crate::lifecycle_plan::review_upgrade_plans(config, requests, yes, verbose, review_keys)
+            .await?;
+    verify_privileges(&reviewed, skip_admin)?;
     if review_keys && reviewed.iter().all(|plan| plan.converged_upgrade) {
         println!("{}", colors::dim("Nothing to upgrade."));
         return Ok(());
     }
     let prepared = crate::lifecycle_plan::prepare_upgrade_plans(config, reviewed).await?;
+
+    let profile_changed = if let Some(reviewed) = prepared.profile {
+        apply_profile(config, reviewed).await?
+    } else {
+        false
+    };
 
     let (shell_report, shell_lifecycle) =
         Box::pin(shells::handle_upgrade_installed_with_result_prepared(
@@ -79,26 +149,35 @@ pub async fn handle_config_upgrade(
     let shell_changed = shell_lifecycle.summary().changed > 0
         || shell_report.path_changed
         || cache_updated(&shell_lifecycle);
-    let (app_report, app_lifecycle) = Box::pin(
-        apps::handle_upgrade_installed_with_output_with_result_prepared(
-            config,
-            prune_stale,
-            verbose,
-            prepared.app,
-            &mut sep,
-        ),
-    )
-    .await
-    .context(if shell_changed {
-        "Upgrade stopped during App. Shell changes were kept"
-    } else {
-        "Upgrade stopped during App"
-    })?;
-    let app_changed = app_lifecycle.summary().changed > 0 || cache_updated(&app_lifecycle);
-    let (sys_report, sys_lifecycle) = Box::pin(sys::handle_upgrade_managed_with_result_prepared(
+    let mut app = TargetUpgradeSummary::default();
+    for prepared_app in prepared.apps {
+        let (report, lifecycle) = Box::pin(
+            apps::handle_upgrade_installed_with_output_with_result_prepared(
+                config,
+                prune_stale,
+                verbose,
+                prepared_app,
+                &mut sep,
+            ),
+        )
+        .await
+        .context(if shell_changed {
+            "Upgrade stopped during App. Shell changes were kept"
+        } else {
+            "Upgrade stopped during App"
+        })?;
+        let outcome = TargetUpgradeSummary::from_app(report, &lifecycle);
+        app.updated += outcome.updated;
+        app.failed += outcome.failed;
+        app.maintenance |= outcome.maintenance;
+        app.user_modified += outcome.user_modified;
+        app.restart_hints.extend(outcome.restart_hints);
+    }
+    let app_changed = app.updated > 0 || app.maintenance;
+    let (_, sys_lifecycle) = Box::pin(sys::handle_upgrade_managed_with_result_prepared(
         config,
         verbose,
-        prepared.sys,
+        prepared.sys.into_managed(),
         &mut sep,
     ))
     .await
@@ -109,15 +188,15 @@ pub async fn handle_config_upgrade(
         (false, false) => "Upgrade stopped during Sys",
     })?;
 
-    let updated =
-        changed_shell_categories(&shell_lifecycle) + changed_app_categories(&app_lifecycle);
-    let other_updates = usize::from(shell_report.path_changed) + sys_report.updated;
-    let maintenance = cache_updated(&shell_lifecycle) || cache_updated(&app_lifecycle);
-    let sys_summary = sys_lifecycle.summary();
-    let user_modified =
-        preserved_app_resources(&app_lifecycle) + sys_summary.preserved + sys_summary.conflicts;
-    let fatal_app_failures = app_upgrade_failure_count(&app_report);
-    let failed = fatal_app_failures + sys_report.failed;
+    let sys_summary = sys::managed_summary(&sys_lifecycle, "upgrade")?;
+    let updated = changed_shell_categories(&shell_lifecycle) + app.updated;
+    let other_updates =
+        usize::from(shell_report.path_changed) + sys_summary.changed + usize::from(profile_changed);
+    let maintenance = cache_updated(&shell_lifecycle) || app.maintenance;
+    skipped += sys_summary.skipped;
+    let user_modified = app.user_modified + sys_summary.preserved + sys_summary.conflicts;
+    let fatal_app_failures = app.failed;
+    let failed = fatal_app_failures + sys_summary.failed;
 
     let summary = config_upgrade_summary_parts(
         updated,
@@ -126,8 +205,8 @@ pub async fn handle_config_upgrade(
         shell_report.link_conflicts,
         failed,
     );
-    finish_upgrade_output(summary, failed, maintenance, &sep);
-    for hint in &app_report.restart_hints {
+    finish_upgrade_output(summary, failed, maintenance, skipped, &sep);
+    for hint in &app.restart_hints {
         println!(
             "  {} {}",
             colors::symbol("!"),
@@ -139,10 +218,10 @@ pub async fn handle_config_upgrade(
         bail!("{} app configuration item(s) failed", fatal_app_failures);
     }
 
-    if sys_report.failed > 0 {
+    if sys_summary.failed > 0 {
         bail!(
             "{} managed system configuration item(s) failed",
-            sys_report.failed
+            sys_summary.failed
         );
     }
 
@@ -183,7 +262,7 @@ async fn upgrade_plan_requests(
             target_upgrade_request(config, target, prune_stale).await?,
         ]);
     }
-    Ok(vec![
+    let mut requests = vec![
         LifecyclePlanRequest::shell(
             ShellPlanRequest {
                 operation: LifecycleOperation::Upgrade,
@@ -208,6 +287,7 @@ async fn upgrade_plan_requests(
         ),
         LifecyclePlanRequest::sys(
             SysManagedPlanRequest {
+                skip_admin: false,
                 operation: LifecycleOperation::Upgrade,
                 os_id: sys::detect_os_id().await?,
                 target: None,
@@ -215,7 +295,35 @@ async fn upgrade_plan_requests(
             },
             config,
         ),
-    ])
+    ];
+    let runtime = crate::core_runtime::from_config(config).await?;
+    let os_id = sys::detect_os_id().await?;
+    sys::warn_removed(&runtime, &os_id);
+    if let sys::ProfileStatus::Changed(profile) =
+        sys::profile_update(config, &runtime, &os_id).await?
+    {
+        requests.push(LifecyclePlanRequest::SysInit(profile));
+    }
+    Ok(requests)
+}
+
+async fn apply_profile(
+    config: &Config,
+    (runtime, reviewed): (
+        shine_core::runtime::CoreRuntime<shine_core::runtime::RealHost>,
+        review::ReviewedLifecyclePlan,
+    ),
+) -> Result<bool> {
+    let shine_core::frontend::OperationDetails::SysInit(result) =
+        sys::execute_sys_review(config, runtime, reviewed).await?
+    else {
+        unreachable!()
+    };
+    let changed = result.status == shine_core::runtime::SysItemStatus::Updated;
+    if changed {
+        println!("Updated Sys Shell integration.");
+    }
+    Ok(changed)
 }
 
 async fn target_upgrade_request(
@@ -237,6 +345,7 @@ async fn target_upgrade_request(
         }
         return Ok(LifecyclePlanRequest::sys(
             SysManagedPlanRequest {
+                skip_admin: false,
                 operation: LifecycleOperation::Upgrade,
                 os_id: sys::detect_os_id().await?,
                 target: Some(item.to_string()),
@@ -284,6 +393,7 @@ async fn target_upgrade_request(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_config_target_upgrade(
     config: &Config,
     target: &str,
@@ -292,6 +402,7 @@ async fn handle_config_target_upgrade(
     prune_stale: bool,
     yes: bool,
     review_keys: bool,
+    skip_admin: bool,
 ) -> Result<()> {
     if target.trim().is_empty() {
         bail!("upgrade target must not be empty");
@@ -311,6 +422,17 @@ async fn handle_config_target_upgrade(
     };
 
     let request = target_upgrade_request(config, canonical, prune_stale).await?;
+    if review_keys && !matches!(request, Request::App(_)) {
+        bail!("--review-keys applies only to App settings");
+    }
+    let mut requests = vec![request];
+    let mut skipped = 0;
+    if skip_admin {
+        (requests, skipped) = without_admin(config, requests).await?;
+    }
+    let Some(request) = requests.pop() else {
+        return Ok(());
+    };
     let TargetUpgradeSummary {
         updated,
         other_updates,
@@ -320,36 +442,33 @@ async fn handle_config_target_upgrade(
         failed,
         restart_hints,
     } = match request {
-        _ if review_keys
-            && !matches!(request, crate::lifecycle_plan::LifecyclePlanRequest::App(_)) =>
-        {
-            bail!("`--review-keys` applies only to App settings");
-        }
-        crate::lifecycle_plan::LifecyclePlanRequest::Sys(request) => {
-            let (report, lifecycle) =
-                Box::pin(sys::handle_upgrade_managed_target_with_result_approved(
-                    config,
-                    request.target.as_deref(),
-                    verbose,
-                    yes,
-                    &mut sep,
-                ))
+        request @ (Request::Sys(_) | Request::App(_)) => {
+            let mut plans =
+                review::review_upgrade_plans(config, [request], yes, verbose, review_keys).await?;
+            verify_privileges(&plans, skip_admin)?;
+            let plan = plans.remove(0);
+            if matches!(plan.request(), Request::Sys(_)) {
+                let prepared = review::PreparedSysManaged::prepare(config, plan).await?;
+                let (_, lifecycle) = sys::handle_upgrade_managed_with_result_prepared(
+                    config, verbose, prepared, &mut sep,
+                )
                 .await?;
-            TargetUpgradeSummary::from_sys(&report, &lifecycle)
-        }
-        crate::lifecycle_plan::LifecyclePlanRequest::App(request) => {
-            let (report, lifecycle) =
-                Box::pin(apps::handle_upgrade_installed_target_with_result_approved(
-                    config,
-                    request.target.as_deref(),
-                    prune_stale,
-                    verbose,
-                    yes,
-                    review_keys,
-                    &mut sep,
-                ))
-                .await?;
-            TargetUpgradeSummary::from_app(report, &lifecycle)
+                let sys = sys::managed_summary(&lifecycle, "upgrade")?;
+                skipped += sys.skipped;
+                TargetUpgradeSummary::from_sys(sys)
+            } else {
+                let prepared = review::PreparedAppUpgrade::prepare(config, plan).await?;
+                let (report, lifecycle) =
+                    apps::handle_upgrade_installed_with_output_with_result_prepared(
+                        config,
+                        prune_stale,
+                        verbose,
+                        prepared,
+                        &mut sep,
+                    )
+                    .await?;
+                TargetUpgradeSummary::from_app(report, &lifecycle)
+            }
         }
         crate::lifecycle_plan::LifecyclePlanRequest::Shell(request) => {
             let (report, lifecycle) = Box::pin(
@@ -374,7 +493,7 @@ async fn handle_config_target_upgrade(
         link_conflicts,
         failed,
     );
-    finish_upgrade_output(summary, failed, maintenance, &sep);
+    finish_upgrade_output(summary, failed, maintenance, skipped, &sep);
     for hint in restart_hints {
         println!(
             "  {} {}",
@@ -392,8 +511,12 @@ fn finish_upgrade_output(
     mut summary: Vec<String>,
     failed: usize,
     maintenance: bool,
+    skipped: usize,
     sep: &output::SectionSeparator,
 ) {
+    if skipped > 0 {
+        summary.push(format!("{skipped} skipped"));
+    }
     if summary.is_empty() && maintenance {
         summary.push("preset cache updated".into());
     }

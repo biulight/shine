@@ -287,6 +287,10 @@ async fn plan(
     let new_global = installing
         && snapshots[count].is_none()
         && paths[count].declared() == super::absolute_path(config.global_config_path())?;
+    ensure!(
+        !new_global || config.schema_version == crate::config::CURRENT_RUNTIME_SCHEMA_VERSION,
+        "Run shine state migrate before creating missing settings."
+    );
     let rendered = rules::render(text, command, edit, new_global, windows)?;
     let recorded = manifest.entry(command, windows)?;
     if matches!(operation, Operation::Remove(Some(_))) {

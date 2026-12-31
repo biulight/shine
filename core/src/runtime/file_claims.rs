@@ -147,7 +147,10 @@ fn account_control_parent(name: &std::ffi::OsStr, replace_entry: bool) -> Option
         "sys-profile.lock" => Some(".shine"),
         name => name
             .strip_suffix(super::sys_profile::OWNER_SUFFIX)
-            .filter(|os| super::sys_profile::PROFILE_OSES.contains(os))
+            .filter(|os| {
+                super::sys_profile::PROFILE_OSES.contains(os)
+                    || *os == super::sys_profile::LOGIN_OWNER
+            })
             .map(|_| ".shine/profile"),
     }
 }
@@ -878,6 +881,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     // Only Sys profile reconciliation may publish these account-wide records.
     fn reserve_profile_owners(&self, claims: &mut FileClaims) {
         claims.insert(self.context().home_dir.join(".shine/sys-profile.lock"));
+        claims.insert(self.sys_profile_owner_path(super::sys_profile::LOGIN_OWNER));
         for os in super::sys_profile::PROFILE_OSES {
             claims.insert(self.sys_profile_owner_path(os));
         }

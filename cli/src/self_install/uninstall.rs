@@ -113,17 +113,16 @@ async fn inventory(
             "shell",
         )?;
     let mut sys = Vec::new();
-    for entry in SysRunManifest::load(&RealHost, config.shine_dir())
-        .await?
-        .entries
-    {
+    let manifest = SysRunManifest::load(&RealHost, config.shine_dir()).await?;
+    for entry in &manifest.entries {
         ensure!(
             entry.os_id == os,
             "Sys records for {} remain; finish cleanup on their original platform",
             escape_controls(&entry.os_id)
         );
         if entry.managed || entry.receipt.is_some() {
-            sys.push(entry.item_id);
+            manifest.unique_entry(os, &entry.item_id)?;
+            sys.push(entry.item_id.clone());
         }
     }
     Ok(Work {
@@ -192,6 +191,7 @@ const LOCKS: &[&str] = &[
 
 #[derive(PartialEq, Eq)]
 struct Cleanup {
+    sys_detach: Option<shine_core::runtime::SysDetach>,
     files: Vec<(PathBuf, String)>,
     // Only the Shell transaction may remove these scripts.
     shell_scripts: Vec<(PathBuf, String)>,
@@ -261,8 +261,24 @@ impl Cleanup {
         let programs = receipt::Programs::discover(config, &copies, &protected_copies)?;
         let mut notices = Vec::new();
         let mut keep_shell = !programs.last();
+        let mut sys_detach = None;
         if programs.last() {
-            runtime.check_previous_sys_profile_recovery(os).await?;
+            match runtime.review_sys_detach(os).await {
+                Ok(Some(plan))
+                    if !plan.missing()
+                        && config.schema_version
+                            == crate::config::CURRENT_RUNTIME_SCHEMA_VERSION =>
+                {
+                    sys_detach = Some(plan)
+                }
+                Ok(None) => {}
+                Ok(Some(_)) => bail!(
+                    "Run shine state migrate or resolve the missing owner with shine sys detach before self uninstall."
+                ),
+                Err(e) => bail!(
+                    "Cannot safely detach Sys integration: {e:#}. Resolve it before self uninstall."
+                ),
+            }
             for profile in runtime.managed_shell_profiles().await? {
                 let path = &profile.path;
                 let reason = if has_linked_component(path, &runtime.context().shine_dir) {
@@ -287,7 +303,6 @@ impl Cleanup {
                     show(path)
                 ));
             }
-            let sys_paths = shine_core::runtime::sys_profile_block_paths(runtime.context(), os);
             use shine_core::runtime::ShellType;
             for shell in ShellType::ALL {
                 let mut paths = shells::shell_config_paths_for_core(&shell, &config.home_dir)?;
@@ -307,7 +322,11 @@ impl Cleanup {
                     let Some(bytes) = regular_bytes(&path)? else {
                         continue;
                     };
-                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                    let bytes = sys_detach
+                        .as_ref()
+                        .and_then(|p| p.startup_after(&path))
+                        .unwrap_or(&bytes);
+                    let Ok(text) = std::str::from_utf8(bytes) else {
                         notices.push(format!(
                             "Retain non-UTF-8 startup file: {}. Review manually.",
                             show(&path)
@@ -334,26 +353,8 @@ impl Cleanup {
                             }
                         }
                     }
-                    if sys_paths.contains(&path) {
-                        match shine_core::runtime::detach_account_sys_loaders(
-                            &desired,
-                            os,
-                            shell.into(),
-                        ) {
-                            Ok((clean, retained)) => {
-                                desired = clean;
-                                if retained {
-                                    notices.push(format!("Retain modified or legacy Sys loader in {}. Review manually.",show(&path)));
-                                }
-                            }
-                            Err(e) => notices.push(format!(
-                                "Retain Sys loader in {}: {e}. Review manually.",
-                                show(&path)
-                            )),
-                        }
-                    }
                     if desired != text {
-                        loaders.push((path, shine_core::digest::sha256_hex(&bytes), desired));
+                        loaders.push((path, shine_core::digest::sha256_hex(bytes), desired));
                     }
                 }
             }
@@ -406,6 +407,7 @@ impl Cleanup {
             }
         }
         Ok(Self {
+            sys_detach,
             files,
             shell_scripts,
             loaders,
@@ -459,6 +461,11 @@ impl Cleanup {
     }
 
     fn display(&self) {
+        if let Some(plan) = &self.sys_detach {
+            for path in plan.paths() {
+                println!("Detach Sys: {}", show(path));
+            }
+        }
         for (path, (_, remove)) in &self.programs.paths {
             println!(
                 "Known program ({}): {}",
@@ -509,7 +516,10 @@ impl Cleanup {
         }
     }
     fn any(&self) -> bool {
-        !self.files.is_empty() || !self.loaders.is_empty() || !self.copies.is_empty()
+        self.sys_detach.is_some()
+            || !self.files.is_empty()
+            || !self.loaders.is_empty()
+            || !self.copies.is_empty()
     }
 }
 
@@ -835,6 +845,10 @@ pub async fn handle_self_uninstall(dry_run: bool, yes: bool) -> Result<()> {
         );
         cleanup.check_outputs(&current_config)?;
         let state = current_config.shine_dir();
+        if let Some(plan) = cleanup.sys_detach.take() {
+            verify_installation()?;
+            runtime.detach_sys_locked(plan).await?;
+        }
         for (path, hash, text) in &cleanup.loaders {
             verify_installation()?;
             let output = OutputPath::new(state, path)?;

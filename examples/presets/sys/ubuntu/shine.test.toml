@@ -7,10 +7,10 @@ platform = "linux"
 [cases.expect]
 valid = true
 ready = true
-plan_kinds = ["bootstrap", "managed-install"]
+plan_kinds = ["bootstrap"]
 diagnostic_codes = []
-step_diagnostic_codes = ["sys_bootstrap_profile_recovery_unsupported"]
-actions = ["execute", "update"]
+step_diagnostic_codes = []
+actions = ["execute"]
 missing_permissions = []
 permission_diagnostic_codes = []
 
@@ -25,9 +25,9 @@ administrator = true
 [cases.expect]
 valid = true
 ready = true
-plan_kinds = ["bootstrap", "managed-install"]
+plan_kinds = ["bootstrap"]
 diagnostic_codes = []
-step_diagnostic_codes = ["sys_bootstrap_profile_recovery_unsupported"]
+step_diagnostic_codes = []
 actions = ["update"]
 missing_permissions = []
 permission_diagnostic_codes = []

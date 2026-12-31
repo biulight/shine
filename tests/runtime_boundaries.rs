@@ -500,16 +500,27 @@ fn f18_migration_separates_runtime_edits_from_pending_project_work() {
     fs::write(&project, "").unwrap();
     let (private, key, target) = write_pending_private_journal(&f);
     let pending = fs::read(&private).unwrap();
+    // Ordinary App evidence cannot be fully assessed until private recovery.
+    for args in [
+        &["state", "migrate", "--dry-run"][..],
+        &["state", "migrate"],
+    ] {
+        let out = f.shine().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("shine app recover"));
+        assert_eq!(fs::read(&private).unwrap(), pending);
+        assert_eq!(fs::read(&journal).unwrap(), evidence);
+        assert!(cache.exists());
+    }
+    f.run_ok(&["app", "recover", "--yes"]);
+    assert!(!private.exists());
     f.run_ok(&["state", "migrate", "--dry-run"]);
-    assert!(!root.join("config-write.lock").exists());
     f.run_ok(&["state", "migrate"]);
-    assert!(!root.join("app-lifecycle.lock").exists());
     assert!(!cache.exists());
-    assert_eq!(fs::read(journal).unwrap(), evidence);
-    assert_eq!(fs::read(private).unwrap(), pending);
     assert_eq!(fs::read(key).unwrap(), [42; 32]);
     assert!(!target.exists());
     assert_eq!(fs::read(dest).unwrap(), b"owned");
+    assert_eq!(fs::read(journal).unwrap(), evidence);
     assert_eq!(fs::read_to_string(parent).unwrap(), "version=1\n");
 }
 
@@ -768,7 +779,7 @@ fn f18_state_check_reports_missing_key_even_when_maintenance_cache_fails() {
     let output = f.command(&["state", "check"], false).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let report = String::from_utf8(output.stdout).unwrap();
-    assert!(!report.contains("Maintenance checks complete"));
+    assert!(!report.contains("Maintenance only:"));
     assert!(
         report.contains(
             "App private files: check incomplete, could not verify the App fingerprint key"

@@ -45,7 +45,7 @@ pub(crate) fn config_parse_error<E>(_: E) -> anyhow::Error {
     anyhow::anyhow!("TOML parse error in configuration (contents omitted)")
 }
 
-pub const CURRENT_RUNTIME_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_RUNTIME_SCHEMA_VERSION: u32 = 3;
 
 pub const DEFAULT_ENV_VARS: &[(&str, &str)] = &[
     ("HTTP_PROXY_PORT", "6152"),

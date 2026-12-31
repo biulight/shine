@@ -1,4 +1,11 @@
 mod commands;
+mod inspection;
+mod refresh;
+pub(crate) use inspection::{LiveSys, ProfileStatus, check_updates, profile_update, warn_removed};
+pub(crate) use refresh::{
+    execute as execute_sys_review, managed_summary, migrate_profile, print_deferred,
+};
+pub use refresh::{handle_detach, handle_item, handle_refresh};
 mod detect;
 pub(crate) mod execution;
 mod log_output;
@@ -8,7 +15,6 @@ mod profile_commands;
 mod recovery;
 mod render;
 pub(crate) use render::PACMAN_PREPARATION;
-mod run_manifest;
 mod selection;
 
 use model::{
@@ -20,17 +26,12 @@ use model::{
 use anyhow::Result;
 
 pub(crate) use commands::print_list;
-pub use commands::{BootstrapCliOptions, handle_info, handle_init, handle_list, handle_status};
+pub use commands::{BootstrapCliOptions, handle_info, handle_init, handle_list};
 pub(crate) use detect::completion_os_id;
 pub use detect::detect_os_id;
-pub use managed::{handle_apply_approved, handle_uninstall_approved, managed_updates};
-pub(crate) use managed::{
-    handle_upgrade_managed_target_with_result_approved,
-    handle_upgrade_managed_with_result_prepared, managed_inspection,
-};
-pub use profile_commands::{
-    handle_profile_disable_approved, handle_profile_enable_approved, handle_profile_init,
-};
+pub(crate) use managed::handle_upgrade_managed_with_result_prepared;
+pub use managed::{handle_apply_approved, handle_uninstall_approved};
+pub use profile_commands::{handle_profile_disable_approved, handle_profile_enable_approved};
 pub use recovery::handle_recover_approved;
 
 const SYS_TEMPLATE: &str = r#"# System bootstrap preset metadata for shine (schema v2).

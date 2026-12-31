@@ -300,20 +300,17 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         {
                             continue;
                         }
-                        let Some(original) = read_optional(self.host(), &destination).await? else {
+                        let Some(metadata) = self.copy_destination_metadata(&destination).await?
+                        else {
                             continue;
                         };
+                        let original = read_optional(self.host(), &destination)
+                            .await?
+                            .context("managed App update destination disappeared after approval")?;
                         if crate::install::hash_content(&original) != entry.content_hash {
                             continue;
                         }
-                        let original_mode =
-                            self.host().metadata(&destination).await.map_err(|error| {
-                                error.into_anyhow("observing managed App update mode")
-                            })?;
-                        if original_mode.kind != FileKind::File {
-                            continue;
-                        }
-                        let original_mode = original_mode.unix_mode;
+                        let original_mode = metadata.unix_mode;
                         let rollback = crate::action::managed_file_rollback_path(&destination);
                         if manifest.claims_path(&rollback)
                             || path_exists(self.host(), &rollback).await?

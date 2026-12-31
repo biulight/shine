@@ -24,12 +24,11 @@ shine env set PRIVATE_DNS_SERVERS "10.0.0.53,10.0.0.54" --global
 ```
 
 Outside any project, check both sources with `shine env explain PRIVATE_DNS_DOMAIN` and
-`shine env explain PRIVATE_DNS_SERVERS`. Preview the rule before applying it.
+`shine env explain PRIVATE_DNS_SERVERS`. Review the rule when Shine asks for approval.
 
 ```bash
 shine sys info split-dns
-shine sys apply split-dns --dry-run
-shine sys apply split-dns
+shine sys enable split-dns
 ```
 
 Verify the active resolver rule after applying:
@@ -38,11 +37,10 @@ Verify the active resolver rule after applying:
 - **Ubuntu:** `resolvectl status`
 - **Windows PowerShell:** `Get-DnsClientNrptRule`
 
-To remove the configuration later, preview first and then apply:
+To remove the configuration later, run the following command.
 
 ```bash
-shine sys uninstall split-dns --dry-run
-shine sys uninstall split-dns
+shine sys disable split-dns
 ```
 
 On Ubuntu, `split-dns` requires local DNS queries to pass through the `127.0.0.53`

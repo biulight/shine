@@ -248,9 +248,20 @@ pub async fn handle_explain(config: &Config, key: &str, reveal: bool) -> Result<
         );
     }
     println!(
-        "Value source: {}",
+        "Value source: {} (command configuration)",
         winner.map(EnvLayerKind::label).unwrap_or("none")
     );
+    if winner.is_some_and(EnvLayerKind::is_project) {
+        let shared = config
+            .env_layers
+            .iter()
+            .rev()
+            .find(|layer| !layer.kind.is_project() && layer.values.contains_key(key));
+        println!(
+            "Shared preset input: {}",
+            shared.map_or("none", |l| l.kind.label())
+        );
+    }
     println!(
         "Default write target: {} {}",
         if config.is_project_config() {
@@ -330,13 +341,10 @@ async fn report_saved(
         ),
         None => println!("No configured value remains."),
     }
+    let changed = current.env.get(key) != config.env.get(key);
     println!(
         "Current value {}.",
-        if current.env.get(key) == config.env.get(key) {
-            "unchanged"
-        } else {
-            "changed"
-        }
+        if changed { "changed" } else { "unchanged" }
     );
     let project = if plan.user_only() {
         current.project_env_layers().await.unwrap_or_else(|error| {
@@ -359,9 +367,9 @@ async fn report_saved(
         );
     }
     print_secret_preference(&current, key, &project);
-    println!(
-        "Run `shine update` to review installed presets and `shine upgrade` to apply reviewed changes."
-    );
+    if changed && !plan.kind.is_project() {
+        println!("If installed presets use this value, run `shine update` to review changes.");
+    }
     Ok(())
 }
 

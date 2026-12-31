@@ -46,7 +46,7 @@ pub(super) fn resolve_selection(
                 .find(|item| item.id == *item_id)
                 .with_context(|| format!("unknown sys bootstrap item `{item_id}`"))?;
             if item.mode == SysItemMode::Managed {
-                bail!("`{item_id}` is a managed system resource; use `shine sys apply {item_id}`");
+                bail!("`{item_id}` is a managed system resource; use `shine sys enable {item_id}`");
             }
             if seen.insert(item_id.as_str()) {
                 item_ids.push(item_id.clone());
@@ -95,7 +95,8 @@ pub(super) fn resolve_selection(
             target: manifest.default_profile.clone().unwrap_or_default(),
         });
         let defaults = matching_items(manifest, &default_selection(manifest), sys_shell);
-        let item_ids = interaction.select_many("Select system init items", &choices, &defaults)?;
+        let item_ids =
+            interaction.select_many("Select software to install", &choices, &defaults)?;
         return Ok(ResolvedSelection {
             item_ids,
             source: SelectionSource::Interactive,

@@ -132,8 +132,8 @@ App 或 Shell 卸载未完成时，即使部分删除已成功，也会返回非
 shine list [--available [<app|shell|sys>]]
 shine info <TARGET> [--diff] [--verbose] [--run-generators]
 shine update [TARGET] [--pull] [--diff] [--verbose] [--refresh-release] [--run-generators]
-shine upgrade [TARGET] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
-shine state migrate [--workspace <FILE>] [--convert-project-disables] [--dry-run]
+shine upgrade [TARGET] [--skip-admin] [--pull] [--verbose] [--full-plan] [--prune-stale] [--review-keys | --yes]
+shine state migrate [--yes] [--workspace <FILE>] [--convert-project-disables] [--dry-run]
 shine state check
 shine trust inspect <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS>
 shine trust grant <preset|app/CATEGORY|shell/CATEGORY/COMMAND|sys/ITEM|sys/profile/OS> [--development] [--yes]
@@ -156,7 +156,7 @@ shine completions <bash|zsh|powershell>
 
 如果有未完成的 App、Shell 或 Sys 操作，迁移会在修改项目或工作区文件前停止。
 仅更新运行时的迁移，在 Shine 能确认恢复所需文件不受影响时可以继续。
-如果提示需要先恢复，请在同一运行时执行 `shine state check`，按提示完成恢复后再预览迁移。
+预览和迁移都会检查中断的操作。如果受阻，请在同一运行时按提示完成恢复后再预览迁移。
 请保留所有事务日志和备份。
 
 迁移中断时，已完成的修改会保留。请在原目录中选择同一工作区，重新运行
@@ -176,8 +176,7 @@ shine completions <bash|zsh|powershell>
 `content: unchanged` 仅说明命令脚本未变，不代表辅助文件或元数据无需更新。
 `update <TARGET>` 默认显示这些详情。差异用于审阅，不能直接作为补丁；仅换行格式变化也可能需要更新。
 
-`update --verbose` 也会列出暂无更新的受管系统配置。`up-to-date (recorded)` 表示期望配置与
-Shine 的安装记录一致，并非实时系统检查。请处理来源缺失或生成器未检查等提示，再判断是否全部为最新。
+`update --verbose` 也会列出现场检查未发现变化的受管系统配置。请处理来源缺失、检查不完整或生成器未检查等提示，再判断是否全部为最新。
 
 已安装的 App 类别或文件从预设来源中消失后，`update --verbose` 仍会报告保留的文件，并提供
 卸载预览命令；检查本身不会删除它们。
@@ -208,43 +207,25 @@ Shell live 部署需要开发信任。授权仅覆盖批准的目标、能力及
 
 ```text
 shine sys list [--all]
-shine sys info <ITEM>
-shine sys status
+shine sys info <ITEM> [--diff]
+shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] [--dry-run] [--proxy] [--yes] [--verbose]
+shine sys enable <ITEM> [--dry-run] [--yes] [--verbose]
+shine sys disable <ITEM> [--dry-run] [--yes] [--verbose]
+shine sys refresh [--skip-admin] [--dry-run] [--diff] [--yes] [--verbose]
+shine sys detach [--dry-run] [--yes] [--verbose]
 shine sys recover [--yes] [--verbose]
-shine sys init [--dry-run] [--force-profile] [--yes] [--verbose]
-shine sys bootstrap [ITEM]... [--item <ITEM>]... [--preset <PROFILE>] \
-  [--dry-run] [--force-profile] [--proxy] [--yes] [--verbose]
-shine sys profile enable <ITEM> [--dry-run] [--yes] [--verbose]
-shine sys profile disable <ITEM> [--dry-run] [--yes] [--verbose]
-shine sys apply [ITEM] [--dry-run] [--yes] [--verbose]
-shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 ```
 
-| 子命令 | 用途 |
-| --- | --- |
-| `sys list [--all]` / `sys info <ITEM>` | 浏览可用项目（默认按当前 Shell 筛选，`--all` 显示全部）并查看前置条件 |
-| `sys status` | 查看每个系统项目最近一次保存的执行结果 |
-| `sys init` | 安装或刷新 Shine 的 Shell 启动入口，不安装软件 |
-| `sys bootstrap` | 安装选定的开发工具（可加 `--proxy` 走 Shine HTTP 代理）并启用 Shell 集成 |
-| `sys profile enable` / `disable` | 开启或关闭某个工具的 Shine 受管 Shell 集成，不卸载软件 |
-| `sys apply` / `uninstall` | 应用或移除可撤销的受管系统设置（如 `split-dns`） |
-| `sys recover` | 恢复或回滚中断的受管系统操作 |
+用 `list` 区分软件检测结果和已启用设置。`--all` 还会显示其他系统的目录项。
+`shine sys info <ITEM> --diff` 和 `shine info sys/<ITEM> --diff` 等价，只读比较单个项目。
+多个集成共享的变化请用 `shine update --diff` 查看。
 
-`sys init` 首次应用或更新当前系统预设的启动配置，保留已有的软件集成，不安装软件。
+`bootstrap` 安装软件并按需接入 Shell。`enable` 和 `disable` 控制单个集成或受管设置。
+`detach` 解除当前运行时的启动集成，保留启用选择。`recover` 恢复中断的受管操作。
 
-`sys list` 按当前 Shell 筛选安装项目；`sys list --all` 显示完整目录及 Shell 集成范围，
-将其他操作系统标记为 `catalog only`（仅供浏览），只为当前系统显示 apply 提示。
-`sys info`、`bootstrap`、`apply` 和 `uninstall` 始终按当前系统查找项目；其他系统存在同名项目时
-也不会切换查找范围。
-
-使用 `bootstrap` 确保选中的软件和 Shell 集成存在；使用 `apply` 与 `uninstall` 管理可撤销的系统配置。
-这些操作可能在计划获批后请求管理员权限。`init` 与 `bootstrap` 的 `--force-profile` 会备份并替换
-生成的配置文件，请先用 `--dry-run` 预览。
-
-应用或删除系统配置前，可用 `--dry-run` 预览变更。它不能与 `--yes` 同时使用。
-`--yes` 用于非交互确认，只跳过提示，不会跳过计划展示、权限检查或执行前复核。
-交互确认可以仅授权本次列出的外部代码，不保存长期信任；使用 `--yes` 执行外部代码前，
-必须已有相应的[信任授权](../guides/custom-presets.md)。
+`refresh` 应用已启用设置，也可首次建立启动集成。`--diff` 隐含 `--dry-run`。
+两种预览都不能搭配 `--yes`。使用 `--yes` 自动确认仍需[信任外部代码](../guides/custom-presets.md)。
+可用 `--proxy` 为 bootstrap 下载启用代理。
 
 `bootstrap` 的位置参数按输入顺序选择项目，并忽略重复项；也可以重复使用 `--item`，例如
 `shine sys bootstrap --item rust --item mise --yes`。位置参数、`--item` 和 `--preset` 不能组合。
@@ -252,11 +233,11 @@ shine sys uninstall <ITEM> [--dry-run] [--yes] [--verbose]
 会排除已声明集成但均不匹配当前 Shell 的项目；未声明集成的项目仍可选择。
 显式 ID 和 `--item` 跳过此筛选。有效选择经过筛选后为空时，正常结束，不安装任何项目。
 项目 ID 以 `-` 开头时，将选项放在 `--` 前、名称放在其后，例如
-`shine sys apply --dry-run -- -custom`。
+`shine sys enable --dry-run -- -custom`。
 
-对于受管系统配置，`shine update` 对比期望配置与安装记录，`shine upgrade` 还会检查实际系统资源。
-Windows 的 split-DNS 配置与记录和期望配置一致时，无需更新或管理员权限。
-若只想升级 Shell 预设，可使用 `shine upgrade shell/<CATEGORY>`。
+不指定目标时，`shine update` 检查实际受管资源和已接入的 Sys 启动配置，`shine update --diff` 显示具体差异。
+`shine upgrade` 应用审阅过的变更，不会重新接入已解除的启动配置。指定目标时两者都只处理所选范围。
+`upgrade` 和 `sys refresh` 可用 `--skip-admin` 推迟需要管理员权限的变更。预览升级时使用 `update`。
 
 参见 [初始化与管理系统](../guides/system-init.md)。
 
@@ -434,6 +415,7 @@ shine state check
 请用 `shine app recover`、`shine shell recover` 或 `shine sys recover` 审阅相应计划。
 处理冲突时请保留相关文件。若同时存在两份 App 日志，先处理私有文件，再运行
 `shine state check` 复查。每次恢复都需要单独批准。
+回滚 Sys 集成变更后，即使已没有日志，也请[检查生成的 Shell 脚本](../guides/system-init.md#profile-recovery)。
 
 在脚本中，退出码 0 仍可能表示恢复受阻，或某项旧服务探测失败。若有恢复检查未完成，
 命令会报告其他检查结果并以退出码 1 结束。请按对应提示处理后重试。

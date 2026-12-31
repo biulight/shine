@@ -10,197 +10,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         let previous_receipt = previous_entry.and_then(|entry| entry.receipt.as_ref());
         let target = format!("sys/{}", item.id);
         match item.driver {
-            SysDriverKind::ManagedFile => {
-                let desired = self.managed_file_desired(os_id, item)?;
-                let desired_hash = hash_content(&desired.content);
-                let previous = match previous_receipt {
-                    Some(SystemReceipt::ManagedFile(receipt)) => Some(receipt),
-                    Some(other) => bail!("managed-file received {:?} receipt", other.driver()),
-                    None => None,
-                };
-                let desired_receipt = ManagedFileReceipt {
-                    version: RECEIPT_VERSION,
-                    destination: desired.destination.clone(),
-                    backup: previous
-                        .filter(|receipt| receipt.destination == desired.destination)
-                        .and_then(|receipt| receipt.backup.clone()),
-                    content_hash: desired_hash,
-                    privileged: item.requires_admin,
-                    restart_hint: desired.restart_hint.clone(),
-                };
-                let action_identity = format!("{os_id}:{}:{desired_hash}", item.id);
-                let action = if let Some(previous) = previous {
-                    let current = read_regular_sys_file(
-                        &self.host,
-                        &previous.destination,
-                        "reading managed Sys source",
-                    )
-                    .await?;
-                    let Some((current, mode)) = current else {
-                        bail!(
-                            "managed Sys file {} is missing; uninstall it before reapplying",
-                            previous.destination.display()
-                        );
-                    };
-                    if hash_content(&current) != previous.content_hash {
-                        return Err(ResourceConflict::user_modified(format!(
-                            "managed file {} was modified; keeping user content",
-                            previous.destination.display()
-                        ))
-                        .into());
-                    }
-                    if previous.destination == desired.destination {
-                        if current == desired.content && previous.content_hash == desired_hash {
-                            return Ok(None);
-                        }
-                        DeclarativeActionV1::update_managed_file(
-                            format!("update:{action_identity}"),
-                            &target,
-                            desired.destination.display().to_string(),
-                            ManagedFileUpdateSpecV1 {
-                                destination: desired.destination.clone(),
-                                previous_backup: previous.backup.clone(),
-                                original_mode: mode,
-                                original_hash: previous.content_hash,
-                                desired_hash,
-                                requires_admin: item.requires_admin,
-                            },
-                        )
-                    } else {
-                        if self.host.metadata(&desired.destination).await.is_ok() {
-                            bail!(
-                                "managed Sys relocation destination {} must be absent",
-                                desired.destination.display()
-                            );
-                        }
-                        let previous_backup = match &previous.backup {
-                            Some(path) => {
-                                let (bytes, backup_mode) = read_regular_sys_file(
-                                    &self.host,
-                                    path,
-                                    "reading managed Sys persistent backup",
-                                )
-                                .await?
-                                .with_context(|| {
-                                    format!("managed Sys backup {} is missing", path.display())
-                                })?;
-                                Some(ManagedFileRelocationBackupV1 {
-                                    path: path.clone(),
-                                    mode: backup_mode,
-                                    hash: hash_content(&bytes),
-                                })
-                            }
-                            None => None,
-                        };
-                        DeclarativeActionV1::relocate_managed_file(
-                            format!("relocate:{action_identity}"),
-                            &target,
-                            desired.destination.display().to_string(),
-                            ManagedFileRelocationSpecV1 {
-                                previous_destination: previous.destination.clone(),
-                                previous_backup,
-                                desired_destination: desired.destination.clone(),
-                                previous_present: true,
-                                previous_mode: mode,
-                                previous_hash: previous.content_hash,
-                                desired_hash,
-                                previous_uses_env: false,
-                                desired_uses_env: false,
-                                previous_requires_admin: previous.privileged,
-                                desired_requires_admin: item.requires_admin,
-                            },
-                        )
-                    }
-                } else {
-                    match read_regular_sys_file(
-                        &self.host,
-                        &desired.destination,
-                        "reading managed Sys destination",
-                    )
-                    .await?
-                    {
-                        None => DeclarativeActionV1::create_managed_file(
-                            format!("create:{action_identity}"),
-                            &target,
-                            desired.destination.display().to_string(),
-                            desired.destination.clone(),
-                            desired_hash,
-                            item.requires_admin,
-                        ),
-                        Some((original, _)) => {
-                            let backup = crate::install::backup_path(&desired.destination);
-                            if self.host.metadata(&backup).await.is_ok() {
-                                bail!(
-                                    "managed Sys backup path {} is already occupied",
-                                    backup.display()
-                                );
-                            }
-                            DeclarativeActionV1::create_managed_file_with_backup(
-                                format!("create-with-backup:{action_identity}"),
-                                &target,
-                                desired.destination.display().to_string(),
-                                ManagedFileCreationWithBackupSpecV1 {
-                                    destination: desired.destination.clone(),
-                                    backup: backup.clone(),
-                                    original_hash: hash_content(&original),
-                                    desired_hash,
-                                    requires_admin: item.requires_admin,
-                                },
-                            )
-                        }
-                    }
-                };
-                let creates_backup = matches!(
-                    &action.kind,
-                    crate::action::ActionKindV1::CreateManagedFileWithBackup { .. }
-                );
-                let backup = match &action.kind {
-                    crate::action::ActionKindV1::CreateManagedFileWithBackup { backup, .. } => {
-                        Some(backup.clone())
-                    }
-                    _ => desired_receipt.backup.clone(),
-                };
-                let desired_entry = SysRunEntry {
-                    os_id: os_id.to_string(),
-                    item_id: item.id.clone(),
-                    label: item.label.clone(),
-                    status: SysItemStatus::Updated,
-                    detail: desired.destination.display().to_string(),
-                    updated_at: self.context.captured_unix_time.to_string(),
-                    managed: true,
-                    profile_enabled: false,
-                    receipt: Some(SystemReceipt::ManagedFile(ManagedFileReceipt {
-                        backup,
-                        ..desired_receipt
-                    })),
-                };
-                let outcome_receipt = desired_entry.receipt.clone();
-                Ok(Some(PreparedSysTransaction {
-                    action_ir: ActionIrV1::new(
-                        format!("sys:{}:{action_identity}", self.context.captured_unix_time),
-                        vec![action],
-                    ),
-                    receipt: SysReceiptTransitionV1 {
-                        previous: previous_entry.cloned().map(Box::new),
-                        desired: Some(Box::new(desired_entry)),
-                    },
-                    desired_content: Some(desired.content),
-                    outcome: ResourceOutcome {
-                        changed: true,
-                        effects: if creates_backup {
-                            vec![
-                                LifecycleEffect::BackupCreated,
-                                LifecycleEffect::ResourceWritten,
-                            ]
-                        } else {
-                            vec![LifecycleEffect::ResourceWritten]
-                        },
-                        detail: desired.destination.display().to_string(),
-                        receipt: outcome_receipt,
-                        restart_hint: desired.restart_hint,
-                    },
-                }))
-            }
+            SysDriverKind::ManagedFile => bail!(REMOVED_FILE_DRIVER),
             SysDriverKind::SplitDns => {
                 let mut desired =
                     split_dns_receipt(&self.split_dns_item_request(os_id, item, false)?)?;
@@ -258,7 +68,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                         previous: previous_entry.cloned().map(Box::new),
                         desired: Some(Box::new(desired_entry)),
                     },
-                    desired_content: None,
                     outcome: ResourceOutcome {
                         changed: true,
                         effects: vec![LifecycleEffect::ResourceWritten],
@@ -275,6 +84,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
     pub(super) async fn prepare_sys_removal_transaction(
         &self,
         previous_entry: &SysRunEntry,
+        files: &ReviewedSysFiles,
     ) -> Result<Option<PreparedSysTransaction>> {
         let receipt = previous_entry
             .receipt
@@ -283,32 +93,9 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         let target = format!("sys/{}", previous_entry.item_id);
         let (action, effects, detail) = match receipt {
             SystemReceipt::ManagedFile(receipt) => {
-                let Some((current, mode)) = read_regular_sys_file(
-                    &self.host,
-                    &receipt.destination,
-                    "reading managed Sys removal destination",
-                )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                if hash_content(&current) != receipt.content_hash {
-                    return Err(ResourceConflict::user_modified(format!(
-                        "managed file {} was modified; keeping user content",
-                        receipt.destination.display()
-                    ))
-                    .into());
-                }
+                let (_, mode) = files.regular(&receipt.destination)?;
                 let action = if let Some(backup) = &receipt.backup {
-                    let (backup_bytes, backup_mode) = read_regular_sys_file(
-                        &self.host,
-                        backup,
-                        "reading managed Sys persistent backup",
-                    )
-                    .await?
-                    .with_context(|| {
-                        format!("managed Sys backup {} is missing", backup.display())
-                    })?;
+                    let (backup_hash, backup_mode) = files.regular(backup)?;
                     DeclarativeActionV1::remove_managed_file_with_backup(
                         format!("remove-with-backup:{}", previous_entry.item_id),
                         &target,
@@ -319,7 +106,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                             managed_mode: mode,
                             managed_hash: receipt.content_hash,
                             backup_mode,
-                            backup_hash: hash_content(&backup_bytes),
+                            backup_hash,
                             uses_env: false,
                             requires_admin: receipt.privileged,
                         },
@@ -387,7 +174,6 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                 previous: Some(Box::new(previous_entry.clone())),
                 desired: None,
             },
-            desired_content: None,
             outcome: ResourceOutcome {
                 changed: true,
                 effects,

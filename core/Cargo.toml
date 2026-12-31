@@ -18,13 +18,13 @@ anyhow = { workspace = true }
 flate2 = "1.1.4"
 jsonc-parser = { version = "=0.34.0", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
+same-file = "1.0.6"
 serde_json = "1.0.157"
 schemars = "1.2.2"
 sha2 = "0.11.1"
 hmac = "0.13.0"
 zeroize = "1.8"
 unicode-normalization = "0.1"
-similar = "3.2.1"
 tar = "0.4.44"
 tree-sitter = "=0.27.3"
 tree-sitter-javascript = "=0.25.0"
@@ -40,4 +40,4 @@ uuid = { version = "1.29.2", features = ["v4"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

@@ -198,7 +198,18 @@ impl<'a> View<'a> {
                 }
                 _ => Ok("not configured"),
             },
-            Effective::Disabled => Ok("disabled"),
+            Effective::Disabled => {
+                let (legacy, disabled) = self.project(command)?;
+                Ok(if disabled || legacy.is_some() {
+                    if self.user(command)?.is_some_and(|r| !r.enabled) {
+                        "disabled by project and user"
+                    } else {
+                        "disabled by project"
+                    }
+                } else {
+                    "disabled by user"
+                })
+            }
             Effective::Enabled => match self.user(command)?.map(|rule| &rule.mapping) {
                 Some(ProxyMapping::Bound {
                     source: crate::config::ProxySource::Project,

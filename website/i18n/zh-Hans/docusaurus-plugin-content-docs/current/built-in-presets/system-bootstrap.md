@@ -24,7 +24,6 @@ sidebar_position: 8
 在 macOS、Ubuntu 或 Windows 上，可以先预览再安装默认的 `recommended` 组合（也可改为传入单个项目 ID）：
 
 ```bash
-shine sys bootstrap --preset recommended --dry-run
 shine sys bootstrap --preset recommended
 ```
 
@@ -33,13 +32,14 @@ shine sys bootstrap --preset recommended
 
 ## 安装后说明与停用方式 {#post-install-notes}
 
-- **macOS 上的 Homebrew** — 如果已经安装，可运行 `shine sys bootstrap homebrew` 启用集成。
+- **macOS 上的 Homebrew** — 如果已启用集成，请按 [RC.2 迁移步骤](../guides/upgrading.md#macos-zsh-login)操作。
+  首次启用集成时，运行 `shine sys bootstrap homebrew`。
   打开新的 Zsh 登录 Shell，运行 `brew --prefix` 检查安装路径。可保留 `~/.zprofile` 中已有的
   `brew shellenv` 命令。若 `HOMEBREW_PREFIX` 已有值，Shine 会跳过初始化。
   单独启动的非登录交互式 Zsh 也会通过 `~/.zshrc` 在需要时初始化 Homebrew。
 - **Atuin（macOS、Ubuntu、Windows）：** 安装后打开新终端，运行 `atuin import auto` 导入已有历史记录；需要跨设备同步历史时，再运行 `atuin register` 或 `atuin login`。
 - **ZeroTier（macOS、Windows）：** 安装后请手动打开 ZeroTier 并加入网络。
-- **停用或卸载：** `shine sys uninstall` 仅适用于受管系统设置（如 `split-dns`），不能卸载 bootstrap 安装的软件。如需关闭某个工具由 Shine 管理的 Shell 集成，请运行 `shine sys profile disable <item>`；卸载软件本体请使用系统包管理器（`brew`、`apt`、`pacman` 或 `winget`）。
+- `shine sys disable <item>` 停用集成或撤销受管设置。卸载软件本体请使用对应的包管理器。
 
 ## Arch Linux 准备工作 {#arch-linux-preparation}
 
@@ -52,7 +52,6 @@ shine sys bootstrap --preset recommended
 ```bash
 sudo pacman -Syu
 
-shine sys bootstrap --preset minimal --dry-run
 shine sys bootstrap --preset minimal
 ```
 

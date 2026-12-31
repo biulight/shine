@@ -38,7 +38,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/launcher.rs` | `LinkSpec` with an explicit launcher format, shared resource preparation, exact comparison, Host installation and ownership probes |
 | `core/src/runtime/launcher/templates.rs` | Pure Unix/PowerShell/CMD launcher byte generation, quoting and legacy/current format reconstruction |
 | `core/src/runtime/launcher/tests.rs` | Launcher consumer regressions against production Host APIs and prepared transaction resources; no parallel test-only filesystem implementation |
-| `core/src/runtime/privileged_files.rs` | Shared App/Sys privileged byte install/remove primitives, holding the admin lock through comparison, backup, mutation and failure restoration; callers retain approval, dry-run, force and non-privileged routing |
+| `core/src/runtime/privileged_files.rs` | App privileged byte install/remove primitives, holding the admin lock through comparison, backup, mutation and failure restoration; callers retain approval, dry-run, force and non-privileged routing |
 | `core/src/runtime/operation_lock.rs` | Persistent OS file locks and configuration-scoped App/Shell/Sys lifecycle serialization |
 | `core/src/runtime/tests/` | Test-only runtime harness and regressions spanning domain modules; `lifecycle_concurrency.rs` covers receipt preservation and approval revalidation under contention |
 | `core/src/runtime/tests/privileged_contracts.rs` | Shared App/Sys consumer regression probe delegates IO to InMemoryHost and checks guard lifetime across backup restoration, failure and cancellation |
@@ -74,7 +74,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/shell_action_executor/{apply,commit,journal_io,receipts}.rs` | Paired Action/payload preparation and application, receipt-gated commit and durable journal IO; `apply/prepare.rs` revalidates each resource before journal publication |
 | `core/src/runtime/shell_action_executor/commit/tests.rs` | Mixed-resource commit preflight/cleanup, retry, marker eligibility and foreign-domain journal boundary regressions |
 | `core/src/runtime/shell_action_executor/{recovery_plan,reviewed,recovery_apply}.rs` | Recovery orchestration, locked resource observations and preflight. `recovery_plan/` assesses each resource and `recovery_apply/resources.rs` checks each decision during rollback |
-| `core/src/runtime/sys_action_executor.rs` | Phase 4 managed Sys file, split-DNS, and explicit profile-sentinel actions; Sys receipt transition journal, exact rollback cleanup, and explicit recovery Plan/apply |
+| `core/src/runtime/sys_action_executor.rs` | Legacy file removal and recovery, split-DNS, and explicit profile-sentinel actions; Sys receipt transition journal, exact rollback cleanup, and explicit recovery Plan/apply |
 | `core/src/runtime/sys_action_executor/{action,resources,file_ops,split_dns,profile,observations,journal_io}.rs` | Borrowed Sys-only action view, resource dispatch, reviewed file moves and removals shared by recovery permissions and execution, per-file profile rollback, captured observations and durable journal IO |
 | `core/src/runtime/trust.rs` | Derivation of App/Shell/Sys external-code requirements from immutable logical code inputs, resolved defaults, and declared permissions |
 | `cli/src/trust.rs`, `cli/src/commands/trust.rs` | Owner-only trust-store persistence plus target-local and current-Preset batch `shine trust` workflows |
@@ -104,7 +104,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/shell/delivery.rs` | Pure captured-input source layout and desired delivery shared by inspection, planning, launcher preparation and receipt construction |
 | `core/src/runtime/shell/lifecycle.rs`, `shell/lifecycle/{deploy,remove,report}.rs` | Typed Shell deployment/removal phases and pure lifecycle reporting; preparation retains legacy effects |
 | `core/src/action/shell_receipt.rs` | Typed launcher formats and binding checks shared by manifest reconstruction, Action IR and recovery. `ShellManifest::encode` in `runtime/shell.rs` selects the on-disk schema. |
-| `core/src/runtime/sys.rs` | Managed Sys models, receipt assessment, lifecycle-owned managed-file/split-DNS primitives and run-manifest persistence/schema normalization; roundtrip tests use the approved planner facade |
+| `core/src/runtime/sys.rs` | Managed Sys models, receipt assessment, legacy file removal and split-DNS primitives and run-manifest persistence/schema normalization; roundtrip tests use the approved planner facade |
 | `core/src/runtime/sys/inspect.rs` | Observation-only managed receipt inspection and pure desired-versus-receipt details; installed-only inventory filtering belongs to FrontendService, with no detection probes |
 | `core/src/runtime/sys/{lifecycle,transaction}.rs`, `sys/lifecycle/` | Current-item/receipt-only selection, preflight, resource execution, result persistence and fresh transaction preparation; approved facade retains the lifecycle lock |
 | `core/src/runtime/sys_bootstrap.rs` | Sys v2 batch/item orchestration, preflight, post-detection, profile reconciliation and persistence |
@@ -113,7 +113,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `core/src/runtime/sys_bootstrap/{detection,execution}.rs` | Captured-context presence probes and bounded installer execution/result classification respectively |
 | `core/src/runtime/sys_dpkg.rs` | Shared observation-only dpkg status interpretation for bootstrap planning and detection |
 | `core/src/runtime/sys_profile/` | Sys profile facade, composition and phase-sentinel/BOM handling in `compose.rs` and `blocks.rs` |
-| `core/src/runtime/sys_profile/{files,reconcile,three_way,owner}.rs` | Profile observations and EOL normalization, ordered writes, in-memory three-way merge and account-wide profile ownership respectively |
+| `core/src/runtime/sys_profile/{files,reconcile,owner,detach,migration,inspection}.rs` | Phase publication, preimages, account ownership, removal, schema conversion and private diff projection |
 | `core/src/runtime/validation.rs` | Stable V1 diagnostics/report facade and ordered all-platform validation orchestration |
 | `core/src/runtime/validation/{source,permissions,destinations,sys}.rs` | Observation-only scope capture; target-local permission diagnostics; portable destination paths; snapshot-only Sys references and metadata |
 | `core/src/runtime/metadata_diagnostic.rs` | Typed metadata error origins mapped to stable validation codes; message prose is not a classifier |
@@ -179,7 +179,8 @@ Update this file when modules move, split, merge, or take on a different respons
 | `app recover` | `cli/src/apps/recovery.rs` → Core explicit recovery Plan/apply |
 | `shell recover` | `cli/src/shells/recovery.rs` → Core explicit Shell transaction recovery Plan/apply |
 | `sys recover` | `cli/src/sys/recovery.rs` → Core explicit managed Sys recovery Plan/apply |
-| `sys list/bootstrap/profile/...` | `cli/src/sys/` |
+| `cli/src/sys/inspection.rs` | Shared live Sys observations and safe differences for list, info, update and refresh |
+| `sys list/info/bootstrap/enable/disable/refresh/detach` | `cli/src/sys/` |
 | `theme sync` | `cli/src/theme/` |
 | `clear serve` | `cli/src/legacy_serve.rs`; config-independent retired user-service cleanup |
 | `state check`, hidden `__maintenance-worker` | `cli/src/maintenance/` handles advisory scheduling, scoped cache and detached probes. Only explicit checks call `RecoveryChecks::inspect` for the selected runtime. |
@@ -190,7 +191,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `preset pull`, `update --pull`, `upgrade --pull` | `cli/src/git_pull.rs` plus top-level routing |
 | `init` | `cli/src/init.rs` |
 | `self install/upgrade/uninstall` | `cli/src/self_install.rs` facade → `self_install/{binary,program,release,receipt,uninstall}.rs`, `cli/src/update_check/` |
-| `update [TARGET]`, `upgrade [TARGET]` | `self_install/{update,config_upgrade}.rs`; untargeted upgrade retains Shell/App/managed Sys batch review |
+| `update [TARGET]`, `upgrade [TARGET]` | `self_install/{update,config_upgrade}.rs`; untargeted review includes Shell, App, managed Sys and attached Sys startup |
 | `state migrate` | `cli/src/state.rs` plans and publishes the batch. `cli/src/env/proxy/migration.rs` reviews historical settings and verifies selected project disable conversions. |
 | `ssh ...` | `cli/src/ssh/mod.rs` |
 | `local download/upload/status` | `cli/src/ssh/remote_client.rs` |
@@ -237,15 +238,15 @@ execution primitives and transforms live in `core/src/install/`.
 
 | Path | Responsibility |
 |---|---|
-| `cli/src/sys/commands.rs` | Sys list/info/status rendering, exact bootstrap selection, and approved Core bootstrap Plan adapter |
+| `cli/src/sys/commands.rs` | Sys list/info rendering, exact bootstrap selection, and approved Core bootstrap Plan adapter |
 | `cli/src/sys/detect.rs` | OS and Linux distribution detection |
 | `cli/src/sys/managed.rs` | Managed-resource apply/update/remove/upgrade and structured result adapters |
 | `cli/src/sys/model.rs` | Compatibility re-exports of Core Sys models |
-| `cli/src/sys/run_manifest.rs` | Compatibility re-export of Core-owned Sys manifest and receipt state |
 | `cli/src/sys/selection.rs` | Selected-item terminal formatting only |
 | `cli/src/sys/execution.rs` | Bootstrap reporting and proxy environment |
 | `cli/src/sys/render.rs` | System command presentation helpers |
-| `cli/src/sys/profile_commands.rs` | Core independent init and profile enable/disable adapters and rendering |
+| `cli/src/sys/profile_commands.rs` | Individual Shell integration enable/disable and rendering |
+| `cli/src/sys/refresh.rs` | Item routing, live checks, protected diff output, refresh, detach and migration review |
 | `cli/src/sys/recovery.rs` | Core explicit managed Sys operation recovery Plan/apply adapter |
 
 ## Configuration, presets, and runtime state

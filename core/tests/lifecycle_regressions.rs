@@ -570,7 +570,6 @@ install = { kind = 'script', path = 'install.sh' }
             os_id: "ubuntu".into(),
             item_ids: vec!["demo".into()],
             sys_shell: "bash".into(),
-            force_profile: false,
             input_versions: Default::default(),
         };
         let plan = runtime.plan_sys_bootstrap(request.clone()).await.unwrap();

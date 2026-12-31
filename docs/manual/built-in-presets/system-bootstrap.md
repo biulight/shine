@@ -26,7 +26,6 @@ The built-in `shine sys bootstrap` presets use the installation method specified
 On macOS, Ubuntu, or Windows, preview and install the default `recommended` profile (or pass individual item IDs):
 
 ```bash
-shine sys bootstrap --preset recommended --dry-run
 shine sys bootstrap --preset recommended
 ```
 
@@ -35,14 +34,14 @@ shine sys bootstrap --preset recommended
 
 ## Post-install notes & disabling items {#post-install-notes}
 
-- **Homebrew on macOS** — To enable integration for an existing installation, run
-  `shine sys bootstrap homebrew`. Open a new Zsh login shell and check `brew --prefix`.
+- **Homebrew on macOS** — If already enabled, follow the [RC.2 migration steps](../guides/upgrading.md#macos-zsh-login). To enable it for the first time, run `shine sys bootstrap homebrew`.
+  Open a new Zsh login shell and check `brew --prefix`.
   You can keep your existing `brew shellenv` line in `~/.zprofile`. Shine only initializes
   Homebrew when `HOMEBREW_PREFIX` is empty or unset. Standalone interactive Zsh sessions
   get the same fallback through `~/.zshrc`.
 - **Atuin (macOS, Ubuntu, Windows):** open a new shell after installation and run `atuin import auto` to import existing shell history. Run `atuin register` or `atuin login` if you want cross-device history synchronization.
 - **ZeroTier (macOS, Windows):** open ZeroTier after installation and join your network.
-- **Undo or disable:** `shine sys uninstall` applies only to managed OS settings (such as `split-dns`), not bootstrap tools. To turn off a tool's Shine-managed shell integration, run `shine sys profile disable <item>`; remove the software itself with your OS package manager (`brew`, `apt`, `pacman`, or `winget`).
+- `shine sys disable <item>` turns off integration or removes a managed setting. Remove the software itself with its package manager.
 
 ## Arch Linux preparation {#arch-linux-preparation}
 
@@ -55,7 +54,6 @@ Before installation, review Arch's update instructions and complete a full syste
 ```bash
 sudo pacman -Syu
 
-shine sys bootstrap --preset minimal --dry-run
 shine sys bootstrap --preset minimal
 ```
 

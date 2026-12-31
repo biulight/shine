@@ -477,7 +477,11 @@ fn external_profile_base<H>(runtime: &CoreRuntime<H>, os_id: &str) -> bool {
     let ext = if os_id == "windows" { "ps1" } else { "sh" };
     ["pre", "post"].into_iter().any(|phase| {
         let logical = format!("sys/{os_id}/profile/base.{phase}.{ext}");
-        runtime.presets().get(&logical).is_some() && is_external(runtime, &logical)
+        runtime
+            .presets()
+            .get(&logical)
+            .is_some_and(crate::runtime::sys_profile::has_code)
+            && is_external(runtime, &logical)
     })
 }
 

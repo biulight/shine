@@ -2,8 +2,9 @@ use super::*;
 
 fn request() -> SysInitPlanRequest {
     SysInitPlanRequest {
+        attached_only: false,
+        migrate: false,
         os_id: "ubuntu".into(),
-        force_profile: false,
     }
 }
 fn snapshot(kind: PresetSourceKind, pre: Option<&str>, post: Option<&str>) -> PresetSnapshot {
@@ -76,9 +77,13 @@ async fn sys_init_no_items_preserves_code_and_is_idempotent_without_receipts_or_
         .context()
         .home_dir
         .join(".shine/profile/ubuntu-sys.pre.sh");
-    assert_eq!(
-        runtime.host().read(&active).await.unwrap(),
-        b"export PRE=1\nhello() { echo hi; }\n"
+    assert!(
+        runtime
+            .host()
+            .read(&active)
+            .await
+            .unwrap()
+            .ends_with(b"export PRE=1\nhello() { echo hi; }\n")
     );
     let since = runtime.host().operations().len();
     assert_eq!(
@@ -134,6 +139,22 @@ async fn sys_init_external_base_requires_its_own_scoped_grant_even_without_items
 }
 
 #[tokio::test]
+async fn sys_refresh_ignores_comment_only_external_templates() {
+    let rt = runtime(snapshot(
+        PresetSourceKind::External,
+        Some("  # pre\r\n"),
+        Some("\u{feff}# post\n "),
+    ));
+    let plan = rt.plan_sys_init(request()).await.unwrap();
+    assert!(plan.is_ready() && plan.permissions.required.is_empty());
+    assert!(
+        plan.steps
+            .iter()
+            .all(|step| step.action == PlanActionV1::None)
+    );
+}
+
+#[tokio::test]
 async fn sys_init_missing_base_is_empty_and_needs_no_external_base_grant() {
     let runtime = runtime(snapshot(PresetSourceKind::External, None, None));
     assert!(
@@ -146,19 +167,19 @@ async fn sys_init_missing_base_is_empty_and_needs_no_external_base_grant() {
     );
     assert!(runtime.plan_sys_init(request()).await.unwrap().is_ready());
     apply(&runtime).await;
-    assert_eq!(
-        runtime
-            .host()
-            .read(
-                &runtime
-                    .context()
-                    .home_dir
-                    .join(".shine/profile/ubuntu-sys.pre.sh")
-            )
-            .await
-            .unwrap(),
-        b""
-    );
+    for file in [
+        ".bashrc",
+        ".shine/profile/ubuntu-sys.pre.sh",
+        ".shine/profile/ubuntu-sys.owner.json",
+    ] {
+        assert!(
+            runtime
+                .host()
+                .metadata(&runtime.context().home_dir.join(file))
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -167,9 +188,6 @@ async fn sys_init_rejects_changes_to_every_profile_input_and_manifest_before_wri
         ".bashrc",
         ".zshrc",
         ".shine/profile/ubuntu-sys.pre.sh",
-        ".shine/profile/ubuntu-sys.post.base.sh",
-        ".shine/profile/ubuntu-sys.pre.new.sh",
-        ".shine/profile/ubuntu-sys.post.merge.sh",
         ".shine/sys-manifest.toml",
     ] {
         let runtime = runtime(snapshot(
@@ -216,54 +234,44 @@ async fn sys_init_rejects_unsupported_shell_and_corrupt_recovery() {
 }
 
 #[tokio::test]
-async fn sys_init_conflict_preserves_active_and_reports_partial_publication() {
-    let runtime = runtime(snapshot(
+async fn refresh_changes_only_generated_files_and_ignores_legacy_material() {
+    let rt = runtime(snapshot(
         PresetSourceKind::Embedded,
-        Some("new\n"),
-        Some("post\n"),
+        Some("echo ok\n"),
+        Some("# description only\n"),
     ));
-    let dir = runtime.context().home_dir.join(".shine/profile");
-    runtime
-        .host()
-        .put_file_with_mode(dir.join("ubuntu-sys.pre.sh"), b"user\n".to_vec(), 0o100600);
-    runtime
-        .host()
-        .put_file(dir.join("ubuntu-sys.pre.base.sh"), b"old\n".to_vec());
-    let outcome = apply(&runtime).await;
-    assert_eq!(outcome.status, crate::runtime::SysItemStatus::NeedsAction);
+    apply(&rt).await;
+    let dir = rt.context().home_dir.join(".shine/profile");
+    let path = dir.join("ubuntu-sys.pre.sh");
+    let current = rt.host().read(&path).await.unwrap();
+    let crlf = String::from_utf8(current.clone())
+        .unwrap()
+        .replace('\n', "\r\n");
+    rt.host()
+        .put_file_with_mode(&path, crlf.as_bytes().to_vec(), 0o100600);
     assert_eq!(
-        runtime
-            .host()
-            .read(&dir.join("ubuntu-sys.pre.sh"))
-            .await
-            .unwrap(),
-        b"user\n"
+        apply(&rt).await.status,
+        crate::runtime::SysItemStatus::Skipped
     );
-    assert_eq!(
-        runtime
-            .host()
-            .read(&dir.join("ubuntu-sys.post.sh"))
-            .await
-            .unwrap(),
-        b"post\n"
-    );
-    for suffix in ["new", "merge"] {
+    assert_eq!(rt.host().read(&path).await.unwrap(), crlf.as_bytes());
+    for suffix in ["base", "new", "merge"] {
+        let material = dir.join(format!("ubuntu-sys.pre.{suffix}.sh"));
+        rt.host().put_file(&material, b"retained".to_vec());
+        rt.host()
+            .put_file_with_mode(&path, b"edited".to_vec(), 0o100600);
+        apply(&rt).await;
+        assert_eq!(rt.host().read(&path).await.unwrap(), current);
+        assert_eq!(rt.host().read(&material).await.unwrap(), b"retained");
         assert_eq!(
-            runtime
-                .host()
-                .metadata(&dir.join(format!("ubuntu-sys.pre.{suffix}.sh")))
-                .await
-                .unwrap()
-                .unix_mode,
+            rt.host().metadata(&path).await.unwrap().unix_mode,
             Some(0o100600)
         );
     }
     assert!(
-        runtime
-            .host()
-            .metadata(&dir.join("ubuntu-sys.pre.new.sh"))
+        rt.host()
+            .metadata(&dir.join("ubuntu-sys.post.sh"))
             .await
-            .is_ok()
+            .is_err()
     );
 }
 
@@ -491,15 +499,16 @@ async fn sys_init_supported_platforms_preserve_native_profile_paths() {
                 .file(format!("sys/{os}/shine.toml"), b"version = 2\n".to_vec())
                 .file(
                     format!("sys/{os}/profile/base.pre.{ext}"),
-                    b"# initialization\n".to_vec(),
+                    b"echo ready\n".to_vec(),
                 )
                 .build(),
         );
         runtime.context_mut_for_test().platform = platform;
         runtime.context_mut_for_test().shell = shell;
         let req = SysInitPlanRequest {
+            attached_only: false,
+            migrate: false,
             os_id: os.into(),
-            force_profile: false,
         };
         if platform == RuntimePlatform::Windows {
             for path in &paths {
@@ -546,8 +555,9 @@ async fn sys_init_pending_journal_review_does_not_request_profile_code_consent()
     runtime.context_mut_for_test().platform = RuntimePlatform::Macos;
     runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
     let req = SysInitPlanRequest {
+        attached_only: false,
+        migrate: false,
         os_id: "macos".into(),
-        force_profile: false,
     };
     let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
     assert!(!plan.is_ready());
@@ -606,8 +616,9 @@ fragment = 'profile/tool.sh'
         .unwrap();
     assert_eq!(requirements.requirements.len(), 1);
     let req = SysInitPlanRequest {
+        attached_only: false,
+        migrate: false,
         os_id: "arch".into(),
-        force_profile: false,
     };
     assert!(!runtime.plan_sys_init(req.clone()).await.unwrap().is_ready());
     let mut trusted = FrontendService::new(runtime).into_trusted();
@@ -650,9 +661,7 @@ async fn sys_init_reports_other_shell_loader_removal_as_an_update() {
 async fn sys_init_interrupted_publication_retries_without_software_or_recovery_state() {
     for fail_path in [
         ".shine/profile/ubuntu-sys.pre.sh",
-        ".shine/profile/ubuntu-sys.pre.base.sh",
         ".shine/profile/ubuntu-sys.post.sh",
-        ".shine/profile/ubuntu-sys.post.base.sh",
         ".bashrc",
     ] {
         let runtime = runtime(snapshot(
@@ -679,7 +688,14 @@ async fn sys_init_interrupted_publication_retries_without_software_or_recovery_s
                 .context()
                 .home_dir
                 .join(format!(".shine/profile/ubuntu-sys.{phase}.sh"));
-            assert_eq!(runtime.host().read(&path).await.unwrap(), expected);
+            assert!(
+                runtime
+                    .host()
+                    .read(&path)
+                    .await
+                    .unwrap()
+                    .ends_with(expected)
+            );
         }
         for file in [
             "sys-manifest.toml",
@@ -698,81 +714,6 @@ async fn sys_init_interrupted_publication_retries_without_software_or_recovery_s
             crate::runtime::SysItemStatus::Skipped
         );
     }
-}
-
-#[tokio::test]
-async fn sys_init_clean_merge_force_backup_and_crlf_preserve_user_configuration() {
-    let runtime = runtime(snapshot(
-        PresetSourceKind::Embedded,
-        Some("new\nkeep\n"),
-        None,
-    ));
-    let dir = runtime.context().home_dir.join(".shine/profile");
-    let active = dir.join("ubuntu-sys.pre.sh");
-    runtime
-        .host()
-        .put_file_with_mode(&active, b"old\r\nkeep\r\nuser\r\n".to_vec(), 0o100600);
-    runtime
-        .host()
-        .put_file(dir.join("ubuntu-sys.pre.base.sh"), b"old\nkeep\n".to_vec());
-    apply(&runtime).await;
-    assert_eq!(
-        runtime.host().read(&active).await.unwrap(),
-        b"new\nkeep\nuser\n"
-    );
-    assert_eq!(
-        runtime.host().metadata(&active).await.unwrap().unix_mode,
-        Some(0o100600)
-    );
-    let forced = SysInitPlanRequest {
-        force_profile: true,
-        ..request()
-    };
-    let plan = runtime.plan_sys_init(forced.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let outcome = runtime
-        .init_sys_profile_approved(forced, &approval)
-        .await
-        .unwrap();
-    assert_eq!(runtime.host().read(&active).await.unwrap(), b"new\nkeep\n");
-    let backups = runtime
-        .host()
-        .read_dir(&dir)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|p| p.to_string_lossy().contains(".bak."))
-        .collect::<Vec<_>>();
-    assert_eq!(backups.len(), 1);
-    assert!(
-        outcome.detail.contains(&backups[0].display().to_string()),
-        "{}",
-        outcome.detail
-    );
-    assert_eq!(
-        runtime
-            .host()
-            .metadata(&backups[0])
-            .await
-            .unwrap()
-            .unix_mode,
-        Some(0o100600)
-    );
-    assert_eq!(
-        runtime.host().read(&backups[0]).await.unwrap(),
-        b"new\nkeep\nuser\n"
-    );
-    runtime
-        .host()
-        .put_file_with_mode(&active, b"new\r\nkeep\r\n".to_vec(), 0o100600);
-    assert_eq!(
-        apply(&runtime).await.status,
-        crate::runtime::SysItemStatus::Skipped
-    );
-    assert_eq!(
-        runtime.host().read(&active).await.unwrap(),
-        b"new\r\nkeep\r\n"
-    );
 }
 
 #[tokio::test]
@@ -821,11 +762,7 @@ fragment = 'profile/tool.sh'
         runtime.context().shine_dir.join("sys-manifest.toml"),
         enabled_tool_manifest("ubuntu", ""),
     );
-    let approval = approve_init(&runtime).await;
-    let error = runtime
-        .init_sys_profile_approved(request(), &approval)
-        .await
-        .unwrap_err();
+    let error = runtime.plan_sys_init(request()).await.unwrap_err();
     assert!(format!("{error:#}").contains("not UTF-8"));
     assert!(
         !runtime
@@ -868,7 +805,6 @@ path = '$HOME/tool/bin'
         os_id: "ubuntu".into(),
         item_ids: vec!["tool".into()],
         sys_shell: "bash".into(),
-        force_profile: false,
         input_versions: PlanningInputVersions::default(),
     };
     let plan = runtime.plan_sys_bootstrap(req.clone()).await.unwrap();
@@ -891,170 +827,32 @@ path = '$HOME/tool/bin'
 }
 
 #[tokio::test]
-async fn sys_init_conflict_artifacts_do_not_follow_links_or_change_target_permissions() {
-    let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("new\n"), None));
-    let dir = runtime.context().home_dir.join(".shine/profile");
-    runtime.host().put_file_with_mode(
-        dir.join("ubuntu-sys.pre.sh"),
-        b"private user edit\n".to_vec(),
-        0o100600,
-    );
-    runtime
-        .host()
-        .put_file(dir.join("ubuntu-sys.pre.base.sh"), b"old\n".to_vec());
-    let victim = runtime.context().home_dir.join("unrelated");
-    runtime
-        .host()
-        .put_file_with_mode(&victim, b"unrelated\n".to_vec(), 0o100640);
-    runtime
-        .host()
-        .symlink(&victim, &dir.join("ubuntu-sys.pre.new.sh"))
-        .await
-        .unwrap();
-    let approval = approve_init(&runtime).await;
-    let error = runtime
-        .init_sys_profile_approved(request(), &approval)
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("not a regular file"));
-    assert_eq!(runtime.host().read(&victim).await.unwrap(), b"unrelated\n");
-    assert_eq!(
-        runtime.host().metadata(&victim).await.unwrap().unix_mode,
-        Some(0o100640)
-    );
-}
-
-#[tokio::test]
-async fn sys_init_force_rejects_symlink_even_when_content_is_eol_equivalent() {
-    for link_name in ["ubuntu-sys.pre.sh", "ubuntu-sys.pre.base.sh"] {
-        let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("same\n"), None));
-        let dir = runtime.context().home_dir.join(".shine/profile");
-        let original = runtime.context().home_dir.join("private-original");
-        runtime
-            .host()
-            .put_file_with_mode(&original, b"same\r\n".to_vec(), 0o100600);
-        runtime.host().put_file(
-            dir.join("ubuntu-sys.pre.sh"),
-            b"different user content\n".to_vec(),
-        );
-        let req = SysInitPlanRequest {
-            force_profile: true,
-            ..request()
-        };
-        let plan = runtime.plan_sys_init(req.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        if link_name.ends_with("pre.sh") {
-            runtime
-                .host()
-                .remove_file(&dir.join(link_name))
-                .await
-                .unwrap();
-        }
-        runtime
-            .host()
-            .symlink(&original, &dir.join(link_name))
-            .await
-            .unwrap();
-        let since = runtime.host().operations().len();
-        let error = runtime.plan_sys_init(req.clone()).await.unwrap_err();
-        assert!(
-            runtime
-                .init_sys_profile_approved(req, &approval)
-                .await
-                .is_err()
-        );
-        assert!(format!("{error:#}").contains("not a regular file"));
-        assert!(
-            !runtime.host().operations()[since..]
-                .iter()
-                .any(|op| matches!(op, HostOperation::Write(_)))
-        );
-        assert_eq!(runtime.host().read(&original).await.unwrap(), b"same\r\n");
-        assert_eq!(
-            runtime
-                .host()
-                .metadata(&dir.join(link_name))
-                .await
-                .unwrap()
-                .kind,
-            FileKind::Symlink
-        );
-    }
-}
-
-#[tokio::test]
-async fn sys_init_repeated_conflicts_replace_artifacts_and_keep_active_private() {
-    let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("new\n"), None));
-    let dir = runtime.context().home_dir.join(".shine/profile");
-    let active = dir.join("ubuntu-sys.pre.sh");
-    runtime
-        .host()
-        .put_file_with_mode(&active, b"user\n".to_vec(), 0o100600);
-    runtime
-        .host()
-        .put_file(dir.join("ubuntu-sys.pre.base.sh"), b"old\n".to_vec());
-    assert_eq!(
-        apply(&runtime).await.status,
-        crate::runtime::SysItemStatus::NeedsAction
-    );
-    runtime
-        .host()
-        .put_file_with_mode(&active, b"second user edit\n".to_vec(), 0o100600);
-    assert_eq!(
-        apply(&runtime).await.status,
-        crate::runtime::SysItemStatus::NeedsAction
-    );
-    let merge_path = dir.join("ubuntu-sys.pre.merge.sh");
-    assert!(
-        String::from_utf8(runtime.host().read(&merge_path).await.unwrap())
-            .unwrap()
-            .contains("second user edit")
-    );
-    assert_eq!(
-        runtime
-            .host()
-            .metadata(&merge_path)
-            .await
-            .unwrap()
-            .unix_mode,
-        Some(0o100600)
-    );
-    assert_eq!(
-        runtime.host().read(&active).await.unwrap(),
-        b"second user edit\n"
-    );
-}
-
-#[tokio::test]
-async fn sys_init_reports_stale_artifact_cleanup_once() {
-    let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("base"), None));
-    apply(&runtime).await;
-    let path = runtime
+async fn refresh_rejects_linked_script_without_following_it() {
+    let rt = runtime(snapshot(
+        PresetSourceKind::Embedded,
+        Some("echo ok\n"),
+        None,
+    ));
+    apply(&rt).await;
+    let path = rt
         .context()
         .home_dir
-        .join(".shine/profile/ubuntu-sys.pre.merge.sh");
-    runtime.host().put_file(&path, b"old conflict".to_vec());
-    assert_eq!(
-        apply(&runtime).await.status,
-        crate::runtime::SysItemStatus::Updated
-    );
+        .join(".shine/profile/ubuntu-sys.pre.sh");
+    let target = path.with_extension("private");
+    rt.host().rename(&path, &target).await.unwrap();
+    rt.host().symlink(&target, &path).await.unwrap();
+    let since = rt.host().operations().len();
+    assert!(rt.plan_sys_init(request()).await.is_err());
     assert!(
-        runtime
-            .host()
-            .metadata(&path)
-            .await
-            .unwrap_err()
-            .is_not_found()
-    );
-    assert_eq!(
-        apply(&runtime).await.status,
-        crate::runtime::SysItemStatus::Skipped
+        !rt.host().operations()[since..]
+            .iter()
+            .any(|op| matches!(op,HostOperation::Read(p) if p==&target))
     );
 }
 
 #[tokio::test]
 async fn sys_init_rejects_nonfile_phase_inputs_during_review() {
-    for filename in ["ubuntu-sys.pre.sh", "ubuntu-sys.post.base.sh"] {
+    for filename in ["ubuntu-sys.pre.sh", "ubuntu-sys.post.sh"] {
         let runtime = runtime(snapshot(PresetSourceKind::Embedded, Some("pre"), None));
         let approval = approve_init(&runtime).await;
         let path = runtime
@@ -1112,7 +910,7 @@ async fn shell_completion_keeps_existing_sys_post_last() {
 }
 
 #[tokio::test]
-async fn sys_init_switch_rechecks_previous_journal_and_merges_personal_profile_edits() {
+async fn foreign_refresh_never_replaces_another_owners_personal_edits() {
     let a = runtime(snapshot(
         PresetSourceKind::Embedded,
         Some("export MODE=A\n# shared\n"),
@@ -1137,23 +935,9 @@ async fn sys_init_switch_rechecks_previous_journal_and_merges_personal_profile_e
     let mut personal = a.host().read(&path).await.unwrap();
     personal.extend_from_slice(b"echo mine\n");
     a.host().put_file(&path, personal.clone());
-    let approval = approve_init(&b).await;
+    assert!(!b.plan_sys_init(request()).await.unwrap().is_ready());
     let journal = a.context().shine_dir.join("sys-operation-journal.toml");
     a.host().put_file(&journal, b"pending".to_vec());
-    assert!(
-        b.init_sys_profile_approved(request(), &approval)
-            .await
-            .is_err()
-    );
+    assert!(!b.plan_sys_init(request()).await.unwrap().is_ready());
     assert_eq!(a.host().read(&path).await.unwrap(), personal);
-    a.host().remove_file(&journal).await.unwrap();
-    apply(&b).await;
-    let merged = String::from_utf8(a.host().read(&path).await.unwrap()).unwrap();
-    assert!(
-        merged.contains("MODE=B") && merged.contains("echo mine") && !merged.contains("MODE=A")
-    );
-    assert_eq!(
-        b.recorded_profile_owner_matches("ubuntu").await.unwrap(),
-        Some(true)
-    );
 }

@@ -35,5 +35,10 @@ pub async fn handle_recover_approved(config: &Config, yes: bool) -> Result<()> {
     } else {
         crate::presentation::print_recovery("Sys", report.summary);
     }
+    if report.review_profile_scripts {
+        eprintln!(
+            "Generated shell scripts may still reflect the interrupted change. In the same configuration, review `shine sys refresh --dry-run`. Refresh also updates enabled managed settings. Use `shine sys refresh --skip-admin` to skip administrator changes."
+        );
+    }
     Ok(())
 }

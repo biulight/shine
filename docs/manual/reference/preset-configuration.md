@@ -319,7 +319,7 @@ Each `[[items]]` entry supports:
 | `permissions` | Category `permission_defaults` | Replace the default permission table for this item. |
 | `detect`, `install` | Required for `init` | Detection and installation instructions below; forbidden for `managed`. |
 | `shell` | `[]` | Shell integrations below; forbidden for `managed`. |
-| `driver` | `script` | `init` uses `script`; managed resources use `split-dns` or `managed-file`. |
+| `driver` | `script` | `init` uses `script`; managed resources use `split-dns`. |
 | `config` | Empty table | Driver-specific settings; no settings for `script`. |
 
 ### Detection and installation {#sys-install}
@@ -367,6 +367,9 @@ affect selection. These declarations do not extend the platform's [supported she
 Each integration must choose exactly one of `path`, `env`, `eval`, `source`, `aliases`, or `fragment`.
 Executable integration still needs code authorization.
 
+Before adding `login` to a shared v2 preset, upgrade all readers to 3.0.0-rc.2 or later.
+RC.1 and 2.14.2 reject the entire preset even if the item is disabled.
+
 Use `phase = "login"` with `shells = ["zsh"]` in `sys/macos` for environment setup that
 also applies to non-interactive login shells. Keep prompts and key bindings in `post`.
 A non-login shell skips `~/.zprofile`. If you also declare a `pre` fallback, guard it so
@@ -377,9 +380,8 @@ a login shell that reads both files initializes the tool only once.
 | Driver | Configuration |
 | --- | --- |
 | `split-dns` | Required strings `domain_env` and `servers_env` name Shine variables containing the DNS suffix and server addresses. Both names must be in `required_env`. |
-| `managed-file` | Required `source` is relative to the category; `target` must resolve to an absolute path (`~/` and `$HOME/` are supported). Optional `transforms = []` uses the shared pipeline; optional `restart_hint` displays follow-up instructions. |
 
-Managed items are applied explicitly with `shine sys apply <ITEM>`, not bootstrap profiles.
+Managed items are applied explicitly with `shine sys enable <ITEM>`, not bootstrap profiles.
 For prerequisites, removal, and recovery, see [system settings](../guides/system-init.md#managed-system-items).
 
 ## Capability declarations {#permissions}

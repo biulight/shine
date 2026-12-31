@@ -1,8 +1,8 @@
 //! Opt-in local benchmark: no developer presets, credentials or business code.
 use crate::{config::Config, test_support::env_lock};
 use shine_core::runtime::{
-    BunDependencyMode, ExternalShellMode, LinkRuntime, LinkSpec, RealHost, ShellManifest,
-    ShellManifestEntry, link_executables_with_host,
+    BunDependencyMode, ExternalShellMode, LauncherFormat, LinkRuntime, LinkSpec, RealHost,
+    ShellManifest, ShellManifestEntry, link_executables_with_host,
 };
 use std::{
     ffi::OsString,
@@ -126,7 +126,7 @@ fn live_bun_launch_performance_matrix() {
             for changed in [false, true] {
                 let state = root.join(format!("state-{files}-{env}-{changed}"));
                 std::fs::create_dir_all(state.join("presets/shell/demo")).unwrap();
-                std::fs::write(state.join("config.toml"), "schema_version = 2\nexternal_shell_mode = 'live'\n[env]\nVALUE = 'rendered'\nTOKEN = 'plain-test-token'\n").unwrap();
+                std::fs::write(state.join("config.toml"), "schema_version = 3\nlast_cleared_schema_version = 3\nexternal_shell_mode = 'live'\n[env]\nVALUE = 'rendered'\nTOKEN = 'plain-test-token'\n").unwrap();
                 let source = state.join("presets/shell/demo/run.ts");
                 std::fs::write(&source, "@@VALUE@@\n").unwrap();
                 for i in 0..files {
@@ -139,46 +139,45 @@ fn live_bun_launch_performance_matrix() {
                 unsafe {
                     std::env::set_var("SHINE_CONFIG_DIR", &state);
                 }
-                let entry = ShellManifestEntry {
-                    cache_helpers: Default::default(),
-                    snapshot_digest: None,
-                    launcher_format: Some("live-bun-v2".into()),
-                    launcher_config_dir: Some(state.clone()),
-                    category: "demo".into(),
-                    command: "run".into(),
-                    mode: ExternalShellMode::Live,
-                    source_path: source.clone(),
-                    rendered_path: state.join("rendered/shell/demo/run.ts"),
-                    runtime: "bun".into(),
-                    bun_dependencies: None,
-                    dependency_hash: None,
-                    transforms: vec!["template".into()],
-                    env: if env { vec!["TOKEN".into()] } else { vec![] },
-                    needs_source: false,
-                    content_hash: 0,
-                };
-                ShellManifest {
-                    entries: vec![entry.clone()],
-                    ..ShellManifest::default()
-                }
-                .save(&RealHost, &state)
-                .await
-                .unwrap();
-                let mut spec = LinkSpec {
-                    source: entry.rendered_path.clone(),
-                    link_name: "old".into(),
-                    runtime: LinkRuntime::Bun,
-                    bun_dependencies: BunDependencyMode::Disabled,
-                    env: entry.env.clone(),
-                    render_target: Some("shell/demo/run".into()),
-                    format: shine_core::runtime::LauncherFormat::Legacy,
-                };
-                link_executables_with_host(&RealHost, &state.join("bin"), &[spec.clone()], false)
-                    .await
-                    .unwrap();
-                spec.link_name = "new".into();
-                spec.format = shine_core::runtime::LauncherFormat::LiveBunV2 { config_dir: state.clone() };
-                link_executables_with_host(&RealHost, &state.join("bin"), &[spec], false)
+                let mut manifest = ShellManifest::default();
+                let formats = [
+                    ("old", LauncherFormat::Legacy),
+                    ("new", LauncherFormat::LiveBunV2 { config_dir: state.clone() }),
+                ];
+                let specs = formats.map(|(command, format)| {
+                    let entry = ShellManifestEntry {
+                        cache_helpers: Default::default(),
+                        snapshot_digest: None,
+                        launcher_format: format.name().map(String::from),
+                        launcher_config_dir: format.config_dir().map(PathBuf::from),
+                        category: "demo".into(),
+                        command: command.into(),
+                        mode: ExternalShellMode::Live,
+                        source_path: source.clone(),
+                        rendered_path: state.join("rendered/shell/demo/run.ts"),
+                        runtime: "bun".into(),
+                        bun_dependencies: None,
+                        dependency_hash: None,
+                        transforms: vec!["template".into()],
+                        env: if env { vec!["TOKEN".into()] } else { vec![] },
+                        needs_source: false,
+                        content_hash: 0,
+                    };
+                    let spec = LinkSpec {
+                        source: entry.rendered_path.clone(),
+                        link_name: command.into(),
+                        runtime: LinkRuntime::Bun,
+                        bun_dependencies: BunDependencyMode::Disabled,
+                        env: entry.env.clone(),
+                        render_target: Some(format!("shell/demo/{command}")),
+                        format,
+                    };
+                    manifest.entries.push(entry);
+                    spec
+                });
+                manifest.save(&RealHost, &state).await.unwrap();
+                let launchers = specs.each_ref().map(|spec| state.join("bin").join(&spec.link_name));
+                link_executables_with_host(&RealHost, &state.join("bin"), &specs, false)
                     .await
                     .unwrap();
                 let mut totals = [vec![], vec![]];
@@ -190,11 +189,7 @@ fn live_bun_launch_performance_matrix() {
                                 .unwrap();
                         }
                         let start = Instant::now();
-                        let output = Command::new(state.join("bin").join(if which == 0 {
-                            "old"
-                        } else {
-                            "new"
-                        }))
+                        let output = Command::new(&launchers[which])
                         .stdout(Stdio::null())
                         .stderr(Stdio::piped())
                         .output()
@@ -215,7 +210,7 @@ fn live_bun_launch_performance_matrix() {
                     }
                     let start = Instant::now();
                     runtime
-                        .prepare_live_bun_launch("shell/demo/run")
+                        .prepare_live_bun_launch("shell/demo/new")
                         .await
                         .unwrap();
                     if sample >= 5 {
@@ -246,15 +241,11 @@ fn live_bun_launch_performance_matrix() {
                         "#!/bin/sh\nprintf ready > \"$BENCH_WAIT_FILE\"\n/bin/sleep 0.4\n",
                     )
                     .unwrap();
-                    for which in [0, 1] {
+                    for (which, launcher) in launchers.iter().enumerate() {
                         let mut memory = vec![];
                         for sample in 0..5 {
                             let ready = root.join(format!("ready-{files}-{env}-{which}-{sample}"));
-                            let mut child = Command::new(state.join("bin").join(if which == 0 {
-                                "old"
-                            } else {
-                                "new"
-                            }))
+                            let mut child = Command::new(launcher)
                             .env("BENCH_WAIT_FILE", &ready)
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())

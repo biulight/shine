@@ -55,34 +55,45 @@ fn runtime(snapshot: PresetSnapshot) -> CoreRuntime<InMemoryHost> {
 async fn concurrent_managed_sys_installs_preserve_receipts_and_revalidate_approval() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
-            "sys/test/shine.toml",
+            "sys/ubuntu/shine.toml",
             br#"version = 2
 [[items]]
 id = 'a'
 label = 'A'
 mode = 'managed'
-driver = 'managed-file'
+driver = 'split-dns'
+requires_admin = true
+required_env = ['DOMAIN', 'SERVERS']
+permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
 [items.config]
-source = 'a.txt'
-target = '~/.config/a.txt'
+domain_env = 'DOMAIN'
+servers_env = 'SERVERS'
 [[items]]
 id = 'b'
 label = 'B'
 mode = 'managed'
-driver = 'managed-file'
+driver = 'split-dns'
+requires_admin = true
+required_env = ['DOMAIN', 'SERVERS']
+permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
 [items.config]
-source = 'b.txt'
-target = '~/.config/b.txt'
+domain_env = 'DOMAIN'
+servers_env = 'SERVERS'
 "#
             .to_vec(),
         )
-        .file("sys/test/a.txt", b"a".to_vec())
-        .file("sys/test/b.txt", b"b".to_vec())
+        .file("sys/ubuntu/a.txt", b"a".to_vec())
+        .file("sys/ubuntu/b.txt", b"b".to_vec())
         .build();
-    let runtime = runtime(snapshot);
+    let mut runtime = runtime(snapshot);
+    runtime.context_mut_for_test().env.extend([
+        ("DOMAIN".into(), "corp.test".into()),
+        ("SERVERS".into(), "10.0.0.53".into()),
+    ]);
     let request = |target: &str| SysManagedPlanRequest {
+        skip_admin: false,
         operation: LifecycleOperation::Install,
-        os_id: "test".into(),
+        os_id: "ubuntu".into(),
         target: Some(target.into()),
         input_versions: PlanningInputVersions::default(),
     };
@@ -121,7 +132,9 @@ target = '~/.config/b.txt'
     assert!(
         runtime
             .host()
-            .metadata(&runtime.context().home_dir.join(".config/b.txt"))
+            .metadata(std::path::Path::new(
+                "/etc/systemd/resolved.conf.d/shine-split-dns-b.conf"
+            ))
             .await
             .is_err()
     );

@@ -83,14 +83,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
             }
             Err(error) => {
                 let user_modified = error.downcast_ref::<ResourceConflict>().is_some();
+                let kept = user_modified && request.operation == LifecycleOperation::Upgrade;
                 report.items.push(SysItemOutcome {
                     item_id: item_id.to_string(),
                     label: label.to_string(),
-                    status: SysItemStatus::Failed,
+                    status: if kept {
+                        SysItemStatus::NeedsAction
+                    } else {
+                        SysItemStatus::Failed
+                    },
                     detail: format!("{error:#}"),
                     logs: Vec::new(),
                 });
-                report.summary.failed += 1;
+                if !kept {
+                    report.summary.failed += 1;
+                }
                 report.lifecycle.push(
                     LifecycleOutcomeV1::new(
                         format!("sys/{item_id}"),

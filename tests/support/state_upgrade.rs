@@ -145,6 +145,7 @@ fn upgrade(old: Option<&Path>) {
         assert_eq!(upgrade_tree_state(&f.0), blocked);
     }
     let conflict = current(&["app", "recover", "--yes"], 1);
+    assert!(!conflict.contains("shine state migrate"), "{conflict}");
     assert!(
         conflict.contains("app_recovery_user_modified"),
         "{conflict}"
@@ -182,7 +183,7 @@ fn upgrade(old: Option<&Path>) {
         Some("team")
     );
     let config = table(&user);
-    assert_eq!(config["schema_version"].as_integer(), Some(2));
+    assert_eq!(config["schema_version"].as_integer(), Some(3));
     assert_eq!(config["env"]["KEY"].as_str(), Some("PRIVATE_CANARY"));
     assert_eq!(config["env_proxy"][0]["enabled"].as_bool(), Some(false));
     let complete = upgrade_tree_state(&f.0);
@@ -203,20 +204,28 @@ fn upgrade(old: Option<&Path>) {
             assert_eq!(upgrade_tree_state(&work), inputs);
             text
         };
-        preview(0);
-        // Preserve the old runtime as a unit. Only the disposable copy of the
+        // A schema 3 runtime requires a matching program. The 2.x reader must stop
+        // before changing either the migrated runtime or either workspace.
+        let migrated = upgrade_tree_state(&root);
+        assert!(preview(1).contains("runtime schema 3 is newer"));
+        assert_eq!(upgrade_tree_state(&root), migrated);
+        // Preserve the migrated runtime as a unit. Only the disposable copy of the
         // user settings gets a new binding. Neither launcher is executed.
         let backup = f.0.join("backup");
         fs::rename(&root, &backup).unwrap();
         fs::create_dir(&root).unwrap();
         fs::copy(backup.join("config.toml"), &user).unwrap();
-        install_fixture(&f, &root, &inert_target(&f), "disabled");
+        install_fixture(&f, &root, &inert_target(&f), "disabled by project and user");
         assert_eq!(upgrade_tree_state(&work), inputs);
         assert!(preview(1).contains("Failed to parse global config file"));
         fs::rename(&root, f.0.join("bound")).unwrap();
-        fs::rename(&backup, &root).unwrap();
+        // Restore the fixture's complete pre-migration configuration, not just
+        // the old schema number. No program should touch the schema 3 backup.
+        fs::create_dir(&root).unwrap();
+        fs::write(&user, &before_user).unwrap();
         assert_eq!(upgrade_tree_state(&work), inputs);
         preview(0);
+        assert_eq!(upgrade_tree_state(&backup), migrated);
     }
     assert!(!f.0.join("state").exists());
 }

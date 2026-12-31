@@ -47,6 +47,9 @@ pub(super) async fn print_app_file(
                 colors::yellow("verification required"),
             Some(shine_core::runtime::secret_files::SecretFileState::Manual) =>
                 colors::dim("manual export"),
+            _ if item.status == FileStatus::DestinationConflict => colors::yellow(
+                crate::status::app_destination_conflict(item.assessment_diagnostic)
+            ),
             _ => colored_app_status(item.status),
         }
     );

@@ -435,6 +435,19 @@ impl<H: FileSystemObservationHost> FrontendService<H> {
                 ));
                 continue;
             }
+            if entry.legacy_file().is_some() {
+                let target = format!("sys/{}", entry.item_id);
+                let state = states
+                    .entry((CapabilityKindV1::Sys, target.clone()))
+                    .or_default();
+                state.available = false;
+                state.installed = true;
+                diagnostics.push(FrontendDiagnosticV1::warning(
+                    "sys_managed_file_removed",
+                    Some(target),
+                ));
+                continue;
+            }
             mark_installed(
                 states,
                 diagnostics,
@@ -532,7 +545,7 @@ mod tests {
             .file("shell/tools/tool.sh", b"echo tool\n".to_vec())
             .file(
                 "sys/ubuntu/shine.toml",
-                b"version = 2\n[[items]]\nid = \"managed\"\nlabel = \"Managed\"\nmode = \"managed\"\ndriver = \"managed-file\"\npermissions = { schema_version = 1 }\n[items.config]\nsource = \"managed.txt\"\ntarget = \"~/.config/managed\"\n"
+                b"version = 2\n[[items]]\nid = \"managed\"\nlabel = \"Managed\"\nmode = \"managed\"\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n"
                     .to_vec(),
             )
             .file("sys/ubuntu/managed.txt", b"managed\n".to_vec())

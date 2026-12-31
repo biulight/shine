@@ -8,15 +8,14 @@ pub(super) struct UpdateInputs {
     pub app_rows: Vec<AppRow>,
     pub app_lifecycle: LifecycleResultV1,
     pub app_inspections: Vec<AppFileInspection>,
-    pub destination_conflicts: BTreeMap<String, Vec<std::path::PathBuf>>,
-    pub sys: shine_core::frontend::SysInspection,
+    pub sys: sys::LiveSys,
     pub missing_sources: Vec<(String, String)>,
 }
 pub(super) struct StatusInputs {
     pub shell_rows: Vec<ShellRow>,
     pub app_rows: Vec<AppRow>,
     pub app_inspections: Vec<AppFileInspection>,
-    pub sys: shine_core::frontend::SysInspection,
+    pub sys: sys::LiveSys,
     pub missing_sources: Vec<(String, String)>,
 }
 pub(super) struct InventoryInputs {
@@ -52,6 +51,8 @@ async fn missing_app_sources(service: &ConfiguredFrontend) -> Result<Vec<(String
 }
 
 pub(super) async fn collect_update(
+    config: &Config,
+    diff: bool,
     service: &mut ConfiguredFrontend,
     run_generators: bool,
 ) -> Result<UpdateInputs> {
@@ -63,19 +64,7 @@ pub(super) async fn collect_update(
         .context("loading active App Presets for update")?;
     let (app_rows, app_lifecycle, app_inspections) =
         build_update_app_rows(service, cats, run_generators).await?;
-    let conflicts = app_inspections
-        .iter()
-        .filter(|file| file.status == FileStatus::DestinationConflict);
-    let mut destination_conflicts = BTreeMap::<_, Vec<_>>::new();
-    for file in conflicts {
-        destination_conflicts
-            .entry(file.category.name.clone())
-            .or_default()
-            .push(file.file.source_rel.clone());
-    }
-    let sys = sys::managed_inspection(service)
-        .await
-        .context("checking managed Sys Presets for update")?;
+    let sys = sys::check_updates(config, service.runtime(), diff).await?;
     let missing_sources = missing_app_sources(service).await?;
     Ok(UpdateInputs {
         shell_rows,
@@ -83,7 +72,6 @@ pub(super) async fn collect_update(
         app_rows,
         app_lifecycle,
         app_inspections,
-        destination_conflicts,
         sys,
         missing_sources,
     })
@@ -91,6 +79,8 @@ pub(super) async fn collect_update(
 
 // Status prints Shell attention before loading App/Sys; the facade owns that boundary.
 pub(super) async fn collect_status(
+    config: &Config,
+    diff: bool,
     service: &mut ConfiguredFrontend,
     shell_rows: Vec<ShellRow>,
     run_generators: bool,
@@ -101,9 +91,7 @@ pub(super) async fn collect_status(
         .context("loading active App Presets for status")?;
     let (app_rows, _, app_inspections) =
         build_update_app_rows(service, cats, run_generators).await?;
-    let sys = sys::managed_inspection(service)
-        .await
-        .context("checking managed Sys Presets for status")?;
+    let sys = sys::check_updates(config, service.runtime(), diff).await?;
     let missing_sources = missing_app_sources(service).await?;
     Ok(StatusInputs {
         shell_rows,

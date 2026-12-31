@@ -9,31 +9,16 @@ use super::execution::{
     item_outcome_lines_with_status, presentation_bold, presentation_dim, presentation_symbol,
     presentation_symbol_stderr,
 };
-use super::{SysItemOutcome, SysItemStatus, SysUpdateRow, SysUpgradeReport};
+use super::{SysItemOutcome, SysItemStatus, SysUpgradeReport};
 use shine_core::lifecycle::{LifecycleOperation, LifecycleResultV1};
 use shine_core::runtime::{PlanningInputVersions, SysManagedPlanRequest};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SysAction {
-    Apply,
-    Remove,
-}
+use shine_core::runtime::SysManagedAction as SysAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManagedOutputMode {
     Explicit,
     Upgrade { verbose: bool },
-}
-
-#[derive(Clone, Copy)]
-struct ManagedRunRequest<'a> {
-    config: &'a Config,
-    os_id: &'a str,
-    requested: Option<&'a str>,
-    action: SysAction,
-    dry_run: bool,
-    yes: bool,
-    output_mode: ManagedOutputMode,
 }
 
 impl ManagedOutputMode {
@@ -54,7 +39,7 @@ pub async fn handle_apply_approved(
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let (report, _) = handle_apply_with_result_approved(config, item, dry_run, yes).await?;
+    let (report, _) = run_managed(config, item, SysAction::Apply, dry_run, yes).await?;
     if report.failed > 0 {
         bail!(
             "{} managed system configuration item(s) failed",
@@ -64,267 +49,114 @@ pub async fn handle_apply_approved(
     Ok(())
 }
 
-pub(crate) async fn handle_apply_with_result_approved(
-    config: &Config,
-    item: Option<&str>,
-    dry_run: bool,
-    yes: bool,
-) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    run_managed_with_result(
-        config,
-        item,
-        SysAction::Apply,
-        dry_run,
-        yes,
-        ManagedOutputMode::Explicit,
-        None,
-    )
-    .await
-}
-
 pub async fn handle_uninstall_approved(
     config: &Config,
     item: &str,
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
-    let (report, _) = handle_uninstall_with_result_approved(config, item, dry_run, yes).await?;
+    let (report, _) = run_managed(config, Some(item), SysAction::Remove, dry_run, yes).await?;
     if report.failed > 0 {
         bail!("failed to remove managed system configuration `{item}`");
     }
     Ok(())
 }
 
-pub(crate) async fn handle_uninstall_with_result_approved(
-    config: &Config,
-    item: &str,
-    dry_run: bool,
-    yes: bool,
-) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    run_managed_with_result(
-        config,
-        Some(item),
-        SysAction::Remove,
-        dry_run,
-        yes,
-        ManagedOutputMode::Explicit,
-        None,
-    )
-    .await
-}
-
 pub(crate) async fn handle_upgrade_managed_with_result_prepared(
     config: &Config,
     verbose: bool,
-    prepared: crate::lifecycle_plan::PreparedSysUpgrade,
+    prepared: crate::lifecycle_plan::PreparedSysManaged,
     sep: &mut crate::output::SectionSeparator,
 ) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    let os_id = detect_os_id().await?;
     let mut renderer = TerminalRenderer::stdio_with_separator(sep);
-    let mut interaction = TerminalInteraction;
-    run_managed_for_os_with_prepared_reporter(
-        ManagedRunRequest {
-            config,
-            os_id: &os_id,
-            requested: None,
-            action: SysAction::Apply,
-            dry_run: false,
-            yes: true,
-            output_mode: ManagedOutputMode::Upgrade { verbose },
-        },
-        prepared.into_managed(),
+    run_prepared(
+        config,
+        SysAction::Apply,
+        ManagedOutputMode::Upgrade { verbose },
+        prepared,
         &mut renderer,
-        &mut interaction,
     )
     .await
 }
 
-pub(crate) async fn handle_upgrade_managed_target_with_result_approved(
-    config: &Config,
-    item: Option<&str>,
-    verbose: bool,
-    yes: bool,
-    sep: &mut crate::output::SectionSeparator,
-) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    let mut renderer = TerminalRenderer::stdio_with_separator(sep);
-    let mut interaction = TerminalInteraction;
-    let os_id = detect_os_id().await?;
-    run_managed_for_os_with_reporter(
-        ManagedRunRequest {
-            config,
-            os_id: &os_id,
-            requested: item,
-            action: SysAction::Apply,
-            dry_run: false,
-            yes,
-            output_mode: ManagedOutputMode::Upgrade { verbose },
-        },
-        &mut renderer,
-        &mut interaction,
-    )
-    .await
-}
-
-pub async fn managed_updates(config: &Config) -> Result<Vec<SysUpdateRow>> {
-    let os_id = detect_os_id().await?;
-    let service = crate::core_runtime::frontend_from_config(config).await?;
-    managed_inspection_for_os(&service, &os_id)
-        .await
-        .map(|inspection| inspection.updates)
-}
-
-pub(crate) async fn managed_inspection(
-    service: &crate::core_runtime::ConfiguredFrontend,
-) -> Result<shine_core::frontend::SysInspection> {
-    let os_id = detect_os_id().await?;
-    managed_inspection_for_os(service, &os_id).await
-}
-
-async fn managed_inspection_for_os(
-    service: &crate::core_runtime::ConfiguredFrontend,
-    os_id: &str,
-) -> Result<shine_core::frontend::SysInspection> {
-    service
-        .inspect_sys(os_id)
-        .await
-        .map_err(shine_core::frontend::FrontendServiceError::into_source)
-}
-
-async fn run_managed_with_result(
+async fn run_managed(
     config: &Config,
     requested: Option<&str>,
     action: SysAction,
     dry_run: bool,
     yes: bool,
-    output_mode: ManagedOutputMode,
-    sep: Option<&mut crate::output::SectionSeparator>,
 ) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    let os_id = detect_os_id().await?;
-    run_managed_for_os_with_result_approved(
-        ManagedRunRequest {
-            config,
-            os_id: &os_id,
-            requested,
-            action,
-            dry_run,
-            yes,
-            output_mode,
-        },
-        sep,
-    )
-    .await
-}
-
-async fn run_managed_for_os_with_result_approved(
-    request: ManagedRunRequest<'_>,
-    sep: Option<&mut crate::output::SectionSeparator>,
-) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    if let Some(sep) = sep {
-        let mut renderer = TerminalRenderer::stdio_with_separator(sep);
-        let mut interaction = TerminalInteraction;
-        return run_managed_for_os_with_reporter(request, &mut renderer, &mut interaction).await;
-    }
     let mut renderer = TerminalRenderer::stdio();
-    let mut interaction = TerminalInteraction;
-    run_managed_for_os_with_reporter(request, &mut renderer, &mut interaction).await
-}
-
-async fn run_managed_for_os_with_reporter(
-    request: ManagedRunRequest<'_>,
-    reporter: &mut dyn LifecycleReporter,
-    interaction: &mut TerminalInteraction,
-) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    let ManagedRunRequest {
-        config,
-        os_id,
-        requested,
-        action,
-        dry_run,
-        yes,
-        output_mode,
-    } = request;
-    let operation = match (action, output_mode) {
-        (SysAction::Remove, _) => LifecycleOperation::Uninstall,
-        (SysAction::Apply, ManagedOutputMode::Upgrade { .. }) => LifecycleOperation::Upgrade,
-        (SysAction::Apply, ManagedOutputMode::Explicit) => LifecycleOperation::Install,
+    let os_id = detect_os_id().await?;
+    let operation = match action {
+        SysAction::Remove => LifecycleOperation::Uninstall,
+        SysAction::Apply => LifecycleOperation::Install,
     };
     let plan_request = SysManagedPlanRequest {
+        skip_admin: false,
         operation,
-        os_id: os_id.to_string(),
+        os_id: os_id.clone(),
         target: requested.map(str::to_string),
         input_versions: PlanningInputVersions::default(),
     };
     if !dry_run {
         let plan = crate::lifecycle_plan::LifecyclePlanRequest::sys(plan_request, config);
-        let reviewed = if operation == LifecycleOperation::Upgrade {
-            crate::lifecycle_plan::review_upgrade_plans(
-                config,
-                [plan],
-                yes,
-                matches!(output_mode, ManagedOutputMode::Upgrade { verbose: true }),
-                false,
-            )
+        let reviewed = crate::lifecycle_plan::review_plans(config, [plan], yes)
             .await?
-        } else {
-            crate::lifecycle_plan::review_plans(config, [plan], yes).await?
-        }
-        .into_iter()
-        .next()
-        .expect("one reviewed Sys Plan");
+            .remove(0);
         let prepared = crate::lifecycle_plan::PreparedSysManaged::prepare(config, reviewed).await?;
-        return run_managed_for_os_with_prepared_reporter(request, prepared, reporter, interaction)
-            .await;
+        return run_prepared(
+            config,
+            action,
+            ManagedOutputMode::Explicit,
+            prepared,
+            &mut renderer,
+        )
+        .await;
     }
 
-    let runtime = if operation == LifecycleOperation::Uninstall {
+    let runtime = if crate::lifecycle_plan::legacy_removal(config, &plan_request).await? {
+        crate::core_runtime::sys_records(config).await?
+    } else if operation == LifecycleOperation::Uninstall {
         crate::core_runtime::from_config_for_cleanup(config).await?
     } else {
         crate::core_runtime::from_config(config).await?
     };
     let mut observer = ManagedObserver {
-        reporter,
+        reporter: &mut renderer,
         action,
         dry_run,
         started: false,
-        show_item_progress: output_mode.show_all_outcomes(),
+        show_item_progress: true,
     };
     let core = runtime
         .preview_managed_sys(
             shine_core::runtime::SysManagedRequest {
-                os_id: os_id.to_string(),
+                os_id,
                 target: requested.map(str::to_string),
-                action: match action {
-                    SysAction::Apply => shine_core::runtime::SysManagedAction::Apply,
-                    SysAction::Remove => shine_core::runtime::SysManagedAction::Remove,
-                },
+                action,
                 dry_run,
                 operation,
             },
-            interaction,
+            &mut TerminalInteraction,
             &mut observer,
         )
         .await?;
 
-    finish_managed_report(core, output_mode, &mut observer)
+    finish_managed_report(core, ManagedOutputMode::Explicit, &mut observer)
 }
 
-async fn run_managed_for_os_with_prepared_reporter(
-    request: ManagedRunRequest<'_>,
+async fn run_prepared(
+    config: &Config,
+    action: SysAction,
+    output_mode: ManagedOutputMode,
     prepared: crate::lifecycle_plan::PreparedSysManaged,
     reporter: &mut dyn LifecycleReporter,
-    interaction: &mut TerminalInteraction,
 ) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-    let ManagedRunRequest {
-        config,
-        action,
-        dry_run,
-        output_mode,
-        ..
-    } = request;
     let mut observer = ManagedObserver {
         reporter,
         action,
-        dry_run,
+        dry_run: false,
         started: false,
         show_item_progress: output_mode.show_all_outcomes(),
     };
@@ -333,7 +165,7 @@ async fn run_managed_for_os_with_prepared_reporter(
             config,
             shine_core::frontend::ExecutionOptions::default(),
             &mut observer,
-            interaction,
+            &mut TerminalInteraction,
         )
         .await?;
     finish_managed_report(core, output_mode, &mut observer)
@@ -454,6 +286,16 @@ fn managed_outcome_status(
     action: SysAction,
     dry_run: bool,
 ) -> (&'static str, &'static str) {
+    if action == SysAction::Remove && status == SysItemStatus::AlreadyInstalled {
+        return if dry_run {
+            ("→", "would clear stale installation record")
+        } else {
+            ("✓", "cleared stale installation record")
+        };
+    }
+    if !dry_run && status == SysItemStatus::NeedsAction {
+        return ("!", "preserved");
+    }
     if status == SysItemStatus::Updated {
         return match (action, dry_run) {
             (SysAction::Apply, true) => ("→", "would update"),
@@ -480,10 +322,9 @@ fn should_print_managed_outcome(show_all: bool, status: SysItemStatus) -> bool {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::sys::run_manifest::SYS_MANIFEST_FILE;
-    use crate::sys::run_manifest::SysRunManifest;
     use crate::test_support::RecordingReporter;
-    use shine_core::lifecycle::{LifecycleEffect, LifecycleStatus};
+    use shine_core::lifecycle::LifecycleEffect;
+    use shine_core::runtime::SYS_MANIFEST_FILE;
     use std::path::PathBuf;
     use tokio::fs;
 
@@ -585,11 +426,14 @@ mod tests {
 
     #[test]
     fn managed_preview_preserves_failure_and_no_op_statuses() {
+        assert_eq!(
+            managed_outcome_status(SysItemStatus::AlreadyInstalled, SysAction::Apply, true).1,
+            "already installed"
+        );
         for action in [SysAction::Apply, SysAction::Remove] {
             for status in [
                 SysItemStatus::Failed,
                 SysItemStatus::Skipped,
-                SysItemStatus::AlreadyInstalled,
                 SysItemStatus::NeedsAction,
             ] {
                 assert_eq!(
@@ -665,28 +509,6 @@ mod tests {
         }
     }
 
-    async fn run_fixture_item(
-        config: &Config,
-        requested: Option<&str>,
-        action: SysAction,
-        dry_run: bool,
-        output_mode: ManagedOutputMode,
-    ) -> Result<(SysUpgradeReport, LifecycleResultV1)> {
-        run_managed_for_os_with_result_approved(
-            ManagedRunRequest {
-                config,
-                os_id: "fakeos",
-                requested,
-                action,
-                dry_run,
-                yes: true,
-                output_mode,
-            },
-            None,
-        )
-        .await
-    }
-
     async fn make_temp_dir() -> PathBuf {
         crate::test_support::make_temp_dir("shine-sys").await
     }
@@ -697,199 +519,6 @@ mod tests {
         let os_dir = config.presets_dir().join("sys").join(os_id);
         fs::create_dir_all(&os_dir).await.unwrap();
         (config, os_dir)
-    }
-
-    async fn fixture_manifest(config: &Config) -> SysRunManifest {
-        SysRunManifest::load(&shine_core::runtime::RealHost, config.shine_dir())
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn managed_item_apply_upgrade_and_uninstall_lifecycle() {
-        let dir = make_temp_dir().await;
-        let (config, os_dir) = external_sys_fixture(&dir, "fakeos").await;
-        let first_destination = dir.join("first-managed.txt");
-        let second_destination = dir.join("second-managed.txt");
-        fs::write(os_dir.join("first.txt"), "first v1")
-            .await
-            .unwrap();
-        fs::write(os_dir.join("second.txt"), "second v1")
-            .await
-            .unwrap();
-        fs::write(&first_destination, "first original")
-            .await
-            .unwrap();
-        fs::write(
-            os_dir.join("shine.toml"),
-            format!(
-                r#"
-version = 2
-
-description = "Managed resource test"
-
-[[items]]
-id = "first"
-label = "First managed file"
-mode = "managed"
-driver = "managed-file"
-permissions = {{ schema_version = 1 }}
-
-[items.config]
-source = "first.txt"
-target = {:?}
-
-[[items]]
-id = "second"
-label = "Second managed file"
-mode = "managed"
-driver = "managed-file"
-permissions = {{ schema_version = 1 }}
-
-[items.config]
-source = "second.txt"
-target = {:?}
-"#,
-                first_destination.display().to_string(),
-                second_destination.display().to_string(),
-            ),
-        )
-        .await
-        .unwrap();
-        fs::write(os_dir.join("init.sh"), "#!/bin/sh\n")
-            .await
-            .unwrap();
-
-        let (first_install, first_lifecycle) = run_fixture_item(
-            &config,
-            Some("first"),
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first_install.updated, 1);
-        assert!(first_lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "sys/first"
-                && outcome.status == LifecycleStatus::Changed
-                && outcome.effects.contains(&LifecycleEffect::BackupCreated)
-        }));
-        let (second_install, second_lifecycle) = run_fixture_item(
-            &config,
-            Some("second"),
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(second_install.updated, 1);
-        assert_eq!(second_lifecycle.summary().changed, 1);
-        let second_manifest_before = fixture_manifest(&config)
-            .await
-            .entries
-            .into_iter()
-            .find(|entry| entry.item_id == "second")
-            .unwrap();
-
-        fs::write(os_dir.join("first.txt"), "first v2")
-            .await
-            .unwrap();
-        let service = crate::core_runtime::frontend_from_config(&config)
-            .await
-            .unwrap();
-        let shine_core::frontend::SysInspection {
-            updates,
-            lifecycle: update_lifecycle,
-            ..
-        } = managed_inspection_for_os(&service, "fakeos").await.unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].item_id, "first");
-        assert_eq!(updates[0].details, ["Content: changed"]);
-        assert!(update_lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "sys/first" && outcome.status == LifecycleStatus::Pending
-        }));
-        assert!(update_lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "sys/second" && outcome.status == LifecycleStatus::Unchanged
-        }));
-
-        let (upgrade, upgrade_lifecycle) = run_fixture_item(
-            &config,
-            Some("first"),
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Upgrade { verbose: false },
-        )
-        .await
-        .unwrap();
-        assert_eq!(upgrade.updated, 1);
-        assert!(upgrade_lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "sys/first" && outcome.status == LifecycleStatus::Changed
-        }));
-        assert_eq!(
-            fs::read_to_string(&first_destination).await.unwrap(),
-            "first v2"
-        );
-        assert_eq!(
-            fs::read_to_string(&second_destination).await.unwrap(),
-            "second v1"
-        );
-        let manifest_after_upgrade = fixture_manifest(&config).await;
-        assert_eq!(
-            manifest_after_upgrade
-                .entries
-                .iter()
-                .find(|entry| entry.item_id == "second")
-                .unwrap(),
-            &second_manifest_before
-        );
-
-        let service = crate::core_runtime::frontend_from_config(&config)
-            .await
-            .unwrap();
-        let shine_core::frontend::SysInspection {
-            updates: current_updates,
-            lifecycle: current_lifecycle,
-            ..
-        } = managed_inspection_for_os(&service, "fakeos").await.unwrap();
-        assert!(current_updates.is_empty());
-        assert!(
-            current_lifecycle
-                .outcomes
-                .iter()
-                .all(|outcome| { matches!(outcome.status, LifecycleStatus::Unchanged) })
-        );
-
-        let (uninstall, uninstall_lifecycle) = run_fixture_item(
-            &config,
-            Some("first"),
-            SysAction::Remove,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(uninstall.updated, 1);
-        assert!(uninstall_lifecycle.outcomes.iter().any(|outcome| {
-            outcome.target == "sys/first"
-                && outcome.status == LifecycleStatus::Changed
-                && outcome.effects.contains(&LifecycleEffect::BackupRestored)
-                && outcome.effects.contains(&LifecycleEffect::ReceiptRemoved)
-        }));
-        assert_eq!(
-            fs::read_to_string(&first_destination).await.unwrap(),
-            "first original"
-        );
-        assert_eq!(
-            fs::read_to_string(&second_destination).await.unwrap(),
-            "second v1"
-        );
-        let final_manifest = fixture_manifest(&config).await;
-        assert_eq!(final_manifest.entries.len(), 1);
-        assert_eq!(final_manifest.entries[0], second_manifest_before);
-
-        fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -958,7 +587,7 @@ resource = "/etc/resolver/private.example"
             .unwrap();
         let shine_core::frontend::SysInspection {
             updates, lifecycle, ..
-        } = managed_inspection_for_os(&service, "macos").await.unwrap();
+        } = service.inspect_sys("macos").await.unwrap();
 
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].item_id, "split-dns");
@@ -1035,144 +664,30 @@ managed = true
         fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    async fn write_managed_file_preset(
-        os_dir: &std::path::Path,
-        destination: &std::path::Path,
-        item_fields: &str,
-    ) {
-        let metadata = format!(
-            r#"version = 2
-description = "Managed resource test"
-
-[[items]]
-id = "managed-file-test"
-label = "Managed file test"
-mode = "managed"
-driver = "managed-file"
-{item_fields}
-
-[items.config]
-source = "desired.txt"
-target = {:?}
-"#,
-            destination.display().to_string()
-        );
-        fs::write(os_dir.join("shine.toml"), metadata)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn builtin_receipt_uninstalls_after_preset_is_deleted() {
-        let dir = make_temp_dir().await;
-        let (config, os_dir) = external_sys_fixture(&dir, "fakeos").await;
-        let destination = dir.join("managed-output.txt");
-        fs::write(os_dir.join("desired.txt"), "managed")
-            .await
-            .unwrap();
-        fs::write(os_dir.join("init.sh"), "#!/bin/bash\n")
-            .await
-            .unwrap();
-        write_managed_file_preset(
-            &os_dir,
-            &destination,
-            "permissions = { schema_version = 1 }",
-        )
-        .await;
-
-        let (applied, applied_lifecycle) = run_fixture_item(
-            &config,
-            Some("managed-file-test"),
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(applied.updated, 1);
-        assert_eq!(applied_lifecycle.summary().changed, 1);
-        assert!(
-            applied_lifecycle.outcomes[0]
-                .effects
-                .contains(&LifecycleEffect::ReceiptWritten)
-        );
-        assert_eq!(fs::read_to_string(&destination).await.unwrap(), "managed");
-
-        let (unchanged, unchanged_lifecycle) = run_fixture_item(
-            &config,
-            None,
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Upgrade { verbose: false },
-        )
-        .await
-        .unwrap();
-        assert_eq!(unchanged.updated, 0);
-        assert_eq!(unchanged.skipped, 1);
-        assert_eq!(unchanged_lifecycle.summary().unchanged, 1);
-
-        fs::write(&destination, "user edit").await.unwrap();
-        let (preserved, preserved_lifecycle) = run_fixture_item(
-            &config,
-            Some("managed-file-test"),
-            SysAction::Remove,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(preserved.failed, 1);
-        assert_eq!(preserved_lifecycle.summary().preserved, 1);
-        assert_eq!(
-            preserved_lifecycle.outcomes[0].diagnostic_codes,
-            ["sys_resource_user_modified"]
-        );
-        assert_eq!(fs::read_to_string(&destination).await.unwrap(), "user edit");
-        fs::write(&destination, "managed").await.unwrap();
-
-        fs::remove_dir_all(&os_dir).await.unwrap();
-        let (removed, removed_lifecycle) = run_fixture_item(
-            &config,
-            Some("managed-file-test"),
-            SysAction::Remove,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(removed.updated, 1);
-        assert_eq!(removed_lifecycle.summary().changed, 1);
-        assert!(
-            removed_lifecycle.outcomes[0]
-                .effects
-                .contains(&LifecycleEffect::ReceiptRemoved)
-        );
-        assert!(!destination.exists());
-        assert!(fixture_manifest(&config).await.entries.is_empty());
-
-        fs::remove_dir_all(&dir).await.unwrap();
-    }
-
     #[tokio::test]
     async fn missing_env_maps_to_safe_structured_failure() {
         let dir = make_temp_dir().await;
-        let (config, os_dir) = external_sys_fixture(&dir, "fakeos").await;
-        write_managed_file_preset(
-            &os_dir,
-            &dir.join("managed-output.txt"),
-            r#"required_env = ["REQUIRED_TOKEN"]"#,
-        )
-        .await;
-
-        let (report, lifecycle) = run_fixture_item(
-            &config,
-            Some("managed-file-test"),
-            SysAction::Apply,
-            true,
-            ManagedOutputMode::Explicit,
+        let (config, os_dir) = external_sys_fixture(&dir, &detect_os_id().await.unwrap()).await;
+        fs::write(
+            os_dir.join("shine.toml"),
+            r#"version=2
+[[items]]
+id='dns'
+label='DNS'
+mode='managed'
+driver = 'split-dns'
+requires_admin = true
+required_env = ['REQUIRED_TOKEN', 'SERVERS']
+[items.config]
+domain_env = 'REQUIRED_TOKEN'
+servers_env = 'SERVERS'
+"#,
         )
         .await
         .unwrap();
+        let (report, lifecycle) = run_managed(&config, Some("dns"), SysAction::Apply, true, true)
+            .await
+            .unwrap();
 
         assert_eq!(report.failed, 1);
         assert_eq!(lifecycle.summary().failed, 1);
@@ -1191,12 +706,11 @@ target = {:?}
     #[tokio::test]
     async fn future_manifest_rejects_apply_before_resource_mutation() {
         let dir = make_temp_dir().await;
-        let (config, os_dir) = external_sys_fixture(&dir, "fakeos").await;
+        let (config, os_dir) = external_sys_fixture(&dir, &detect_os_id().await.unwrap()).await;
         let destination = dir.join("managed-output.txt");
-        fs::write(os_dir.join("desired.txt"), "managed")
+        fs::write(os_dir.join("shine.toml"), "version=2")
             .await
             .unwrap();
-        write_managed_file_preset(&os_dir, &destination, "").await;
         fs::write(
             dir.join(SYS_MANIFEST_FILE),
             "schema_version = 2\nentries = []\n",
@@ -1204,15 +718,9 @@ target = {:?}
         .await
         .unwrap();
 
-        let error = run_fixture_item(
-            &config,
-            Some("managed-file-test"),
-            SysAction::Apply,
-            false,
-            ManagedOutputMode::Explicit,
-        )
-        .await
-        .unwrap_err();
+        let error = run_managed(&config, Some("dns"), SysAction::Apply, false, true)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("newer than this Shine supports"));
         assert!(!destination.exists());

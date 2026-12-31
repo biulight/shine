@@ -70,14 +70,14 @@ impl<H: crate::runtime::FileSystemObservationHost> crate::runtime::CoreRuntime<H
     pub(in crate::runtime) async fn enabled_profile_items(
         &self,
         manifest: &SysManifest,
-        entries: &[crate::runtime::SysRunEntry],
+        records: &crate::runtime::SysRunManifest,
         os_id: &str,
         disabling: Option<&str>,
     ) -> Result<BTreeSet<String>> {
         let mut enabled = BTreeSet::new();
         let mut missing = BTreeSet::new();
         let mut plain = BTreeSet::new();
-        for entry in entries.iter().filter(|entry| {
+        for entry in records.entries.iter().filter(|entry| {
             entry.os_id == os_id
                 && !entry.managed
                 && entry.profile_enabled
@@ -88,7 +88,10 @@ impl<H: crate::runtime::FileSystemObservationHost> crate::runtime::CoreRuntime<H
             });
             match item {
                 Some(item) if !item.shell.is_empty() => {
-                    enabled.insert(entry.item_id.clone());
+                    if item.integrates_with(self.context().shell.into()) {
+                        records.unique_entry(os_id, &entry.item_id)?;
+                        enabled.insert(entry.item_id.clone());
+                    }
                 }
                 Some(_) => {
                     plain.insert(entry.item_id.clone());
@@ -126,6 +129,9 @@ async fn read_base_profile(
         .join(format!("base.{}.{ext}", phase.as_str()));
     let path = config.preset_path(&relative);
     if let Some(bytes) = config.preset_bytes(&relative) {
+        if !super::has_code(&bytes) {
+            return Ok(Vec::new());
+        }
         require_external_code_permission(config, &path, "base profile")?;
         return Ok(bytes);
     }
@@ -397,7 +403,6 @@ mod tests {
             home_dir: "home".into(),
             presets_dir: "presets".into(),
             overlay_dir: None,
-            shell_type: shell.as_str().parse().unwrap(),
             is_external_presets: false,
             external_code_trusted: false,
             snapshot: snapshot.build(),
@@ -548,7 +553,6 @@ mod tests {
             home_dir: dir.clone(),
             presets_dir: dir.join("presets"),
             overlay_dir: Some(overlay.clone()),
-            shell_type: crate::runtime::ShellType::Zsh,
             is_external_presets: false,
             external_code_trusted: false,
             snapshot: crate::runtime::PresetSnapshot::builder(

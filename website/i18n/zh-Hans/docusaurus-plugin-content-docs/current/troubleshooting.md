@@ -75,10 +75,12 @@ shine info app/starship --diff
 ```bash
 shine app recover      # 应用预设
 shine shell recover    # Shell 预设
-shine sys recover      # 受管系统设置
+shine sys recover      # 受管系统设置、旧版 managed-file 事务和 Shell 集成变更
 ```
 
-审阅恢复计划后确认即可。中断后被修改过的文件会被保留；不要手动删除恢复记录或 `*.shine.bak` 备份文件来绕过报错。
+审阅恢复计划后再确认。中断后被修改过的文件会被保留。不要手动删除恢复记录或 `*.shine.bak` 备份文件来绕过报错。
+
+如果回滚 Sys 集成变更后工具仍意外加载或无法使用，请先[刷新生成的 Shell 脚本](./guides/system-init.md#profile-recovery)，无需急着重装软件。
 
 如果 `shine shell recover` 提示无法核实缓存或快照目录，请检查中断后是否将该目录选作预设来源。
 保留本地文件，恢复原先的来源选择，再在同一运行时重试。
@@ -191,7 +193,7 @@ shine env explain <KEY>
 ```bash
 shine sys info <ITEM>
 shine sys bootstrap --dry-run
-shine sys uninstall <ITEM> --dry-run
+shine sys disable <ITEM> --dry-run
 ```
 
 使用 `shine sys list` 和 `shine sys info` 确认当前版本提供的项目及安装要求。
@@ -235,9 +237,12 @@ shine local upload ./local.log /tmp/local.log --dry-run
 使用 rsync 时默认跳过已有文件，添加 `--force` 后才允许覆盖；目录目标已存在时，`--force` 表示合并写入。
 SCP（包括自动回退）即使不带 `--force` 也可能覆盖文件。传输前请预览路径，并备份目标中需要保留的文件。
 
-### 检查是否有待处理的迁移或维护事项 {#没有显示维护提醒}
+### 检查维护事项和中断操作 {#没有显示维护提醒}
 
-运行 `shine state check` 可立即检查。自动提醒可能在后续交互命令中出现，重定向或自动化命令会
+`shine state check` 分别报告维护事项和中断操作。预览迁移请用 `shine state migrate --dry-run`。
+如果迁移提示需要恢复，请先在同一运行时检查并执行指定的恢复命令，然后重试迁移。
+
+自动提醒可能在后续交互命令中出现，重定向或自动化命令会
 跳过它们。若检查无法完成，请确认当前用户能访问系统服务管理器后重试。
 
 ### 自动更新检查失败

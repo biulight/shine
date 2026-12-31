@@ -82,7 +82,7 @@ API_URL = { value = "https://api.example.com", description = "API 地址" }
 避免依赖执行时的目录。
 
 共享模板、App 生成器和 Sys 设置只读取**用户层**的值。在项目内运行 `shine env explain KEY`
-可能看到项目覆盖；要核对安装输入，请在项目外检查。注意用户目录的 `~/.shine/shine.env.toml`
+会在项目覆盖该键时额外显示共享预设使用的来源（`Shared preset input`）。用户目录的 `~/.shine/shine.env.toml`
 优先于 `--global` 写入的 `config.toml`。当前项目配置损坏时，仍可用 `--global` 修改用户设置。
 
 同名变量被更高优先级的文件覆盖时，不指定目标的写入会被拒绝。先用 `shine env explain KEY`
@@ -134,13 +134,15 @@ shine upgrade
 
 | 操作 | 命令 |
 | --- | --- |
+| 跳过工作区加载 | `shine env run --no-workspace --with MY_TOKEN -- bun run build` |
 | 按原名称注入变量 | `shine env run --with MY_TOKEN -- bun run build` |
 | 为子进程重命名变量 | `shine env run --with MY_TOKEN=API_TOKEN -- bun run build` |
 | 注入多个变量 | `shine env run --with TOKEN_A --with TOKEN_B=OTHER_TOKEN -- bun run build` |
-| 跳过工作区加载 | `shine env run --no-workspace --with MY_TOKEN -- bun run build` |
 
 每个 `KEY` 都优先解密 `<KEY>_SECRET`，不存在时才读取明文 `<KEY>`。等号右侧是子进程中
-的变量名。显式 `--with` 值优先于当前进程和工作区的同名变量。
+的变量名。`--with` 从当前目录对应的配置取值，覆盖进程和工作区的同名变量。
+即使用 `--workspace <FILE>` 选择另一个项目的工作区，`--with` 的来源也不变。
+其他工作区变量仍会加载，除非指定 `--no-workspace`。
 
 :::tip `--with` 在三个命令中的差异
 - `shine env run --with KEY`：跨层优先解密 `KEY_SECRET`，不存在时退回明文 `KEY`。

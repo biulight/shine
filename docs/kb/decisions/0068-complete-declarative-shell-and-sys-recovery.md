@@ -1,5 +1,7 @@
 # 0068 — Shell and managed Sys complete the Phase 4 recovery boundary
 
+File delivery is superseded by [ADR 0237](0237-retire-sys-managed-file.md). Historical journals remain recoverable.
+
 - **Status**: Accepted
 - **Date**: 2026-09-01
 - **Evidence**: `core/src/action.rs`, `core/src/runtime/{planner,shell_action_executor,sys_action_executor}.rs`

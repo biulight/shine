@@ -1,48 +1,21 @@
 use clap::Subcommand;
 
 #[derive(Subcommand, Debug)]
-pub enum SysProfileCommands {
-    /// Enable one item's Shine-managed shell integration without installing software
-    Enable {
-        /// Show all security Plan paths, identities, and diagnostics
-        #[arg(long)]
-        verbose: bool,
-        #[arg(value_name = "ITEM")]
-        item: String,
-        #[arg(long)]
-        dry_run: bool,
-        /// Approve the displayed security Plan without prompting
-        #[arg(long, conflicts_with = "dry_run")]
-        yes: bool,
-    },
-    /// Disable one item's Shine-managed shell integration without uninstalling software
-    Disable {
-        /// Show all security Plan paths, identities, and diagnostics
-        #[arg(long)]
-        verbose: bool,
-        #[arg(value_name = "ITEM")]
-        item: String,
-        #[arg(long)]
-        dry_run: bool,
-        /// Approve the displayed security Plan without prompting
-        #[arg(long, conflicts_with = "dry_run")]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 pub enum SysCommands {
-    /// Refresh shell initialization without installing software
-    Init {
+    /// Refresh Shell integration and all enabled managed settings
+    Refresh {
+        /// Show differences without applying changes (implies --dry-run). Only Shine blocks are shown in startup files
+        #[arg(long, conflicts_with = "yes")]
+        diff: bool,
+        /// Leave changes requiring administrator privileges for later
+        #[arg(long)]
+        skip_admin: bool,
         /// Show all security Plan paths, identities, and diagnostics
         #[arg(long)]
         verbose: bool,
         /// Preview without changing profiles or executing initialization code
         #[arg(long)]
         dry_run: bool,
-        /// Back up and replace generated profiles instead of merging user edits
-        #[arg(long)]
-        force_profile: bool,
         /// Approve the security Plan; matching external-code trust is still required
         #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
@@ -56,7 +29,7 @@ pub enum SysCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// List system items for the current OS and shell
+    /// Check software, enabled resources and connected Shell startup on this OS
     List {
         /// Show all items across operating systems and shell integration ranges
         #[arg(long)]
@@ -67,9 +40,10 @@ pub enum SysCommands {
         /// System item to inspect
         #[arg(value_name = "ITEM")]
         item: String,
+        /// Show safe differences for this item without applying changes
+        #[arg(long)]
+        diff: bool,
     },
-    /// Show recorded results per item for the current OS, not live checks
-    Status,
     /// Bootstrap software and shell integration for the current OS
     Bootstrap {
         /// Show the full security Plan, including complete snapshot identities
@@ -87,48 +61,45 @@ pub enum SysCommands {
         /// Print what would run without executing
         #[arg(long)]
         dry_run: bool,
-        /// Back up and replace the sys profile instead of merging user edits
-        #[arg(long)]
-        force_profile: bool,
-        /// Route init-script downloads through shine's preset proxy ([env] PROXY_HOST/HTTP_PROXY_PORT)
+        /// Route installer downloads through shine's preset proxy ([env] PROXY_HOST/HTTP_PROXY_PORT)
         #[arg(long)]
         proxy: bool,
         /// Approve the displayed security Plan without prompting
         #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
     },
-    /// Manage Shine-owned shell integrations for bootstrap items
-    Profile {
-        #[command(subcommand)]
-        command: SysProfileCommands,
-    },
-    /// Reapply enabled managed system configuration items
-    Apply {
+    /// Enable one shell integration or managed system setting
+    Enable {
         /// Show all security Plan paths, identities, and diagnostics
         #[arg(long)]
         verbose: bool,
-        /// Managed item to apply; applies all enabled items when omitted
         #[arg(value_name = "ITEM")]
-        item: Option<String>,
-        /// Print what would run without executing
+        item: String,
         #[arg(long)]
         dry_run: bool,
-        /// Approve the displayed lifecycle Plan without prompting
+        /// Approve the displayed security Plan without prompting
         #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
     },
-    /// Remove a managed system configuration item safely
-    Uninstall {
+    /// Disable an integration or setting, or safely remove a legacy managed-file by receipt
+    Disable {
         /// Show all security Plan paths, identities, and diagnostics
         #[arg(long)]
         verbose: bool,
-        /// Managed item to remove
         #[arg(value_name = "ITEM")]
         item: String,
-        /// Print what would run without executing
         #[arg(long)]
         dry_run: bool,
-        /// Approve the displayed lifecycle Plan without prompting
+        /// Approve the displayed security Plan without prompting
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+    },
+    /// Remove this runtime's Shell loaders and generated files, keeping software and settings
+    Detach {
+        #[arg(long)]
+        verbose: bool,
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, conflicts_with = "dry_run")]
         yes: bool,
     },

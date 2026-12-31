@@ -30,6 +30,7 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
             if !cmd.file_groups.is_empty() {
                 return env::workspace::file_groups::handle_run(config, &cmd).await;
             }
+            anyhow::ensure!(!cmd.dry_run, "--dry-run requires --file-group");
             env::workspace::handle_run(
                 config,
                 cmd.workspace.as_deref(),
@@ -216,6 +217,10 @@ pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()
                 if !cmd.file_groups.is_empty() {
                     return env::workspace::file_groups::handle_seal(config, &cmd).await;
                 }
+                anyhow::ensure!(
+                    !cmd.dry_run && cmd.mode.is_none() && !cmd.remove_plaintext,
+                    "--dry-run, --mode and --remove-plaintext require --file-group"
+                );
                 env::workspace::handle_seal(
                     config,
                     cmd.workspace.as_deref(),

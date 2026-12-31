@@ -3,7 +3,7 @@
 # Set proxy environment variables (`http_proxy`, `https_proxy`, `all_proxy`).
 # Git, npm, and pnpm inherit these values from the current shell.
 # Yarn proxy settings are updated in Yarn config because they are not reliably session-scoped.
-# The HTTP proxy port is controlled by `HTTP_PROXY_PORT` in `~/.shine/env.toml`.
+# Set the HTTP proxy port with `shine env set HTTP_PROXY_PORT 7890 --global`, then review `shine update shell/proxy`.
 # Usage: source setproxy [http|sock5]
 # HTTP is the default. Use sock5 to select SOCKS5 explicitly.
 

@@ -24,6 +24,7 @@ pub(super) struct Inputs {
     files: Vec<(PathBuf, String)>,
     managed_overlay: Option<(PathBuf, bool)>,
     roots: Vec<(PathBuf, PathBuf)>,
+    sys_records_only: bool,
     pub(super) state: RuntimeDirectory,
 }
 
@@ -120,6 +121,14 @@ fn file_version(input: &ConfigInput) -> String {
     }
 }
 
+// A retired source root may now be a regular file. Still bind its resolved path.
+fn source_path(path: &std::path::Path, sys_records_only: bool) -> std::io::Result<PathBuf> {
+    if sys_records_only && path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return path.canonicalize();
+    }
+    crate::persist::resolve_output_directory(path)
+}
+
 impl ConfigurationCheck for Inputs {
     fn verify(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
@@ -137,7 +146,7 @@ impl ConfigurationCheck for Inputs {
             }
             for (path, expected) in &self.roots {
                 ensure!(
-                    crate::persist::resolve_output_directory(path)? == *expected,
+                    source_path(path, self.sys_records_only)? == *expected,
                     "preset source changed after review; retry the command"
                 );
             }
@@ -158,12 +167,16 @@ impl ConfigurationCheck for Inputs {
 pub(crate) async fn local_config_check(
     config: &Config,
 ) -> Result<(Box<dyn ConfigurationCheck>, RuntimeDirectory)> {
-    let inputs = capture_inputs(config, Default::default()).await?;
+    let inputs = capture_inputs(config, Default::default(), false).await?;
     let state = inputs.state.clone();
     Ok((Box::new(inputs), state))
 }
 
-async fn capture_inputs(config: &Config, identity: RuntimeIdentity) -> Result<Inputs> {
+async fn capture_inputs(
+    config: &Config,
+    identity: RuntimeIdentity,
+    sys_records_only: bool,
+) -> Result<Inputs> {
     let state = RuntimeDirectory::capture(config.shine_dir(), identity)?;
     let mut files = config
         .config_inputs
@@ -210,13 +223,11 @@ async fn capture_inputs(config: &Config, identity: RuntimeIdentity) -> Result<In
         .chain(overlay)
         .map(|path| {
             let path = std::path::absolute(path)?;
-            Ok((
-                path.clone(),
-                crate::persist::resolve_output_directory(&path)?,
-            ))
+            Ok((path.clone(), source_path(&path, sys_records_only)?))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Inputs {
+        sys_records_only,
         state,
         files,
         roots,
@@ -227,9 +238,10 @@ async fn capture_inputs(config: &Config, identity: RuntimeIdentity) -> Result<In
 pub(super) async fn verified_config(
     config: &Config,
     identity: RuntimeIdentity,
+    sys_records_only: bool,
 ) -> Result<VerifiedConfig> {
     let active = config.config_path();
-    let inputs = capture_inputs(config, identity).await?;
+    let inputs = capture_inputs(config, identity, sys_records_only).await?;
     inputs.verify().await?;
 
     let mut revision = SnapshotDigestV1::builder("shine-cli-config-v1");
@@ -304,7 +316,7 @@ pub(super) async fn apply_inputs(
     use super::LifecyclePlanRequest::{AppRecovery, ShellRecovery, SysRecovery};
     // Only App and Shell recovery bind a preset digest. Recovery does not
     // authorize code, so none of the three plans binds persistent grants.
-    let sources = if matches!(request, SysRecovery) {
+    let sources = if inputs.sys_records_only {
         None
     } else {
         let sources = crate::core_runtime::LifecycleSources::prepared(
@@ -411,6 +423,7 @@ impl ConfigurationCheck for ApplyInputs {
 async fn managed_overlay_pending_switch_invalidates_a_waiting_plan() {
     let state = crate::test_support::make_temp_dir("waiting-plan").await;
     let inputs = Inputs {
+        sys_records_only: false,
         state: RuntimeDirectory::capture(&state, Default::default()).unwrap(),
         files: vec![],
         roots: vec![],

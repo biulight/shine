@@ -245,6 +245,10 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
     }
 
     fn image(&self, new_launcher: bool, new_rule: bool, case: &str) {
+        self.image_at_schema(3, new_launcher, new_rule, case);
+    }
+
+    fn image_at_schema(&self, schema: u32, new_launcher: bool, new_rule: bool, case: &str) {
         let state = self.state();
         let target = self.0.join("tools/demo");
         let root = shine_core::shell_quote::posix_single_quote(state.to_str().unwrap());
@@ -304,7 +308,7 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
             _ => "",
         };
         fs::write(self.0.join("project/shine.config.toml"), project).unwrap();
-        fs::write(state.join("config.toml"), format!("schema_version=2\n[env]\nTOKEN_SECRET='YQ=='\nOTHER='legacy'\n[[env_proxy]]\ncommand='demo'\nenabled={enabled}\n{rule}\n")).unwrap();
+        fs::write(state.join("config.toml"), format!("schema_version={schema}\n[env]\nTOKEN_SECRET='YQ=='\nOTHER='legacy'\n[[env_proxy]]\ncommand='demo'\nenabled={enabled}\n{rule}\n")).unwrap();
         fs::write(state.join("proxy-manifest.toml"), receipt).unwrap();
         fs::write(self.0.join("home/log"), "").unwrap();
     }
@@ -367,7 +371,7 @@ fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
         fs::write(
             &user,
             format!(
-                "last_cleared_schema_version=2\n{}",
+                "last_cleared_schema_version=3\n{}",
                 fs::read_to_string(&user).unwrap()
             ),
         )
@@ -515,7 +519,7 @@ fn f18_old_cli_reads_restored_configuration_without_launching_proxies() {
     let old = PathBuf::from(std::env::var_os("SHINE_TEST_V2142").unwrap());
     assert!(old.is_absolute());
     let f = Fixture::for_migration(&old);
-    f.image(false, false, "old-off");
+    f.image_at_schema(2, false, false, "old-off");
     let paths = [
         f.wrapper(),
         f.state().join("config.toml"),
@@ -583,7 +587,7 @@ fn f01_proxy_selects_an_executable_for_the_current_user_and_rechecks_access() {
     }
     fs::write(
         f.state().join("config.toml"),
-        "schema_version=2\n[env]\nTOKEN_SECRET='YQ=='\n",
+        "schema_version=3\n[env]\nTOKEN_SECRET='YQ=='\n",
     )
     .unwrap();
     let path = std::env::join_paths([&shadow, &tools]).unwrap();
@@ -658,7 +662,7 @@ fn f12_proxy_list_reports_unbound_legacy_launchers_even_when_disabled() {
         "--expect-target",
         target.to_str().unwrap(),
     ]);
-    assert!(proxy(&["list"]).contains("demo: TOKEN=CHILD (disabled)"));
+    assert!(proxy(&["list"]).contains("demo: TOKEN=CHILD (disabled by user)"));
     assert!(run().status.success());
     assert_eq!(f.log(), "demo \n");
     proxy(&["uninstall", "demo"]);
@@ -792,7 +796,7 @@ esac"#,
     }
     fs::create_dir(state.join("age")).unwrap();
     fs::write(state.join("age/identity.txt"), "synthetic").unwrap();
-    let mut user = "schema_version=2\n".to_owned();
+    let mut user = "schema_version=3\n".to_owned();
     if name == "git" {
         user.push_str("presets_overlay_git='fixture'\n");
         let dir = state.join("overlay");
@@ -1057,7 +1061,7 @@ fn f10_proxy_launch_selects_one_scope_and_delivers_only_the_declared_aliases() {
     );
     fs::write(
         state.join("config.toml"),
-        "schema_version=2\n[env]\nTOKEN_SECRET='YQ=='\nURL='personal'\nOTHER='unused'\n",
+        "schema_version=3\n[env]\nTOKEN_SECRET='YQ=='\nURL='personal'\nOTHER='unused'\n",
     )
     .unwrap();
     let install = |source| {

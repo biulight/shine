@@ -88,11 +88,15 @@ run the matching command before retrying.
 ```bash
 shine app recover      # For Application presets
 shine shell recover    # For Shell presets
-shine sys recover      # For managed System settings
+shine sys recover      # For managed settings, legacy managed-file transactions and shell integration
 ```
 
 Review the recovery plan and confirm. Shine preserves any files modified since the interruption;
 do not manually delete recovery records or `*.shine.bak` backup files to bypass an error.
+
+If a tool still loads unexpectedly or goes missing after a Sys profile rollback,
+[refresh the generated shell scripts](./guides/system-init.md#profile-recovery)
+before reinstalling anything.
 
 If `shine shell recover` reports an unverified cache or snapshot directory, check whether you
 selected that directory as a preset source after the interruption. Preserve any local files
@@ -219,7 +223,7 @@ Common causes:
 ```bash
 shine sys info <ITEM>
 shine sys bootstrap --dry-run
-shine sys uninstall <ITEM> --dry-run
+shine sys disable <ITEM> --dry-run
 ```
 
 Use `shine sys list` and `shine sys info` to check the items and prerequisites available in your
@@ -267,9 +271,13 @@ With rsync, existing files are skipped unless you add `--force`; for an existing
 `--force` means merge into the directory. SCP, including automatic fallback, may overwrite files
 even without `--force`. Preview paths and back up any destination files you need before transferring.
 
-### Check for pending migrations or maintenance actions {#maintenance-reminders-are-missing}
+### Check maintenance tasks and interrupted operations {#maintenance-reminders-are-missing}
 
-Run `shine state check` to check immediately. Automatic reminders may appear on a later
+`shine state check` reports maintenance tasks and interrupted operations separately.
+Use `shine state migrate --dry-run` to preview migration. If it requires recovery, review
+and run the indicated recovery command in the same runtime, then retry migration.
+
+Automatic reminders may appear on a later
 interactive command; redirected or automated commands skip them. If a check cannot complete,
 confirm that the current user can access the service manager, then retry.
 

@@ -142,6 +142,9 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> UpgradeObservation<
             ReviewRequest::Sys(r) if r.operation == LifecycleOperation::Upgrade => {
                 ("Sys", self.runtime.plan_managed_sys(r.clone()).await)
             }
+            ReviewRequest::SysInit(r) if !r.migrate => {
+                ("Sys Shell", self.runtime.plan_sys_init(r.clone()).await)
+            }
             _ => anyhow::bail!("expected a batch upgrade"),
         };
         current
@@ -442,7 +445,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost + ProcessHost> 
                 }
                 ReviewRequest::SysInit(request) => OperationDetails::SysInit(Box::new(
                     runtime
-                        .init_sys_profile_approved(request, &approval)
+                        .publish_sys_profile_approved(request, &approval, &mut observer)
                         .await?,
                 )),
                 ReviewRequest::SysProfile(request) => OperationDetails::SysProfile(Box::new(

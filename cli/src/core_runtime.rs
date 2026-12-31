@@ -114,6 +114,44 @@ pub(crate) async fn from_config(config: &Config) -> Result<CoreRuntime<RealHost>
     from_config_with_root_policy(config, configured_roots(config)).await
 }
 
+pub(crate) async fn account_runtime(config: &Config) -> Result<CoreRuntime<RealHost>> {
+    let mut context = RuntimeContext::isolated(
+        std::path::absolute(&config.home_dir)?,
+        std::path::absolute(config.shine_dir())?,
+        std::path::absolute(config.presets_dir())?,
+        std::path::absolute(config.bin_dir())?,
+        RuntimePlatform::current(),
+    );
+    context.shell = match context.platform {
+        RuntimePlatform::Macos => shine_core::runtime::ShellType::Zsh,
+        RuntimePlatform::Windows => shine_core::runtime::ShellType::PowerShell,
+        _ => shine_core::runtime::ShellType::Bash,
+    };
+    Ok(CoreRuntime::new(
+        RealHost,
+        context,
+        PresetSnapshot::builder(PresetSourceKind::Embedded).build(),
+    ))
+}
+
+/// Historical removal and journal recovery have no preset code or desired state.
+pub(crate) async fn sys_records(config: &Config) -> Result<CoreRuntime<RealHost>> {
+    let context = context_from_config(
+        config,
+        config.is_external_presets,
+        config.checked_presets_overlay_dir()?,
+    )
+    .await?;
+    Ok(CoreRuntime::new(
+        RealHost,
+        context,
+        PresetSnapshot::builder(PresetSourceKind::Embedded).build(),
+    )
+    .with_secret_file_observer(std::sync::Arc::new(
+        crate::apps::secret_files::Provider::new(config.clone()),
+    )))
+}
+
 pub(crate) async fn from_config_for_cleanup(config: &Config) -> Result<CoreRuntime<RealHost>> {
     from_config_with_root_policy(config, MissingPresetRoots::Allow).await
 }
@@ -748,7 +786,6 @@ mod tests {
             os_id: "ubuntu".into(),
             item_ids: vec!["rust".into()],
             sys_shell: "zsh".into(),
-            force_profile: false,
             input_versions: PlanningInputVersions::default(),
         };
         let reviewed = runtime.plan_sys_bootstrap(request.clone()).await.unwrap();

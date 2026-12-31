@@ -26,8 +26,8 @@ non-essential messages but still reports configuration errors.
 ## Synchronize in a managed profile
 
 To enable automatic synchronization with the built-in macOS, Ubuntu, or Arch Linux preset,
-[apply its startup configuration](./system-init.md#refresh-initialization) with `shine sys init`,
-then open a new shell. Bootstrap also applies this configuration when setting up software.
+[apply its startup configuration](./system-init.md#refresh-initialization) with `shine sys refresh`,
+then open a new shell. Bootstrap applies it when a selected tool needs shell integration.
 Disable automatic synchronization through either mechanism:
 
 ```toml title="~/.shine/config.toml"

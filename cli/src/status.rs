@@ -319,6 +319,14 @@ fn app_action_status_text(
     }
 }
 
+pub(crate) fn app_destination_conflict(diagnostic: Option<&str>) -> &'static str {
+    if diagnostic == Some("app_copy_destination_not_regular") {
+        "destination blocked (symbolic link or directory)"
+    } else {
+        "destination occupied"
+    }
+}
+
 pub(crate) fn app_status_presentation(status: FileStatus) -> (&'static str, &'static str) {
     match status {
         FileStatus::DestinationConflict => ("!", "destination occupied"),

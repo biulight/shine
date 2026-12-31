@@ -302,7 +302,16 @@ async fn f10_proxy_partial_project_never_mixes_sources() {
         f.write("work/shine.config.toml", &format!("[env]\n{partial}"));
         for source in [ProxySource::Inherit, ProxySource::Project] {
             let err = f.values(source, USER).await.unwrap_err();
-            assert!(err.to_string().contains("incomplete proxy values"));
+            let message = err.to_string();
+            let missing = if partial.starts_with("URL") {
+                "TOKEN"
+            } else {
+                "URL"
+            };
+            assert!(message.contains(&format!(
+                "incomplete proxy values in project scope. Missing: {missing}"
+            )));
+            assert!(!message.contains("project-url") && !message.contains("invalid"));
         }
     }
 }

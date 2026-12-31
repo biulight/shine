@@ -146,10 +146,10 @@ pub use shell_action_executor::{
 pub use shell_launch::LiveBunLaunch;
 use sys::split_dns_receipt;
 pub use sys::{
-    ManagedFileReceipt, RECEIPT_VERSION, ResourceConflict, ResourceOutcome, SYS_MANIFEST_FILE,
-    SYS_MANIFEST_SCHEMA_VERSION, SplitDnsDomainRequest, SplitDnsReceipt, SysDriverKind,
-    SysItemStatus, SysManagedAction, SysManagedReport, SysManagedRequest, SysRunEntry,
-    SysRunManifest, SystemReceipt,
+    ManagedFileReceipt, RECEIPT_VERSION, REMOVED_FILE_DRIVER, ResourceConflict, ResourceOutcome,
+    SYS_MANIFEST_FILE, SYS_MANIFEST_SCHEMA_VERSION, SplitDnsDomainRequest, SplitDnsReceipt,
+    SysDriverKind, SysItemStatus, SysManagedAction, SysManagedReport, SysManagedRequest,
+    SysRunEntry, SysRunManifest, SystemReceipt,
 };
 pub use sys_action_executor::{
     SYS_OPERATION_JOURNAL_FILE, SysOperationExecutionV1, SysRecoveryReportV1,
@@ -165,7 +165,7 @@ pub use sys_model::{
     SysProfilePhase, SysShellIntegration, SysShellKind, SysUpdateRow, SysUpgradeReport,
 };
 pub use sys_profile::{
-    SysProfileStateReport, SysProfileStateRequest, detach_account_sys_loaders, detach_sys_loader,
+    SysDetach, SysDifference, SysProfileStateReport, SysProfileStateRequest, detach_sys_loader,
 };
 pub use trust::ExternalCodeRequirementReport;
 pub use validation::{

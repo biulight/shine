@@ -78,16 +78,15 @@ impl Config {
             )
         })? {
             bail!(
-                "the removed global env file {} still exists; run a v0.39 shine binary once to \
-                 migrate it, or manually merge its values into {} and then remove the old file",
+                "the removed global env file {} still exists. Back up both files, \
+                 manually merge its values into {} and then remove the old file",
                 escape_controls(&removed_path.display().to_string()),
                 escape_controls(&override_path.display().to_string())
             );
         }
 
         bail!(
-            "the removed global env file {} still exists; run a v0.39 shine binary once to \
-             migrate it, or rename it to {}",
+            "the removed global env file {} still exists. Back it up, then rename it to {}",
             escape_controls(&removed_path.display().to_string()),
             escape_controls(&override_path.display().to_string())
         )
@@ -230,7 +229,7 @@ mod tests {
         let error = Config::load_or_init().await.unwrap_err().to_string();
 
         assert!(error.contains(&dir.join("env.toml").display().to_string()));
-        assert!(error.contains("v0.39"));
+        assert!(!error.contains("v0.39"));
         assert!(error.contains("rename"));
         assert!(error.contains(&dir.join("shine.env.toml").display().to_string()));
         assert!(
@@ -361,7 +360,7 @@ mod tests {
 
         let error = Config::load_or_init().await.unwrap_err().to_string();
 
-        assert!(error.contains("v0.39"));
+        assert!(!error.contains("v0.39"));
         assert!(error.contains("manually merge"));
         assert!(error.contains(&dir.join("env.toml").display().to_string()));
         assert!(error.contains(&dir.join("shine.env.toml").display().to_string()));

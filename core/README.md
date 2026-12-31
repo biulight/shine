@@ -29,10 +29,28 @@ with `format: LauncherFormat` in place of `native_cmd_literal_path` and
 its inputs after lock waits. `ShellManifestEntry` gains the same two fields as
 the launcher receipt.
 
+Starting with 3.0.0-rc.2, callers of `runtime` must handle `SysProfilePhase::Login`
+in exhaustive matches. `SYS_PROFILE_PHASES` now contains `Login`, `Pre` and `Post`,
+in that order. Select phases by name instead of assuming a two-element array.
+Only macOS Zsh supports login integrations. RC.1 and 2.14.2 reject Sys v2 presets
+that declare the new phase.
+
 App, Shell and Sys recovery reports now include `summary`. Check `private_files` on
 App reports and `verify_systemd_resolved` on Sys reports. When the latter is true,
 verify the active Ubuntu DNS rules separately. Restored files alone cannot confirm a
 successful service restart.
+
+Starting with RC.2, include `review_profile_scripts` when constructing
+`SysRecoveryReportV1`. When true, offer a separate refresh preview for
+the same configuration. Generated scripts can still reflect an interrupted
+profile change, even if a retry only finished cleanup.
+
+`SysInitPlanRequest` now takes `attached_only` for aggregate upgrade and `migrate`
+for schema conversion. Set both to false for an explicit refresh. Generated scripts
+are replaceable. Preserve original customizations during migration.
+Use `review_sys_detach` and `detach_sys_approved` in place of `detach_account_sys_loaders`.
+Set `SysManagedPlanRequest.skip_admin` to false for normal operation. Setting it to
+true defers privileged changes after checking the selected resources together.
 
 ## Responsibilities
 

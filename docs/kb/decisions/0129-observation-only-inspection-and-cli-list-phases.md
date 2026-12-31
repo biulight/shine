@@ -48,3 +48,10 @@ approval, trust, locks, receipts, journals and recovery contracts do not change.
 Native Windows/Linux behavior requires separate platform execution; local CLI and virtual Host
 coverage do not establish real external provider, administrator or remote behavior. No public
 manual or portal change is required because commands and user-visible behavior remain unchanged.
+
+## Sys update checks in RC.2
+
+Ordinary inspection retains this boundary. For dedicated Sys list, item detail, refresh preview and update checks, use
+`FileSystemObservationHost` and the fixed `SplitDnsObservationHost` query to compare
+live state against the managed plan. Do not execute preset code, request elevation or
+mutate receipts. See [ADR 0236](0236-sys-refresh-and-migration.md).

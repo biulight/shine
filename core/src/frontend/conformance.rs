@@ -13,7 +13,7 @@ fn snapshot() -> PresetSnapshot {
         .file("app/available/config.toml", b"value = true\n".to_vec())
         .file("shell/tools/shine.toml", b"[[files]]\nsource = 'tool.sh'\ntarget = 'tool'\npermissions = { schema_version = 1 }\n".to_vec())
         .file("shell/tools/tool.sh", b"echo tool\n".to_vec())
-        .file("sys/ubuntu/shine.toml", b"version = 2\n[[items]]\nid = 'managed'\nlabel = 'Managed'\nmode = 'managed'\ndriver = 'managed-file'\npermissions = { schema_version = 1 }\n[items.config]\nsource = 'managed.txt'\ntarget = '~/.config/managed'\n".to_vec())
+        .file("sys/ubuntu/shine.toml", b"version = 2\n[[items]]\nid = 'managed'\nlabel = 'Managed'\nmode = 'managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\npermissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n".to_vec())
         .file("sys/ubuntu/managed.txt", b"managed\n".to_vec()).build()
 }
 impl RuntimeInteraction for Human {
@@ -36,9 +36,16 @@ impl RuntimeInteraction for Human {
     }
 }
 
+fn configured(host: InMemoryHost) -> CoreRuntime<InMemoryHost> {
+    let mut rt = runtime(host, snapshot());
+    rt.context_mut_for_test().env.extend([
+        ("DOMAIN".into(), "corp.test".into()),
+        ("SERVERS".into(), "10.0.0.53".into()),
+    ]);
+    rt
+}
 fn service(host: InMemoryHost) -> FrontendService<InMemoryHost> {
-    FrontendService::new(runtime(host, snapshot()))
-        .with_configuration_revision(Some("config:one".into()))
+    FrontendService::new(configured(host)).with_configuration_revision(Some("config:one".into()))
 }
 
 async fn apply_approved(
@@ -166,7 +173,6 @@ path = '$HOME/.tool/bin'
             os_id: "ubuntu".into(),
             item_ids: vec!["tool".into()],
             sys_shell: "bash".into(),
-            force_profile: false,
             input_versions: PlanningInputVersions::default(),
         }),
         ReviewRequest::SysProfile(SysProfilePlanRequest {
@@ -405,7 +411,7 @@ async fn normal_lifecycle_cli_ui_and_core_results_agree() {
         CapabilityKindV1::Shell,
         CapabilityKindV1::Sys,
     ] {
-        let core = runtime(InMemoryHost::new(), snapshot());
+        let core = configured(InMemoryHost::new());
         let cli_host = InMemoryHost::new();
         let ui_host = InMemoryHost::new();
         for operation in [
@@ -426,6 +432,7 @@ async fn normal_lifecycle_cli_ui_and_core_results_agree() {
                     input_versions: PlanningInputVersions::default(),
                 }),
                 CapabilityKindV1::Sys => ReviewRequest::Sys(SysManagedPlanRequest {
+                    skip_admin: false,
                     operation,
                     os_id: "ubuntu".into(),
                     target: Some("managed".into()),

@@ -26,10 +26,10 @@ shine list --available
 
 ```bash
 shine info shell/utils
-shine shell install utils
+shine install shell/utils
 ```
 
-写入任何文件前，`shine shell install` 会完整展示计划中的文件、命令入口、Shell 启动文件改动与所需权限，
+写入任何文件前，`shine install shell/utils` 会完整展示计划中的文件、命令入口、Shell 启动文件改动与所需权限，
 默认选「否」，审阅后确认即可安装。
 
 打开新终端，或重新加载当前 shell 配置使新命令生效：
@@ -58,34 +58,26 @@ shine info shell/utils
 
 ## 3. 按需向单个命令注入变量
 
-Shine 可以保存环境变量，并在运行单次命令时临时注入，不污染当前终端环境：
+先运行 `shine env explain HTTP_PROXY_PORT`。若来源为 `builtin` 且没有提示优先使用
+`HTTP_PROXY_PORT_SECRET`，就可以把内置端口号作为 `DEMO_PORT` 传给一个子进程。
+否则请跳过这一步。此示例不连接代理、不写配置，也不改变当前终端的变量。
 
 <Tabs groupId="os">
 <TabItem value="unix" label="macOS / Linux">
 
 ```bash
-shine env set DEMO_GREETING "hello-shine"
-shine env run --no-workspace --with DEMO_GREETING -- printenv DEMO_GREETING
+shine env run --no-workspace --with HTTP_PROXY_PORT=DEMO_PORT -- printenv DEMO_PORT
 ```
 
 </TabItem>
 <TabItem value="windows" label="Windows PowerShell">
 
 ```powershell
-shine env set DEMO_GREETING "hello-shine"
-shine env run --no-workspace --with DEMO_GREETING -- powershell -NoProfile -Command '$env:DEMO_GREETING'
+shine env run --no-workspace --with HTTP_PROXY_PORT=DEMO_PORT -- powershell -NoProfile -Command '$env:DEMO_PORT'
 ```
-
-如使用 PowerShell 7，也可将 `powershell` 替换为 `pwsh`。
 
 </TabItem>
 </Tabs>
-
-体验完成后清理演示变量：
-
-```bash
-shine env delete DEMO_GREETING
-```
 
 如果要将真实的 API 密钥加密保存并在运行时按需解密，请继续阅读[加密密钥与项目工作区](./guides/secrets-and-workspaces.md)。
 

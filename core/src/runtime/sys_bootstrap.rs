@@ -44,7 +44,6 @@ pub struct SysBootstrapBatchRequest {
     pub interactive: bool,
     pub sys_shell: String,
     pub dry_run: bool,
-    pub force_profile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -111,28 +110,45 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .expect("Core selection references a manifest item");
             self.preflight_sys_item(&request.os_id, &loaded.root, item)?;
         }
-        let mut profile_enabled = self
-            .enabled_profile_items(
-                &loaded.manifest,
-                &run_manifest.entries,
+        let integrates =
+            loaded.manifest.items.iter().any(|i| {
+                selection.item_ids.contains(&i.id) && i.integrates_with(&request.sys_shell)
+            });
+        let mut profile_enabled = BTreeSet::new();
+        let mut before = None;
+        if integrates {
+            profile_enabled = self
+                .enabled_profile_items(&loaded.manifest, &run_manifest, &request.os_id, None)
+                .await?;
+            let mut enabled = profile_enabled.clone();
+            for item_id in &selection.item_ids {
+                if loaded
+                    .manifest
+                    .items
+                    .iter()
+                    .find(|item| item.id == *item_id)
+                    .is_some_and(|item| item.integrates_with(&request.sys_shell))
+                {
+                    enabled.insert(item_id.clone());
+                }
+            }
+            let login = self
+                .login_profile(&request.os_id, &loaded, &enabled)
+                .await?;
+            before = Some((
+                login,
+                self.bootstrap_profile_snapshot(&request.os_id, &request.sys_shell, login)
+                    .await?,
+                run_manifest.clone(),
+            ));
+            self.preflight_composed_sys_profile(
                 &request.os_id,
-                None,
+                &loaded,
+                &enabled,
+                &request.sys_shell,
             )
             .await?;
-        let mut enabled = profile_enabled.clone();
-        for item_id in &selection.item_ids {
-            if loaded
-                .manifest
-                .items
-                .iter()
-                .find(|item| item.id == *item_id)
-                .is_some_and(|item| !item.shell.is_empty())
-            {
-                enabled.insert(item_id.clone());
-            }
         }
-        self.preflight_composed_sys_profile(&request.os_id, &loaded, &enabled, &request.sys_shell)
-            .await?;
         observer.emit(RuntimeEvent::SysBootstrapSelection {
             os_id: request.os_id.clone(),
             shell: request.sys_shell.clone(),
@@ -172,40 +188,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             }
         }
 
-        let profile = if outcomes
-            .iter()
-            .any(|outcome| outcome.status != SysItemStatus::Failed)
-        {
-            for outcome in &outcomes {
-                if outcome.status != SysItemStatus::Failed
-                    && loaded
-                        .manifest
-                        .items
-                        .iter()
-                        .find(|item| item.id == outcome.item_id)
-                        .is_some_and(|item| !item.shell.is_empty())
-                {
-                    profile_enabled.insert(outcome.item_id.clone());
-                }
-            }
-            let profile = self
-                .install_composed_sys_profile(
-                    &request.os_id,
-                    &loaded,
-                    &profile_enabled,
-                    &request.sys_shell,
-                    crate::runtime::sys_profile::ProfileWrite::Bootstrap {
-                        force: request.force_profile,
-                    },
-                    approved_permissions,
-                )
-                .await?;
-            observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));
-            Some(profile)
-        } else {
-            None
-        };
-
+        let mut refresh_profile = false;
         for outcome in outcomes
             .iter()
             .filter(|outcome| outcome.status != SysItemStatus::Failed)
@@ -215,6 +198,10 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 .items
                 .iter()
                 .find(|item| item.id == outcome.item_id);
+            if item.is_some_and(|item| item.integrates_with(&request.sys_shell)) {
+                refresh_profile = true;
+                profile_enabled.insert(outcome.item_id.clone());
+            }
             run_manifest.upsert(SysRunEntry {
                 os_id: request.os_id.clone(),
                 item_id: outcome.item_id.clone(),
@@ -225,16 +212,58 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 detail: outcome.detail.clone(),
                 updated_at: self.context().captured_unix_time.to_string(),
                 managed: item.is_some_and(|item| item.mode == SysItemMode::Managed),
-                profile_enabled: item
-                    .is_some_and(|item| item.mode == SysItemMode::Init && !item.shell.is_empty()),
+                profile_enabled: item.is_some_and(|item| {
+                    item.mode == SysItemMode::Init
+                        && (item.integrates_with(&request.sys_shell)
+                            || run_manifest.entries.iter().any(|e| {
+                                e.os_id == request.os_id
+                                    && e.item_id == item.id
+                                    && e.profile_enabled
+                            }))
+                }),
                 receipt: item
                     .filter(|item| item.mode == SysItemMode::Managed)
                     .map(|_| SystemReceipt::script()),
             });
         }
-        outcomes.extend(profile);
-        super::sys::save_manifest_with_host(&self.io(), &self.context().shine_dir, &run_manifest)
-            .await?;
+
+        let refresh = if refresh_profile {
+            let (login, snapshot, original) = before.context("missing reviewed integration")?;
+            self.verify_configuration().await?;
+            anyhow::ensure!(
+                self.bootstrap_profile_snapshot(&request.os_id, &request.sys_shell, login)
+                    .await?
+                    == snapshot
+                    && super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir)
+                        .await?
+                        == original,
+                "Sys profile or receipts changed during installation. Review the changes and retry bootstrap."
+            );
+            Some(
+                self.prepare_profile_refresh(
+                    &request.os_id,
+                    &loaded,
+                    &profile_enabled,
+                    &request.sys_shell,
+                    crate::runtime::sys_profile::ProfileWrite::Bootstrap,
+                    approved_permissions,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        if outcomes.iter().any(|o| o.status != SysItemStatus::Failed) {
+            run_manifest
+                .save(&self.io(), &self.context().shine_dir)
+                .await?;
+        }
+        if let Some(refresh) = refresh {
+            let profile=self.publish_profile_refresh(refresh).await.context("Bootstrap saved the integration settings, but shell initialization failed. Review and run shine sys refresh. No reinstall is needed.")?;
+            observer.emit(RuntimeEvent::SysBootstrapProfileOutcome(profile.clone()));
+            outcomes.push(profile);
+        }
         Ok(SysBootstrapBatchReport {
             loaded,
             selection,

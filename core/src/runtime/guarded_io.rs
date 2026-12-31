@@ -152,6 +152,15 @@ impl<H: FileSystemHost> CoreRuntime<H> {
             .map_err(|e| e.into_anyhow("recording Sys profile owner"))
     }
 
+    pub(super) async fn remove_profile_owner(&self, os: &str) -> anyhow::Result<()> {
+        let path = self.sys_profile_owner_path(os);
+        self.io().check(&[&path], Mutation::Runtime).await?;
+        self.host()
+            .remove_file(&path)
+            .await
+            .map_err(|e| e.into_anyhow("releasing Sys profile owner"))
+    }
+
     pub(super) async fn publish_cache_file(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         self.check_mirror_paths(&[path]).await?;
         anyhow::ensure!(

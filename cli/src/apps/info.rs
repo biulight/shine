@@ -154,6 +154,10 @@ fn print_app_info_file(inspection: &AppFileInspection, root: Option<&Path>, home
     let (label, symbol) = match inspection.secret {
         Some(SecretFileState::Verify) => ("verification required", "!"),
         Some(SecretFileState::Manual) => ("manual export", "·"),
+        _ if inspection.status == FileStatus::DestinationConflict => (
+            crate::status::app_destination_conflict(inspection.assessment_diagnostic),
+            "!",
+        ),
         _ => app_info_status(inspection.status),
     };
     let status = colors::status_label(&format!("[{label}]"), symbol);

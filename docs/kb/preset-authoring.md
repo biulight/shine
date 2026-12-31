@@ -321,6 +321,9 @@ artifact behavior as applicable. TypeScript presets must pass `bun run check:ts`
 
 ## Sys preset
 
+Use App categories for files, including templates and privileged destinations. Sys accepts
+`split-dns` for managed settings. The retired `managed-file` declaration fails authoring checks.
+
 Create `presets/sys/<os_id>/shine.toml` with `version = 2`:
 
 ```toml
@@ -364,7 +367,7 @@ items = ["neovim"]
 - Each item integration declares exactly one of `path`, `env`, `eval`, `source`, `aliases`, or
   `fragment`; complex fragments live in `profile/<item>.*`.
 - Named `[profiles.*]` tables select items only. Successful items are activation-additive; explicit
-  `sys profile disable` is the removal path.
+  `sys disable` is the removal path.
 - Do not add a platform-wide dispatcher or a parallel status/update protocol.
 - External or overlay install scripts and executable profile code require
   `shine trust grant sys/<item>`;

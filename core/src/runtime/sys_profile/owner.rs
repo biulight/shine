@@ -6,6 +6,7 @@ use crate::runtime::{FileSystemObservationHost, PrivilegedOperationGuard};
 pub(in crate::runtime) const PROFILE_OSES: [&str; 4] = ["macos", "ubuntu", "arch", "windows"];
 
 pub(in crate::runtime) const OWNER_SUFFIX: &str = "-sys.owner.json";
+pub(in crate::runtime) const LOGIN_OWNER: &str = "macos-login";
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(in crate::runtime) fn sys_profile_owner_path(&self, os: &str) -> PathBuf {
@@ -19,14 +20,30 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         directory_identity(self.host(), &self.context().shine_dir).await
     }
 
-    async fn uses_default_profile_config(&self) -> Result<bool> {
-        let default = self.context().home_dir.join(".shine");
-        Ok(self.context().shine_dir == default
-            || self.account_config_identity().await?
-                == directory_identity(self.host(), &default).await?)
+    pub(in crate::runtime) async fn check_profile_directories(&self, os: &str) -> Result<()> {
+        let dirs = [
+            ".shine",
+            ".shine/profile",
+            "Documents",
+            "Documents/PowerShell",
+            "Documents/WindowsPowerShell",
+        ];
+        for name in &dirs[..if os == "windows" { 5 } else { 2 }] {
+            let path = self.context().home_dir.join(name);
+            match self.host().metadata(&path).await {
+                Ok(m) => anyhow::ensure!(
+                    m.kind == crate::runtime::FileKind::Directory,
+                    "Unsafe Sys profile directory: {path:?}"
+                ),
+                Err(e) if e.is_not_found() => (),
+                Err(e) => return Err(e.into_anyhow("checking Sys profile directories")),
+            }
+        }
+        Ok(())
     }
 
-    async fn recorded_profile_owner(&self, os: &str) -> Result<Option<PathBuf>> {
+    pub(super) async fn recorded_profile_owner(&self, os: &str) -> Result<Option<PathBuf>> {
+        self.check_profile_directories(os).await?;
         let Some(bytes) =
             reconcile::read_optional_profile(self.host(), &self.sys_profile_owner_path(os)).await?
         else {
@@ -35,6 +52,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let dir: PathBuf = serde_json::from_slice(&bytes).context("reading Sys profile owner")?;
         anyhow::ensure!(dir.is_absolute(), "invalid Sys profile owner");
         Ok(Some(dir))
+    }
+
+    pub async fn owns_sys_profile(&self, os: &str) -> Result<bool> {
+        anyhow::ensure!(PROFILE_OSES.contains(&os), "unknown Sys platform");
+        Ok(self.recorded_profile_owner_matches(os).await? == Some(true))
     }
 
     pub(in crate::runtime) async fn recorded_profile_owner_matches(
@@ -72,12 +94,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         os: &str,
         phases: impl IntoIterator<Item = SysProfilePhase>,
     ) -> Result<std::collections::BTreeSet<String>> {
-        let dir = self.context().home_dir.join(".shine/profile");
-        let ext = if os == "windows" { "ps1" } else { "sh" };
         let mut section_ids = std::collections::BTreeSet::new();
         for phase in phases {
-            let [active, base, ..] = profile_phase_paths(&dir, os, phase.as_str(), ext);
-            for path in [active, base] {
+            let path = phase_path(&self.context().home_dir, os, phase);
+            {
                 if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await? {
                     section_ids.extend(bytes.split(|c| *c == b'\n').filter_map(|line| {
                         line.strip_prefix(super::compose::SECTION_PREFIX.as_bytes())
@@ -92,97 +112,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         Ok(section_ids)
     }
 
-    // An inactive script can outlive its loader. During a takeover the incoming
-    // configuration's receipts say nothing about the shared script still on disk.
-    pub(super) async fn login_sections_may_be_active(&self) -> Result<bool> {
-        let sections = self
-            .recorded_profile_sections("macos", [SysProfilePhase::Login])
-            .await?;
-        if sections.is_empty() {
-            return Ok(false);
-        }
-        let manifest = if let Some(owner) = self.recorded_profile_owner("macos").await?
-            && owner != self.account_config_identity().await?
-        {
-            let path = owner.join(crate::runtime::SYS_MANIFEST_FILE);
-            let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await? else {
-                // The prior configuration may have disappeared with its receipts.
-                return Ok(true);
-            };
-            crate::runtime::SysRunManifest::parse(&bytes)?
-        } else {
-            self.inspect_sys_run_manifest().await?
-        };
-        Ok(manifest.entries.iter().any(|entry| {
-            entry.os_id == "macos"
-                && !entry.managed
-                && entry.profile_enabled
-                && sections.contains(&entry.item_id)
-        }))
-    }
-
-    async fn legacy_profile_available(&self, os: &str) -> Result<bool> {
-        let owner = self.sys_profile_owner_path(os);
-        // Legacy profiles do not record which configuration wrote them. For
-        // implicit writes only, keep the legacy default-configuration check.
-        let dir = owner.parent().expect("profile directory");
-        let ext = if os == "windows" { "ps1" } else { "sh" };
-        if self.uses_default_profile_config().await? {
-            let section_ids = self
-                .recorded_profile_sections(os, SysProfilePhase::for_os(os))
-                .await?;
-            if !section_ids.is_empty() {
-                let manifest = self.inspect_sys_run_manifest().await?;
-                return Ok(section_ids.iter().all(|id| {
-                    manifest
-                        .entries
-                        .iter()
-                        .any(|entry| entry.os_id == os && !entry.managed && entry.item_id == *id)
-                }));
-            }
-        } else {
-            for phase in SysProfilePhase::for_os(os) {
-                for path in profile_phase_paths(dir, os, phase.as_str(), ext) {
-                    match self.host().metadata(&path).await {
-                        Ok(_) => return Ok(false),
-                        Err(error) if error.is_not_found() => {}
-                        Err(error) => {
-                            return Err(error.into_anyhow("inspecting legacy Sys profile"));
-                        }
-                    }
-                }
-            }
-            if os == "macos" && self.has_login_loader().await? {
-                return Ok(false);
-            }
-            for &(relative, _, _) in super::interactive_startup_files(self.context().shell, os) {
-                let path = self.context().home_dir.join(relative);
-                if let Some(bytes) = reconcile::read_optional_profile(self.host(), &path).await?
-                    && sys_owned_blocks_hash(std::str::from_utf8(&bytes)?, os, true)?.is_some()
-                {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
     pub(super) async fn profile_owner_conflict(
         &self,
         os: &str,
         owners: &ProfileClaims,
-        write: ProfileWrite,
+        phases: &[PreparedPhase],
+        changes: &[PlannedSysProfileBlockChange],
     ) -> Result<Option<&'static str>> {
-        let owner = self.recorded_profile_owner_matches(os).await?;
-        if owner == Some(true) {
-            return Ok(None);
-        }
-        if matches!(write, ProfileWrite::Init { .. }) {
-            if owner == Some(false) {
-                self.check_previous_sys_profile_recovery(os).await?;
+        match self.recorded_profile_owner_matches(os).await? {
+            Some(false) => return Ok(Some("sys_profile_configuration_conflict")),
+            Some(true) => self.check_previous_sys_profile_recovery(os).await?,
+            None if phases.iter().any(|p| p.previous.0.is_some())
+                || changes.iter().any(|c| c.file.previous_owned_hash.is_some())
+                || self.has_sys_loaders(os, false).await? =>
+            {
+                return Ok(Some("sys_profile_owner_missing"));
             }
-        } else if owner.is_some() || !self.legacy_profile_available(os).await? {
-            return Ok(Some("sys_profile_configuration_conflict"));
+            None => {}
         }
         owners
             .conflict(self.host(), &[self.sys_profile_owner_path(os)])
@@ -192,14 +138,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
 impl<H: FileSystemHost> CoreRuntime<H> {
     pub async fn lock_account_sys_profile(&self) -> Result<PrivilegedOperationGuard> {
+        self.check_profile_directories("").await?;
         self.io()
             .acquire_operation_lock(&self.context().home_dir.join(".shine/sys-profile.lock"))
             .await
     }
 
     pub(super) async fn claim_sys_profile(&self, os: &str) -> Result<bool> {
-        if self.recorded_profile_owner_matches(os).await? == Some(true) {
-            return Ok(false);
+        match self.recorded_profile_owner_matches(os).await? {
+            Some(true) => return Ok(false),
+            Some(false) => {
+                bail!("Sys profile belongs to another runtime. Run shine sys detach there first.")
+            }
+            None => {}
         }
         self.publish_profile_owner(
             os,

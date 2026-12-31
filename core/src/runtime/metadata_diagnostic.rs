@@ -10,6 +10,7 @@ pub(super) enum MetadataDiagnosticKind {
     BunDependencyPolicy,
     MissingMetadata,
     InvalidMetadata,
+    RemovedSysFile,
 }
 
 impl MetadataDiagnosticKind {
@@ -21,6 +22,7 @@ impl MetadataDiagnosticKind {
             Self::BunDependencyPolicy => "bun_dependency_policy",
             Self::MissingMetadata => "missing_metadata",
             Self::InvalidMetadata => "invalid_metadata",
+            Self::RemovedSysFile => "sys_managed_file_removed",
         }
     }
 }
@@ -51,3 +53,42 @@ impl fmt::Display for MetadataDiagnosticError {
 }
 
 impl std::error::Error for MetadataDiagnosticError {}
+
+pub(super) const COMPATIBILITY_HINT: &str =
+    "Check your preset configuration and ensure it is compatible with this version of Shine.";
+
+pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    toml::from_slice(bytes).map_err(|error| {
+        let reason = error.message();
+        if reason.starts_with("unknown field ") || reason.starts_with("unknown variant ") {
+            anyhow::anyhow!("{error}\n{COMPATIBILITY_HINT}")
+        } else {
+            error.into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Metadata {
+        #[serde(rename = "driver")]
+        _driver: crate::runtime::SysDriverKind,
+    }
+
+    #[test]
+    fn compatibility_hint_is_limited_to_unsupported_metadata() {
+        for (text, count) in [
+            ("drivers='x'", 1),
+            ("driver='future'", 1),
+            ("driver = [", 0),
+            ("", 0),
+        ] {
+            let error = parse::<Metadata>(text.as_bytes()).unwrap_err().to_string();
+            assert_eq!(error.matches(COMPATIBILITY_HINT).count(), count, "{error}");
+            assert!(!error.contains("upgrade"));
+        }
+    }
+}
