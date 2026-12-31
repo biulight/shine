@@ -202,19 +202,7 @@ fn run_task_command(name: &str, program: &str, args: &[String], cwd: Option<&Pat
         ),
     };
 
-    if status.success() {
-        return Ok(());
-    }
-    if let Some(code) = status.code() {
-        std::process::exit(code);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::exit(128 + status.signal().unwrap_or(1));
-    }
-    #[cfg(not(unix))]
-    std::process::exit(1);
+    crate::proc::finish_command_status(status)
 }
 
 fn resolve_task_cwd(config: &Config, cwd: Option<&Path>) -> Result<Option<PathBuf>> {

@@ -452,51 +452,8 @@ impl Config {
 
     pub fn new_for_test(dir: &Path) -> Self {
         Self {
-            config_path: dir.join("config.toml"),
-            is_project_config: false,
-            project_checks: Vec::new(),
-            save_state: None,
-            legacy_project: LegacyProject::default(),
-            identity_review: Default::default(),
-            defer_shell_loaders: false,
-            shine_dir: dir.to_path_buf(),
-            write_runtime: None,
-            presets_dir: dir.join("presets"),
-            bin_dir: dir.join("bin"),
-            home_dir: dir.to_path_buf(),
-            schema_version: CURRENT_RUNTIME_SCHEMA_VERSION,
-            last_cleared_schema_version: None,
-            shell_type: default_shell_type(),
-            presets_dir_override: None,
-            external_shell_mode: ExternalShellMode::Snapshot,
-            presets_overlay_dir_override: None,
-            presets_overlay_git: None,
-            presets_overlay_git_branch: None,
-            managed_overlay_dir: None,
-            app_default_dest_root_override: None,
-            is_external_presets: false,
-            allow_missing_presets_root: false,
-            legacy_allow_app_hooks: false,
-            legacy_allow_sys_code: false,
-            sync_terminal_theme: default_sync_terminal_theme(),
-            self_install_dest: None,
-            gpg_recipients: Vec::new(),
-            legacy_gpg_key_id: None,
-            secret_backend: None,
-            hybrid_decrypt_backend: None,
-            age_recipients: Vec::new(),
-            age_identity: None,
-            age_identities: Vec::new(),
             env: default_env_map(),
-            env_proxy: Vec::new(),
-            project_env_proxy: Vec::new(),
-            project_proxy: None,
-            env_descriptions: BTreeMap::new(),
-            env_override_sources: BTreeMap::new(),
-            env_description_sources: BTreeMap::new(),
-            env_layers: Vec::new(),
-            config_inputs: Vec::new(),
-            env_pending: BTreeMap::new(),
+            ..Self::defaults_at(dir.to_owned(), dir.to_owned())
         }
     }
 
@@ -717,7 +674,12 @@ impl Default for Config {
     fn default() -> Self {
         let home_dir = crate::home::effective_home_dir();
         let shine_dir = home_dir.join(".shine");
+        Self::defaults_at(home_dir, shine_dir)
+    }
+}
 
+impl Config {
+    fn defaults_at(home_dir: PathBuf, shine_dir: PathBuf) -> Self {
         Self {
             presets_dir: shine_dir.join("presets"),
             bin_dir: shine_dir.join("bin"),
@@ -830,6 +792,14 @@ mod tests {
         let dir = std::env::temp_dir().join("shine-test-bin-dir");
         let config = Config::new_for_test(&dir);
         assert_eq!(config.bin_dir(), dir.join("bin"));
+        assert_eq!(config.shine_dir(), dir);
+        assert_eq!(config.home_dir, dir);
+        assert_eq!(config.config_path(), dir.join("config.toml"));
+        assert_eq!(config.presets_dir(), dir.join("presets"));
+        assert_eq!(config.env, default_env_map());
+        let base = Config::defaults_at(dir.clone(), dir.join(".shine"));
+        assert!(base.env.is_empty());
+        assert_eq!(base.config_path(), dir.join(".shine/config.toml"));
     }
 
     #[test]

@@ -2081,9 +2081,10 @@ installation. Reinstallation keeps the previous switch. A toggle with no effecti
 edit to the selected layer preserves its original bytes.
 Only first creation of the global config stamps the current runtime schema.
 
-After waiting for the child, proxy execution reuses `workspace::finish_command_status`, also used
-by environment commands and live Bun. Numeric exit codes remain unchanged; Unix signal termination
-becomes `128 + signal`. Spawn errors retain their existing context and child streams remain inherited.
+After waiting for the child, proxy execution uses `proc::finish_command_status`, shared with
+environment commands, Live Bun, SSH and tasks. Each caller completes its own cleanup first.
+Numeric exit codes remain unchanged and Unix signal termination becomes `128 + signal`.
+Spawn errors retain their existing context and child streams remain inherited.
 
 ## SSH transfer control channel
 

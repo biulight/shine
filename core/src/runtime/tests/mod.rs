@@ -7,11 +7,44 @@ mod shell_inspection;
 
 pub(crate) mod privileged_contracts;
 
-use super::{FileMetadata, FileSystemObservationHost, HostError, InMemoryHost};
+use super::{FileMetadata, FileSystemObservationHost, HostError, HostOperation, InMemoryHost};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
+
+#[track_caller]
+pub(super) fn assert_only_reads_and_locks(operations: &[HostOperation]) {
+    for operation in operations {
+        assert!(
+            matches!(
+                operation,
+                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
+            ),
+            "unexpected host operation: {operation:?} in {operations:?}"
+        );
+    }
+}
+
+pub(super) fn ubuntu_dns_snapshot(items: &[(&str, &str)]) -> super::PresetSnapshot {
+    use std::fmt::Write as _;
+    let mut manifest = String::from("version = 2\n");
+    for (id, label) in items {
+        writeln!(manifest, "[[items]]\nid = '{id}'\nlabel = '{label}'").unwrap();
+        manifest.push_str(r"mode = 'managed'
+driver = 'split-dns'
+requires_admin = true
+required_env = ['DOMAIN', 'SERVERS']
+permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
+[items.config]
+domain_env = 'DOMAIN'
+servers_env = 'SERVERS'
+");
+    }
+    super::PresetSnapshot::builder(super::PresetSourceKind::Embedded)
+        .file("sys/ubuntu/shine.toml", manifest.into_bytes())
+        .build()
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ChangingInputs(std::sync::Arc<std::sync::atomic::AtomicBool>);

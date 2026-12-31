@@ -50,7 +50,17 @@ async fn review(
                 .plan_recovery_remove_managed_json(action, &manifest, state, planning)
                 .await
         }
-        _ => panic!("expected an action with a destination/rollback pair"),
+        ActionKindV1::RelocateManagedFile { .. } => {
+            runtime
+                .plan_recovery_relocate_managed_file(action, &manifest, state, planning)
+                .await
+        }
+        ActionKindV1::RelocateManagedJson { .. } => {
+            runtime
+                .plan_recovery_relocate_managed_json(action, &manifest, state, planning)
+                .await
+        }
+        _ => panic!("unexpected recovery action"),
     }
 }
 
@@ -206,6 +216,89 @@ async fn f18_json_recovery_rechecks_the_pair_before_restoring_keys() {
         let report = approve_and_recover(&runtime, &fresh).await;
         assert_eq!(report.summary.rolled_back, 1);
         assert!(host.metadata(&rollback).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn relocation_reads_and_fingerprints_remain_stable() {
+    use crate::action::{
+        ManagedFileRelocationBackupV1, ManagedFileRelocationSpecV1, ManagedJsonRelocationSpecV1,
+    };
+
+    let runtime = runtime();
+    let host = runtime.host();
+    let previous = runtime.context().home_dir.join("old");
+    let rollback = managed_file_rollback_path(&previous);
+    let desired = runtime.context().home_dir.join("new");
+    let mode = Some(0o100644);
+    // The original backup has already moved back. JSON has only unmanaged content left.
+    host.put_file(&previous, b"{}".to_vec());
+    host.put_file(&rollback, ORIGINAL.to_vec());
+    host.put_file(&desired, DESIRED.to_vec());
+    let file = DeclarativeActionV1::relocate_managed_file(
+        "move",
+        "app/demo",
+        "config",
+        ManagedFileRelocationSpecV1 {
+            previous_destination: previous.clone(),
+            previous_backup: Some(ManagedFileRelocationBackupV1 {
+                path: crate::install::backup_path(&previous),
+                hash: hash_content(b"{}"),
+                mode,
+            }),
+            desired_destination: desired.clone(),
+            previous_present: true,
+            previous_mode: mode,
+            previous_hash: hash_content(ORIGINAL),
+            desired_hash: hash_content(DESIRED),
+            previous_uses_env: false,
+            desired_uses_env: false,
+            previous_requires_admin: false,
+            desired_requires_admin: false,
+        },
+    );
+    let json = DeclarativeActionV1::relocate_managed_json(
+        "move",
+        "app/demo",
+        "config",
+        ManagedJsonRelocationSpecV1 {
+            previous_destination: previous.clone(),
+            desired_destination: desired.clone(),
+            previous_present: true,
+            previous_mode: mode,
+            previous_original_hash: Some(hash_content(ORIGINAL)),
+            previous_receipt_hash: managed_json_hash(ORIGINAL, &json_keys()).unwrap(),
+            previous_managed_keys: json_keys(),
+            desired_managed_hash: managed_json_hash(DESIRED, &json_keys()).unwrap(),
+            desired_managed_keys: json_keys(),
+            personal_keys: Default::default(),
+            previous_personal_keys: Default::default(),
+            previous_uses_env: false,
+            desired_uses_env: false,
+        },
+    );
+    let reads = [previous, rollback.clone(), desired].map(HostOperation::Read);
+    for (action, expected) in [
+        (
+            &file,
+            "03fac878f1f7bdec841655eae84a040e1be1eeaacdce5544515ffbebcbe949d5",
+        ),
+        (
+            &json,
+            "95e98967dbddc43fc4b225a0ab62a17c1c76e1f7aa2cad9b8abd82e23e907c97",
+        ),
+    ] {
+        let since = host.operations().len();
+        host.fail_next_read(&rollback);
+        assert!(review(&runtime, action, &mut planning()).await.is_err());
+        assert_eq!(host.operations()[since..], reads[..2]);
+
+        let since = host.operations().len();
+        let mut plan = planning();
+        review(&runtime, action, &mut plan).await.unwrap();
+        assert!(!plan.blocked);
+        assert_eq!(host.operations()[since..], reads);
+        assert_eq!(plan.state.finish().as_hex(), expected);
     }
 }
 

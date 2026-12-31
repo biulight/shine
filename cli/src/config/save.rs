@@ -1,6 +1,5 @@
 //! Config persistence: coordinated atomic writes and raw-layer delta saves.
 
-use crate::output::escape_controls;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -150,18 +149,7 @@ impl Config {
         let config_path = self.resolve_config_path_for_save()?;
         guard.verify_for(self, &config_path)?;
         // Validate and parse the same regular-file preimage under the shared lock.
-        let current = super::ConfigInput::capture(&config_path).await?;
-        if let Some(input) = self
-            .config_inputs
-            .iter()
-            .find(|input| input.path == config_path)
-            && input != &current
-        {
-            bail!(
-                "configuration changed at {}; retry the command",
-                escape_controls(&config_path.display().to_string())
-            );
-        }
+        let current = self.capture_checked_input(&config_path).await?;
         let toml_str =
             if let Some(existing) = current.contents.as_deref().filter(|text| !text.is_empty()) {
                 let mut doc: toml_edit::DocumentMut = existing

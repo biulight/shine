@@ -4450,6 +4450,26 @@ fn default_registry_aliases_preserve_task_identity_without_initializing_presets(
     assert!(!f.0.join("other").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn task_propagates_child_signal_as_exit_code() {
+    let f = Fixture::new();
+    f.cache_stable_version("state");
+    f.run_expect_code(
+        &[
+            "task",
+            "save",
+            "signal",
+            "--",
+            "/bin/sh",
+            "-c",
+            "kill -TERM $$",
+        ],
+        0,
+    );
+    f.run_expect_code(&["run", "signal"], 128 + libc::SIGTERM);
+}
+
 #[test]
 fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
     let fixture = Fixture::new();
@@ -6083,6 +6103,10 @@ fn inactive_mirror_rejects_early_scaffolds_without_loading_configuration() {
     assert!(escaped.is_empty(), "{escaped:?}");
 }
 
+fn pack_demo_to(f: &Fixture, path: &str) {
+    f.run_expect_code(&["preset", "pack", "app/demo", "--output", path], 0);
+}
+
 fn assert_pack_preserves_lock(f: &Fixture, declared: &str, physical: &str, relative: &str) {
     let path = f.0.join(physical).join(relative);
     let held = fs::File::create_new(&path).unwrap();
@@ -6128,16 +6152,7 @@ fn f16_review_maintenance_alias_keeps_the_held_lock_identity() {
             &format!("{scope}/{name}"),
         );
     }
-    f.run_expect_code(
-        &[
-            "preset",
-            "pack",
-            "app/demo",
-            "--output",
-            "outside/custom.lock",
-        ],
-        0,
-    );
+    pack_demo_to(&f, "outside/custom.lock");
 }
 
 #[test]
@@ -6147,16 +6162,7 @@ fn f16_account_lock_survives_force_pack_through_its_physical_parent() {
     fs::create_dir(&account).unwrap();
     mirror_directory_link(&account, &f.0.join("home/.shine"));
     assert_pack_preserves_lock(&f, "home/.shine", "account-state", "sys-profile.lock");
-    f.run_expect_code(
-        &[
-            "preset",
-            "pack",
-            "app/demo",
-            "--output",
-            "other/sys-profile.lock",
-        ],
-        0,
-    );
+    pack_demo_to(&f, "other/sys-profile.lock");
     assert!(f.0.join("other/sys-profile.lock").is_file());
 }
 
@@ -6194,16 +6200,7 @@ fn f16_account_directory_links_cannot_be_replaced_by_force_pack() {
             b"keep"
         );
     }
-    f.run_expect_code(
-        &[
-            "preset",
-            "pack",
-            "app/demo",
-            "--output",
-            "home/.shine/profile/custom.json",
-        ],
-        0,
-    );
+    pack_demo_to(&f, "home/.shine/profile/custom.json");
     assert!(profile.join("custom.json").is_file());
 }
 
@@ -6237,18 +6234,9 @@ fn f16_review_account_profile_owners_are_reserved_across_runtimes() {
                 assert_eq!(fs::read(&path).ok(), existing.then(|| b"owner".to_vec()));
             }
         }
-        f.run_expect_code(&["preset", "pack", "app/demo", "--output", &name], 0);
+        pack_demo_to(&f, &name);
     }
-    f.run_expect_code(
-        &[
-            "preset",
-            "pack",
-            "app/demo",
-            "--output",
-            "profile-store/custom.json",
-        ],
-        0,
-    );
+    pack_demo_to(&f, "profile-store/custom.json");
 }
 
 #[test]
@@ -6288,7 +6276,7 @@ fn f16_pack_checks_resolved_control_paths_without_loading_settings() {
         assert_eq!(upgrade_tree_state(&state), before);
     }
     for target in ["alias/custom.lock", "config-write.lock"] {
-        f.run_expect_code(&["preset", "pack", "app/demo", "--output", target], 0);
+        pack_demo_to(&f, target);
         assert!(f.0.join(target).is_file());
     }
 }
@@ -17944,9 +17932,36 @@ fn uninstall_manager_path(fixture: &Fixture) -> std::ffi::OsString {
 }
 
 #[cfg(unix)]
+#[track_caller]
+fn wait_for_uninstall_lock(
+    child: &mut std::process::Child,
+    probe: &fs::File,
+    name: &str,
+    poll_ms: u64,
+) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => return,
+            Err(error) => panic!("checking {name}: {error}"),
+            Ok(()) => probe.unlock().unwrap(),
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "uninstall exited before locking {name}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "uninstall did not acquire {name}"
+        );
+        std::thread::sleep(Duration::from_millis(poll_ms));
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
-    use std::time::{Duration, Instant};
     let f = Fixture::new();
     let path = uninstall_manager_path(&f);
     let state = f.0.join("state");
@@ -17975,16 +17990,7 @@ fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
     blocker.try_lock().unwrap();
     let probe = fs::File::create(state.join("sys-lifecycle.lock")).unwrap();
     let mut child = uninstall();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match probe.try_lock() {
-            Err(fs::TryLockError::WouldBlock) => break,
-            Err(error) => panic!("{error}"),
-            Ok(()) => probe.unlock().unwrap(),
-        }
-        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_uninstall_lock(&mut child, &probe, "sys-lifecycle.lock", 10);
     fs::write(&journal, "interrupted").unwrap();
     drop(blocker);
     let result = child.wait_with_output().unwrap();
@@ -18052,7 +18058,6 @@ fn f16_self_uninstall_queries_the_service_outside_final_locks() {
 mod self_uninstall_profiles {
     use super::*;
     use std::path::Path;
-    use std::time::{Duration, Instant};
 
     // SHELL, generated script, account startup file.
     type Profile = (&'static str, &'static str, &'static str);
@@ -18381,16 +18386,7 @@ mod self_uninstall_profiles {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                match probe.try_lock() {
-                    Err(fs::TryLockError::WouldBlock) => break,
-                    Err(error) => panic!("{error}"),
-                    Ok(()) => probe.unlock().unwrap(),
-                }
-                assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_uninstall_lock(&mut child, &probe, earlier, 10);
             let path = state.join("app-lifecycle.lock");
             fs::remove_file(&path).unwrap();
             let replacement = fs::File::create(&path).unwrap();
@@ -18443,23 +18439,7 @@ mod self_uninstall_profiles {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                match probe.try_lock() {
-                    Err(fs::TryLockError::WouldBlock) => break,
-                    Err(error) => panic!("checking {observe}: {error}"),
-                    Ok(()) => probe.unlock().unwrap(),
-                }
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "uninstall exited before locking"
-                );
-                assert!(
-                    Instant::now() < deadline,
-                    "uninstall did not acquire {observe}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_for_uninstall_lock(&mut child, &probe, observe, 20);
             match change {
                 Change::EditScript => fs::write(&script, "# personal edit\n").unwrap(),
                 Change::PathCopy => {

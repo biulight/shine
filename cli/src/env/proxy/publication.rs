@@ -353,7 +353,7 @@ async fn restart(root: &Path, kind: &str, point: usize, writes: usize) {
     probe_enabled(root, false, Some("b.exe")).await;
     assert_eq!(probe(root, false).await.unwrap(), root.join("b.exe"));
     assert!(fs::read(root.join("calls")).unwrap().is_empty());
-    uninstall_for_platform(&snapshot(root), "demo", true)
+    uninstall_reviewed(&snapshot(root), "demo", true, None)
         .await
         .unwrap();
     assert!(images(root).await[..3].iter().all(Option::is_none));

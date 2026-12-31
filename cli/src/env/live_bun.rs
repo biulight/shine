@@ -1,5 +1,5 @@
 //! Receipt-prepared Bun launch; no workspace discovery or nested Shine invocation.
-use super::workspace::{command_builder, finish_command_status, resolve_explicit_values};
+use super::workspace::{command_builder, resolve_explicit_values};
 use crate::{config::Config, lifecycle_plan::RuntimeDirectory};
 use anyhow::{Context, Result};
 use std::{
@@ -75,7 +75,7 @@ pub(crate) async fn run_declared_bun(
     let result = launch_status(&command, &explicit).await;
     explicit.zeroize();
     match result {
-        Ok(status) => finish_command_status(status),
+        Ok(status) => crate::proc::finish_command_status(status),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()

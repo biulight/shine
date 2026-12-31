@@ -870,14 +870,7 @@ async fn sys_init_rejects_nonfile_phase_inputs_during_review() {
                 .await
                 .is_err()
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 

@@ -121,15 +121,15 @@ impl ConfigInput {
     }
 
     pub async fn verify(&self) -> Result<()> {
-        self.compare(Self::capture(&self.path).await?)
+        self.compare(&Self::capture(&self.path).await?)
     }
 
     pub(crate) fn verify_sync(&self) -> Result<()> {
-        self.compare(Self::capture_sync(&self.path)?)
+        self.compare(&Self::capture_sync(&self.path)?)
     }
 
-    fn compare(&self, current: Self) -> Result<()> {
-        if current != *self {
+    fn compare(&self, other: &Self) -> Result<()> {
+        if self != other {
             bail!(
                 "configuration changed at {}; retry the command",
                 escape_controls(&self.path.display().to_string())
@@ -236,20 +236,20 @@ impl Config {
         Ok((layers, inputs))
     }
 
+    pub(super) async fn capture_checked_input(&self, path: &Path) -> Result<ConfigInput> {
+        let current = ConfigInput::capture(path).await?;
+        if let Some(before) = self.config_inputs.iter().find(|i| i.path == path) {
+            current.compare(before)?;
+        }
+        Ok(current)
+    }
+
     async fn capture_env_layer(
         &self,
         kind: EnvLayerKind,
         path: PathBuf,
     ) -> Result<(EnvLayer, ConfigInput)> {
-        let input = ConfigInput::capture(&path).await?;
-        if let Some(before) = self.config_inputs.iter().find(|i| i.path == path)
-            && before != &input
-        {
-            bail!(
-                "configuration changed at {}; retry the command",
-                escape_controls(&path.display().to_string())
-            );
-        }
+        let input = self.capture_checked_input(&path).await?;
         if kind == EnvLayerKind::Overlay
             && input.contents.is_some()
             && let Some((url, branch, dir)) = self.active_overlay_git_source()

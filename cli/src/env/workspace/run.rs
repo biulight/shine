@@ -2,9 +2,8 @@
 use super::{
     BTreeMap, Config, Context, OsString, Path, Result, SensitiveValues, Zeroize, bail, cache,
     capture_sources, command_builder, compile_captured_sources, file_groups,
-    find_workspace_optional, finish_command_status, local_cache, merge_broker_values,
-    parse_workspace, preflight_sources, resolve_seal_encryption, resolve_sources, secret,
-    snapshot_for_broker, validate_mode,
+    find_workspace_optional, local_cache, merge_broker_values, parse_workspace, preflight_sources,
+    resolve_seal_encryption, resolve_sources, secret, snapshot_for_broker, validate_mode,
 };
 use crate::env::{StoredValue, parse_env_specs, stored_value_from_map};
 
@@ -287,7 +286,7 @@ pub(super) async fn run_command(
     let status = command_status(command, &values, override_process_env, &explicit).await;
     drop(values);
     drop(explicit);
-    finish_command_status(status?)
+    crate::proc::finish_command_status(status?)
 }
 
 pub(super) async fn command_status(

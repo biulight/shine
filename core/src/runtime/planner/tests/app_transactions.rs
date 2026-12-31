@@ -180,14 +180,7 @@ async fn waiting_app_install_revalidates_approval_before_preparation_effects() {
     drop(guard);
     let error = pending.await.unwrap_err();
     assert!(error.is::<crate::plan::PlanApprovalError>(), "{error:#}");
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|operation| matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(
         runtime.host().read(&destination).await.unwrap(),
         b"concurrent-user-file"

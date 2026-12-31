@@ -54,7 +54,7 @@ impl ProxyManifest {
         match (self.entry(command, windows)?, rule.map(|r| &r.mapping)) {
             (
                 Some(Receipt::Bound {
-                    format,
+                    format: _,
                     target,
                     binding,
                     migration: None,
@@ -66,7 +66,6 @@ impl ProxyManifest {
                 }),
             ) => {
                 validate_install_command(command, windows)?;
-                ensure!(format == FORMAT && target.is_absolute(), "{REBIND}");
                 let root = absolute_path(config.shine_dir().to_owned())?;
                 let expected = proof(&root, command, target, grant_id, mappings, *source, windows)?;
                 ensure!(binding == &expected, "{REBIND}");

@@ -50,6 +50,21 @@ impl Fixture {
         .arg(self.0.join("state"));
         cmd
     }
+    fn proxy_install(&self, name: &str, key: &str, target: &Path) -> Command {
+        let mut cmd = self.command(false);
+        cmd.env("PATH", self.0.join("tools"))
+            .args([
+                "env",
+                "proxy",
+                "install",
+                name,
+                "--with",
+                key,
+                "--expect-target",
+            ])
+            .arg(target);
+        cmd
+    }
     fn run(&self, project: bool, args: &[&str]) -> Output {
         self.command(project)
             .arg("env")
@@ -975,18 +990,7 @@ fn f17_proxy_rebind_retains_the_source_until_explicitly_changed() {
     let target = tools.join(format!("demo{}", std::env::consts::EXE_SUFFIX));
     fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
     let install = |source: Option<&str>| {
-        let mut cmd = f.command(false);
-        cmd.env("PATH", &tools)
-            .args([
-                "env",
-                "proxy",
-                "install",
-                "demo",
-                "--with",
-                "TOKEN",
-                "--expect-target",
-            ])
-            .arg(&target);
+        let mut cmd = f.proxy_install("demo", "TOKEN", &target);
         if let Some(source) = source {
             cmd.args(["--source", source]);
         }
@@ -1410,18 +1414,7 @@ fn f17_proxy_rechecks_the_reviewed_file_after_waiting_for_the_config_lock() {
         "state/bin/demo",
     ];
     let before = files.map(|p| f.read(p));
-    let mut cmd = f.command(false);
-    cmd.env("PATH", f.0.join("tools"))
-        .args([
-            "env",
-            "proxy",
-            "install",
-            "demo",
-            "--with",
-            "OTHER",
-            "--expect-target",
-        ])
-        .arg(&target);
+    let mut cmd = f.proxy_install("demo", "OTHER", &target);
     let result = during_proxy_lock_wait(&f, &mut cmd, || {
         fs::rename(&target, f.0.join("original")).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
@@ -1979,21 +1972,7 @@ fn f02_proxy_missing_launchers_require_explicit_repair_or_removal() {
         assert!(!f.0.join("state/bin").exists());
         assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
         if legacy {
-            let out = f
-                .command(false)
-                .env("PATH", f.0.join("tools"))
-                .args([
-                    "env",
-                    "proxy",
-                    "install",
-                    "probe",
-                    "--with",
-                    "VALUE",
-                    "--expect-target",
-                ])
-                .arg(&target)
-                .output()
-                .unwrap();
+            let out = f.proxy_install("probe", "VALUE", &target).output().unwrap();
             assert!(out.status.success(), "{out:?}");
             assert!(f.read("state/bin/probe").contains("__launch -- 'probe'"));
             assert!(
@@ -2058,18 +2037,7 @@ fn f01_windows_proxy_binds_the_exe_and_rejects_a_shadowed_target() {
     fs::copy(&interpreter, &plain).unwrap();
     let install = |expected: &Path| {
         let output = f
-            .command(false)
-            .env("PATH", &tools)
-            .args([
-                "env",
-                "proxy",
-                "install",
-                "probe",
-                "--with",
-                "VALUE",
-                "--expect-target",
-            ])
-            .arg(expected)
+            .proxy_install("probe", "VALUE", expected)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -2542,22 +2510,7 @@ fn f05_proxy_duplicate_management_requires_explicit_repair_and_preserves_disable
     let target = legacy_installation(&f, "demo");
     let receipt = f.read("state/proxy-manifest.toml");
     let launcher = f.read("state/bin/demo");
-    let install = || {
-        f.command(false)
-            .env("PATH", f.0.join("tools"))
-            .args([
-                "env",
-                "proxy",
-                "install",
-                "demo",
-                "--with",
-                "NEW",
-                "--expect-target",
-            ])
-            .arg(&target)
-            .output()
-            .unwrap()
-    };
+    let install = || f.proxy_install("demo", "NEW", &target).output().unwrap();
     let keep = "[[env_proxy]]\ncommand='demo'\nwith=['VALUE']\nenabled=false # retain\n";
     let other = "[[env_proxy]]\ncommand='demo'\nwith=['OTHER']\n";
     for input in [
@@ -2722,21 +2675,7 @@ fn broken_managed_overlay_blocks_automatic_fallback_but_absence_is_allowed() {
         "schema_version=3\npresets_overlay_git='fixture'\n[env]\nTOKEN='PRIVATE_USER_CANARY'\n",
     );
     let target = legacy_installation(&f, "demo");
-    let install = f
-        .command(false)
-        .env("PATH", f.0.join("tools"))
-        .args([
-            "env",
-            "proxy",
-            "install",
-            "demo",
-            "--with",
-            "TOKEN",
-            "--expect-target",
-        ])
-        .arg(&target)
-        .output()
-        .unwrap();
+    let install = f.proxy_install("demo", "TOKEN", &target).output().unwrap();
     assert!(install.status.success(), "{install:?}");
     #[cfg(unix)]
     let args = ["proxy", "__launch", "--", "demo", "-c", "echo ok"];

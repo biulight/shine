@@ -574,10 +574,7 @@ async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
     context.shell = ShellType::Zsh;
     let error = runtime.plan_sys_bootstrap(bootstrap).await.unwrap_err();
     assert!(error.to_string().contains("captured shell"), "{error:#}");
-    assert!(runtime.host().operations().iter().all(|op| matches!(
-        op,
-        HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-    )));
+    assert_only_reads_and_locks(&runtime.host().operations());
 }
 
 #[tokio::test]
@@ -774,50 +771,11 @@ async fn sys_profile_recovery_restores_owned_blocks_and_preserves_later_user_edi
 
 #[tokio::test]
 async fn bulk_managed_sys_upgrade_plans_recorded_items_without_requiring_profiles() {
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file(
-            "sys/ubuntu/shine.toml",
-            br#"version = 2
-[[items]]
-id = 'enabled'
-label = 'Enabled'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['DOMAIN', 'SERVERS']
-permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
-[items.config]
-domain_env = 'DOMAIN'
-servers_env = 'SERVERS'
-[[items]]
-id = 'disabled'
-label = 'Disabled'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['DOMAIN', 'SERVERS']
-permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
-[items.config]
-domain_env = 'DOMAIN'
-servers_env = 'SERVERS'
-[[items]]
-id = 'available'
-label = 'Unrecorded'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['DOMAIN', 'SERVERS']
-permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
-[items.config]
-domain_env = 'DOMAIN'
-servers_env = 'SERVERS'
-"#
-            .to_vec(),
-        )
-        .file("sys/ubuntu/enabled.txt", b"enabled".to_vec())
-        .file("sys/ubuntu/disabled.txt", b"disabled".to_vec())
-        .file("sys/ubuntu/available.txt", b"available".to_vec())
-        .build();
+    let snapshot = crate::runtime::tests::ubuntu_dns_snapshot(&[
+        ("enabled", "Enabled"),
+        ("disabled", "Disabled"),
+        ("available", "Unrecorded"),
+    ]);
     let mut runtime = runtime(snapshot);
     runtime.context_mut_for_test().env.extend([
         ("DOMAIN".into(), "corp.test".into()),
@@ -868,10 +826,11 @@ servers_env = 'SERVERS'
             .any(|step| step.target == "sys/enabled")
     );
     let approval = PlanApprovalV1::for_reviewed_plan(&selected).unwrap();
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("sys-manifest.toml"),
-        b"schema_version=1\nentries=[]\n".to_vec(),
-    );
+    let manifest = runtime.context().shine_dir.join("sys-manifest.toml");
+    let empty = b"schema_version=1\nentries=[]\n";
+    let host = runtime.host();
+    host.put_file(&manifest, empty.to_vec());
+    let since = host.operations().len();
     let err = runtime
         .run_managed_sys_approved(
             disabled,
@@ -885,13 +844,10 @@ servers_env = 'SERVERS'
         err.to_string().contains("shine sys enable disabled"),
         "{err:#}"
     );
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().home_dir.join(".config/disabled.txt"))
-            .await
-            .is_err()
-    );
+    assert_only_reads_and_locks(&host.operations()[since..]);
+    assert_eq!(host.read(&manifest).await.unwrap(), empty);
+    let target = std::path::Path::new("/etc/systemd/resolved.conf.d/shine-split-dns-disabled.conf");
+    assert!(host.metadata(target).await.unwrap_err().is_not_found());
 }
 
 #[tokio::test]
@@ -2373,16 +2329,7 @@ target = '~/.config/managed.txt'
             report.lifecycle.outcomes[0].diagnostic_codes,
             ["sys_admin_not_authorized"]
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|operation| matches!(
-                    operation,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                )),
-            "{:?}",
-            &runtime.host().operations()[since..]
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
         assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
         assert_eq!(
             SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
@@ -2659,14 +2606,7 @@ async fn waiting_sys_removal_rechecks_app_ownership_before_any_effect() {
     drop(guard);
     let error = pending.await.unwrap_err();
     assert!(error.is::<crate::plan::PlanApprovalError>(), "{error:#}");
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
 }
 
@@ -3665,14 +3605,7 @@ async fn sys_profile_approval_binds_unselected_path_integrations() {
                 ),
                 "{operation:?}: {before}"
             );
-            assert!(
-                runtime.host().operations()[since..]
-                    .iter()
-                    .all(|op| matches!(
-                        op,
-                        HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                    ))
-            );
+            assert_only_reads_and_locks(&runtime.host().operations()[since..]);
             assert_eq!(runtime.host().read(&path).await.unwrap(), changed);
         }
     }
@@ -3724,14 +3657,7 @@ async fn sys_profile_rechecks_app_startup_claim_before_any_profile_write() {
             .await
             .unwrap_err();
         assert!(err.is::<crate::plan::PlanApprovalError>());
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
         assert_eq!(runtime.host().read(&path).await.unwrap(), b"# personal\n");
     }
 }
@@ -3789,14 +3715,7 @@ async fn disabling_unrecorded_sys_profile_is_a_receipt_free_noop() {
         report.outcome.unwrap().status,
         crate::runtime::SysItemStatus::Skipped
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -3954,14 +3873,7 @@ async fn composed_sys_profile_checks_app_claims_even_with_current_startup_blocks
                 .await
                 .is_err()
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 
@@ -3999,14 +3911,7 @@ async fn occupied_sys_profile_rollback_blocks_before_phase_publication() {
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -4048,14 +3953,7 @@ async fn sys_profile_preserves_paths_claimed_by_managed_sys_receipts() {
                 .await
                 .is_err()
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 
@@ -4081,14 +3979,7 @@ async fn directory_at_sys_profile_cleanup_path_stops_before_publication() {
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 pub(super) async fn record_sys_file_owner(runtime: &CoreRuntime<InMemoryHost>, path: &Path) {
@@ -4124,14 +4015,7 @@ async fn sys_receipt_protects_shell_profile_on_completion_install_and_uninstall(
         );
     }
     assert!(runtime.install_shell_completion(false).await.is_err());
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(runtime.host().read(&profile).await.unwrap(), b"managed");
 }
 
@@ -4249,14 +4133,7 @@ async fn bootstrap_rejects_linked_startup_file_before_install_or_admin() {
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -4788,14 +4665,7 @@ async fn missing_catalog_cannot_silently_disable_another_enabled_integration() {
                 .is_err()
         );
     }
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     full.set_sys_profile_approved(request, &approval)
         .await
         .unwrap();

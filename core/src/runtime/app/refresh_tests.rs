@@ -1,6 +1,6 @@
 //! Refresh phase contracts through the approved production entry point.
 use super::*;
-use crate::runtime::tests::poll_once;
+use crate::runtime::tests::{assert_only_reads_and_locks, poll_once};
 use crate::runtime::{
     AppRefreshPlanRequest, HostOperation, InMemoryHost, NullObserver, PresetSnapshot,
     PresetSourceKind, ProcessOutput, RuntimeContext, RuntimePlatform,
@@ -255,19 +255,6 @@ fn queue_successful_output(host: &InMemoryHost, stdout: &[u8]) {
         stdout: stdout.to_vec(),
         ..Default::default()
     }));
-}
-
-#[track_caller]
-fn assert_only_reads_and_locks(operations: &[HostOperation]) {
-    for operation in operations {
-        assert!(
-            matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ),
-            "unexpected host operation: {operation:?}"
-        );
-    }
 }
 
 #[tokio::test]

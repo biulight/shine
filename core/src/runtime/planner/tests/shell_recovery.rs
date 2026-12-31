@@ -126,14 +126,7 @@ async fn mirror_blocks_launcher_redirect_during_lock_wait() {
     let start = runtime.host().operations().len();
     drop(guard);
     assert!(pending.await.is_err());
-    assert!(
-        runtime.host().operations()[start..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[start..]);
     assert!(
         runtime
             .host()
@@ -984,14 +977,7 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     assert!(preview.to_string().contains("recover"));
     let denied = runtime.install_shell_completion(false).await.unwrap_err();
     assert!(denied.to_string().contains("shell recover"), "{denied:#}");
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(
         runtime
             .plan_shell_operation_recovery()
@@ -3449,14 +3435,7 @@ async fn stage36_install_binds_shared_receipts_but_not_unrelated_categories() {
         error.downcast_ref::<crate::plan::PlanApprovalError>(),
         Some(&crate::plan::PlanApprovalError::PlanChanged)
     );
-    assert!(
-        rt.host().operations()[start..].iter().all(|op| matches!(
-            op,
-            HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-        )),
-        "{:?}",
-        &rt.host().operations()[start..]
-    );
+    assert_only_reads_and_locks(&rt.host().operations()[start..]);
     assert_eq!(shell_manifest(&rt).await, manifest);
 }
 
@@ -4049,10 +4028,7 @@ async fn stage38_legacy_launcher_changes_invalidate_approval_under_lock() {
                 ),
                 "{operation:?} {change}: {err:#}"
             );
-            assert!(rt.host().operations()[start..].iter().all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            )));
+            assert_only_reads_and_locks(&rt.host().operations()[start..]);
         }
     }
 }

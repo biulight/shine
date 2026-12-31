@@ -353,7 +353,7 @@ pub async fn handle_ssh(
             &wrapped_command,
             remote_command.is_empty(),
         ));
-        return finish_ssh_status(run_ssh_with_ctrl_c(&mut cmd).await?);
+        return crate::proc::finish_command_status(run_ssh_with_ctrl_c(&mut cmd).await?);
     }
 
     let token = uuid::Uuid::new_v4().to_string();
@@ -451,7 +451,7 @@ pub async fn handle_ssh(
     session.shutdown().await;
     drop(session);
 
-    finish_ssh_status(status?)
+    crate::proc::finish_command_status(status?)
 }
 
 async fn run_ssh_with_ctrl_c_broker(
@@ -490,22 +490,6 @@ async fn run_ssh_with_ctrl_c(
         _ = tokio::signal::ctrl_c() => ssh_run.await,
     }
     .context("failed to run ssh")
-}
-
-fn finish_ssh_status(status: std::process::ExitStatus) -> Result<()> {
-    if status.success() {
-        return Ok(());
-    }
-    if let Some(code) = status.code() {
-        std::process::exit(code);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::exit(128 + status.signal().unwrap_or(1));
-    }
-    #[cfg(not(unix))]
-    std::process::exit(1);
 }
 
 /// Resolves only explicitly selected config values. Plaintext selection is

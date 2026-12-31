@@ -1,5 +1,12 @@
 # Lessons Learned
 
+## Check the current driver's destination after a refused upgrade
+
+When the [managed upgrade test](../../core/src/runtime/planner/tests/sys.rs) switched to
+Ubuntu split DNS, checking the old `disabled.txt` path could miss a write to the resolver.
+Check the actual destination for absence, compare the manifest bytes and inspect the host
+operations since the approval became stale. This also catches writes followed by rollback.
+
 ## 2026-12-31 — Test preview flags against conflicting arguments
 
 Clap can waive an argument requirement when another flag conflicts with the required

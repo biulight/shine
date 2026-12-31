@@ -278,7 +278,7 @@ pub async fn set_enabled(
 
 pub async fn uninstall(config: &Config, command: &str) -> Result<()> {
     validate_command(command)?;
-    uninstall_for_platform(config, command, cfg!(windows)).await
+    uninstall_reviewed(config, command, cfg!(windows), None).await
 }
 
 /// Self removal can review a Shell operation after it removes global rules.
@@ -304,10 +304,6 @@ pub(crate) async fn reload_after_removal(
         "configuration changed while removing proxies; retry self uninstall"
     );
     Ok(current)
-}
-
-async fn uninstall_for_platform(config: &Config, command: &str, windows: bool) -> Result<()> {
-    uninstall_reviewed(config, command, windows, None).await
 }
 
 pub(crate) async fn installed_commands(config: &Config) -> Result<Vec<String>> {
@@ -344,33 +340,14 @@ async fn uninstall_reviewed(
     windows: bool,
     review: Option<(bool, bool)>,
 ) -> Result<()> {
-    uninstall_with(
-        config,
-        command,
-        windows,
-        review,
-        |yes| crate::self_install::confirm_removal("Remove this proxy?", yes),
-        |_, _| Ok(()),
-    )
-    .await
-}
-
-async fn uninstall_with(
-    config: &Config,
-    command: &str,
-    windows: bool,
-    review: Option<(bool, bool)>,
-    confirm: impl FnOnce(bool) -> Result<()>,
-    hook: impl FnMut(&Path, bool) -> Result<()>,
-) -> Result<()> {
     transaction::run(
         config,
         command,
         windows,
         Operation::Remove(review),
         None,
-        confirm,
-        hook,
+        |yes| crate::self_install::confirm_removal("Remove this proxy?", yes),
+        |_, _| Ok(()),
     )
     .await
 }
@@ -401,7 +378,7 @@ pub async fn exec(
         },
     )
     .await?;
-    super::workspace::finish_command_status(child.wait().await?)
+    crate::proc::finish_command_status(child.wait().await?)
 }
 
 // Only final verification and synchronous spawn run under the second pair of
@@ -1303,7 +1280,7 @@ mod tests {
                 assert!(!text.contains("PROXY_DOCUMENT_CANARY"), "{text}");
                 assert!(text.contains("parsing env proxy"), "{text}");
                 if manifest != "[entries]\n" {
-                    let error = uninstall_for_platform(&config, "demo", windows)
+                    let error = uninstall_reviewed(&config, "demo", windows, None)
                         .await
                         .unwrap_err();
                     let text = format!("{error:#}\n{error:?}");
@@ -1681,7 +1658,7 @@ mod tests {
             entries: BTreeMap::from([(command.to_owned(), Receipt::Legacy(target))]),
         };
         std::fs::write(manifest_path(&root), toml::to_string(&manifest).unwrap()).unwrap();
-        uninstall_for_platform(&config, command, true)
+        uninstall_reviewed(&config, command, true, None)
             .await
             .unwrap();
         assert!(files.iter().all(|file| !file.declared().exists()));
@@ -1920,7 +1897,11 @@ mod tests {
                 let path = config.bin_dir().join(candidate);
                 launchers.push((path.clone(), tokio::fs::read(path).await.unwrap()));
             }
-            assert!(uninstall_for_platform(&config, "demo", true).await.is_err());
+            assert!(
+                uninstall_reviewed(&config, "demo", true, None)
+                    .await
+                    .is_err()
+            );
             assert_eq!(proxy_state_bytes(&config).await, state_before);
             for (path, bytes) in launchers {
                 assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
@@ -2042,7 +2023,9 @@ mod tests {
         );
         drop(guard);
         install.await.unwrap();
-        uninstall_for_platform(&config, "demo", true).await.unwrap();
+        uninstall_reviewed(&config, "demo", true, None)
+            .await
+            .unwrap();
         let manifest = load_manifest(&dir).await.unwrap();
         assert_eq!(manifest.entries.len(), 1);
         let loaded = load_proxy_fixture(&config).await.unwrap();
@@ -2068,11 +2051,12 @@ mod tests {
             let index = paths.iter().position(|p| p.declared() == changed).unwrap();
             let edit = &mut expected[index].as_mut().unwrap().bytes;
             edit.extend_from_slice(b"\n# concurrent change\n");
-            let result = uninstall_with(
+            let result = transaction::run(
                 &config,
                 "demo",
                 true,
-                Some((false, false)),
+                Operation::Remove(Some((false, false))),
+                None,
                 |_| {
                     let open = |name| {
                         fs::File::options()
@@ -2123,11 +2107,12 @@ mod tests {
         for (index, failed) in paths.iter().enumerate() {
             for after in [false, true] {
                 let review = after.then_some((false, true));
-                let error = uninstall_with(
+                let error = transaction::run(
                     &config,
                     "demo",
                     true,
-                    review,
+                    Operation::Remove(review),
+                    None,
                     |_| Ok(()),
                     |path, visible| {
                         if path == failed.declared() && visible == after {
@@ -2159,10 +2144,11 @@ mod tests {
         let config = uninstall_fixture(&root).await;
         let paths = proxy_files(&config);
         let mut expected = capture_files(&paths).await.unwrap();
-        let error = uninstall_with(
+        let error = transaction::run(
             &config,
             "demo",
             true,
+            Operation::Remove(None),
             None,
             |_| unreachable!(),
             |path, visible| {
@@ -2224,11 +2210,12 @@ mod tests {
             let paths = proxy_files(&config);
             let before = capture_files(&paths).await.unwrap();
             let lock = config.shine_dir().join(name);
-            let error = uninstall_with(
+            let error = transaction::run(
                 &config,
                 "demo",
                 true,
-                Some((false, true)),
+                Operation::Remove(Some((false, true))),
+                None,
                 |_| Ok(()),
                 |_, visible| {
                     assert!(!visible);
@@ -2320,11 +2307,12 @@ mod tests {
         let paths = proxy_files(&config);
         let before = capture_files(&paths).await.unwrap();
         let old = root.join("old");
-        let error = uninstall_with(
+        let error = transaction::run(
             &config,
             "demo",
             true,
-            Some((false, false)),
+            Operation::Remove(Some((false, false))),
+            None,
             |_| {
                 fs::rename(&dir, &old)?;
                 fs::create_dir_all(config.bin_dir())?;
@@ -2356,10 +2344,11 @@ mod tests {
             }
             let paths = proxy_files(&config);
             let mut before = capture_files(&paths).await.unwrap();
-            let result = uninstall_with(
+            let result = transaction::run(
                 &config,
                 "demo",
                 true,
+                Operation::Remove(None),
                 None,
                 |_| unreachable!(),
                 |name, visible| {
@@ -2389,7 +2378,7 @@ mod tests {
         let guard = crate::config::lock_runtime(config.shine_dir())
             .await
             .unwrap();
-        let mut uninstall = Box::pin(uninstall_for_platform(&config, "demo", true));
+        let mut uninstall = Box::pin(uninstall_reviewed(&config, "demo", true, None));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(250), &mut uninstall)
                 .await
@@ -2416,7 +2405,9 @@ mod tests {
     async fn proxy_uninstall_removes_owned_launchers_rule_and_receipt() {
         let dir = crate::test_support::make_temp_dir("shine-proxy-uninstall-owned").await;
         let config = uninstall_fixture(&dir).await;
-        uninstall_for_platform(&config, "demo", true).await.unwrap();
+        uninstall_reviewed(&config, "demo", true, None)
+            .await
+            .unwrap();
         for name in ["demo", "demo.cmd", "demo.ps1"] {
             assert!(!config.bin_dir().join(name).exists());
         }
@@ -2824,7 +2815,9 @@ mod tests {
                         set_enabled(&config, "demo", false, project).await.unwrap();
                         before_uninstall = tokio::fs::read(&path).await.unwrap();
                     }
-                    _ => uninstall_for_platform(&config, "demo", true).await.unwrap(),
+                    _ => uninstall_reviewed(&config, "demo", true, None)
+                        .await
+                        .unwrap(),
                 }
                 assert_eq!(
                     tokio::fs::metadata(&path)

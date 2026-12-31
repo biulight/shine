@@ -10,6 +10,9 @@ use std::{
 #[cfg(unix)]
 use std::path::Path;
 
+#[path = "support/directory_link.rs"]
+mod directory_link;
+
 const PROBE: &str = r##"
 use std::{env,fs,io::{Read,Write},process::Command,time::Duration};
 fn barrier() {
@@ -2065,15 +2068,19 @@ fn policy_fixture(owner: &str, workspace: &str) -> Fixture {
         "version=3\n[env]\ndefault_mode='test'\nmodes=['test']\nfiles=['values.toml']\n[env.encryption]\n{workspace}\n[[file_groups.signing.files]]\nsource='.secrets/{{mode}}/key.enc'\ntarget='.signing/key'\n"
     )).unwrap();
     let data = B64.encode(b"age-encryption.org/v1\nversion=1\n[values]\nTEST_ALIAS='workspace'\n");
-    fs::write(
-        f.root.join("values.toml"),
-        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='age:{data}'\n"),
-    )
-    .unwrap();
+    f.write_alias_payload(&format!("age:{data}"));
     f
 }
 
 impl Fixture {
+    fn write_alias_payload(&self, data: &str) {
+        fs::write(
+            self.root.join("values.toml"),
+            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
+        )
+        .unwrap();
+    }
+
     fn policy_command(&self, args: &[&str]) -> Command {
         let home = self.root.join("home");
         fs::write(self.root.join("gpg-calls"), "").unwrap();
@@ -2265,21 +2272,7 @@ fn f09_cache_recovery_names_the_file_read_before_directory_retarget() {
         let replacement = f.root.join("second");
         fs::rename(alias, &original).unwrap();
         fs::create_dir(&replacement).unwrap();
-        let link = |target: &std::path::Path| {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(target, alias).unwrap();
-            #[cfg(windows)]
-            {
-                let out = Command::new("cmd.exe")
-                    .args(["/d", "/c", "mklink", "/J"])
-                    .arg(alias)
-                    .arg(target)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{out:?}");
-            }
-        };
-        link(&original);
+        directory_link::link_directory(&original, alias);
         let first = cache.canonicalize().unwrap();
         let before = fs::read(&first).unwrap();
         fs::copy(&first, replacement.join(cache.file_name().unwrap())).unwrap();
@@ -2289,7 +2282,7 @@ fn f09_cache_recovery_names_the_file_read_before_directory_retarget() {
         cmd.env("PROBE_FAIL_DECRYPT", "1");
         let out = f.during_seal(cmd, false, || {
             fs::rename(alias, f.root.join("old-link")).unwrap();
-            link(&replacement);
+            directory_link::link_directory(&replacement, alias);
         });
         let second = cache.canonicalize().unwrap();
         assert_ne!(first, second);
@@ -2518,11 +2511,7 @@ fn f09_cache_hybrid_age_requires_workspace_recipients() {
             },
         );
         let encrypted = hybrid_file_fixture(b"version=1\n[values]\nTEST_ALIAS='workspace'\n");
-        fs::write(
-            f.root.join("values.toml"),
-            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{encrypted}'\n"),
-        )
-        .unwrap();
+        f.write_alias_payload(&encrypted);
         f.cache_run();
         f.cache_run();
         let recipients = f.root.join("recipients");
@@ -3035,17 +3024,7 @@ fn f09_workspace_writes_inherit_only_the_selected_project_or_user() {
                 // Workspace value. A write warning or source retry is not a hit.
                 let age = f.root.join("age-calls");
                 fs::write(&age, "").unwrap();
-                let hit = f
-                    .policy_command(&[
-                        "run",
-                        "--workspace",
-                        "../custom.toml",
-                        "--",
-                        "probe",
-                        "read-alias",
-                    ])
-                    .output()
-                    .unwrap();
+                let hit = f.cache_command().output().unwrap();
                 assert_eq!(hit.stdout, b"workspace\n", "{hit:?}");
                 good(hit);
                 let calls = (
@@ -3149,11 +3128,7 @@ fn f14_workspace_without_with_keeps_gpg_independent_of_caller_identities() {
         ]
         .concat(),
     );
-    fs::write(
-        f.root.join("values.toml"),
-        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
-    )
-    .unwrap();
+    f.write_alias_payload(&data);
     f.cache_run();
     assert_eq!(
         fs::read_to_string(f.root.join("recipients")).unwrap(),
@@ -3358,11 +3333,7 @@ fn f08_workspace_decrypts_with_runtime_identity_on_miss_hit_export_and_reseal() 
                 B64.encode([b"age-encryption.org/v1\n".as_slice(), payload].concat())
             )
         };
-        fs::write(
-            f.root.join("values.toml"),
-            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
-        )
-        .unwrap();
+        f.write_alias_payload(&data);
         fs::write(
             f.root.join("shine.workspace.toml"),
             concat!(
@@ -3604,13 +3575,6 @@ fn f09_hybrid_file_group_checks_environment_before_auto_selection() {
     let log = f.root.join("called");
     let child = f.root.join("caller/child-started");
     let run = |path: &std::path::Path| run_hybrid_group(&f, path, "read-alias");
-    let write_source = |data: &str| {
-        fs::write(
-            &source,
-            format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
-        )
-        .unwrap();
-    };
     let reject = |bin: &std::path::Path, reason: &str| {
         let before = fs::read(&source).unwrap();
         let out = run(bin);
@@ -3624,7 +3588,7 @@ fn f09_hybrid_file_group_checks_environment_before_auto_selection() {
         assert_eq!(fs::read(&source).unwrap(), before);
         assert_eq!(fs::read_to_string(&cipher).unwrap(), original);
     };
-    write_source("hybrid:AA==");
+    f.write_alias_payload("hybrid:AA==");
     reject(&age_only, "truncated hybrid envelope");
     reject(&PROBE_BINARY.0, "truncated hybrid envelope");
     fs::write(&source, "[secret]\nTEST_ALIAS='pending'\n").unwrap();
@@ -3635,7 +3599,7 @@ fn f09_hybrid_file_group_checks_environment_before_auto_selection() {
     error(run(&PROBE_BINARY.0), "both hybrid backends are available");
     assert_eq!(fs::read_to_string(&log).unwrap(), "age version\n");
     assert!(!child.exists() && !f.root.join(".signing/key").exists());
-    write_source(&hybrid_file_fixture(
+    f.write_alias_payload(&hybrid_file_fixture(
         b"version=1\n[values]\nTEST_ALIAS='workspace'\n",
     ));
     let actions = f.root.join("age-calls");
@@ -3681,11 +3645,7 @@ fn f08_hybrid_auto_selection_checks_temp_before_any_backend_probe() {
             )
             .unwrap();
             let data = hybrid_file_fixture(b"version=1\n[values]\nTEST_ALIAS='synthetic'\n");
-            fs::write(
-                f.root.join("values.toml"),
-                format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{data}'\n"),
-            )
-            .unwrap();
+            f.write_alias_payload(&data);
             let mut command = f.command();
             command.args(["env", "run", "--mode", "test", "--", "probe", "read-alias"]);
             command
@@ -3860,11 +3820,7 @@ fn stage36_unresolved_windows_identity_cannot_fall_back_from_age_cache() {
         ]
         .concat(),
     );
-    fs::write(
-        f.root.join("values.toml"),
-        format!("version=1\n[secret]\nTEST_ALIAS=true\n[payload]\ndata='{payload}'\n"),
-    )
-    .unwrap();
+    f.write_alias_payload(&payload);
     let run = || {
         f.command()
             .env("HOME", &home)
@@ -3889,14 +3845,7 @@ fn stage36_unresolved_windows_identity_cannot_fall_back_from_age_cache() {
             warm.status.success() && log.exists() && child.exists(),
             "{warm:?}"
         );
-        let id = shine_core::digest::sha256_hex(
-            f.root
-                .canonicalize()
-                .unwrap()
-                .as_os_str()
-                .as_encoded_bytes(),
-        );
-        let cache = local.join("shine/projects").join(id).join("env-test.toml");
+        let cache = f.cache_file("");
         let mut doc: toml::Value = toml::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
         doc["modes"]["test"]["data"] = "age:YQ==".into();
         let before = toml::to_string(&doc).unwrap();

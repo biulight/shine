@@ -792,14 +792,7 @@ async fn completion_refuses_app_owned_startup_before_writing_either_profile() {
     let since = runtime.host().operations().len();
     let error = runtime.install_shell_completion(false).await.unwrap_err();
     assert!(error.to_string().contains("App"), "{error:#}");
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -815,14 +808,7 @@ async fn completion_checks_all_startup_markers_before_refreshing_managed_profile
         .put_file(&bad, b"# >>> shine >>>\npersonal\n".to_vec());
     let since = runtime.host().operations().len();
     assert!(runtime.install_shell_completion(false).await.is_err());
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(
-                op,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -923,14 +909,7 @@ async fn shell_uninstall_preserves_app_owned_profile_and_rollback_paths() {
                 .await
                 .is_err()
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 
@@ -1211,14 +1190,7 @@ async fn shell_deployment_rechecks_app_profile_claims_before_any_writes() {
                     .is_err()
             );
         }
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 

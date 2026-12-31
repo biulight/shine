@@ -3,7 +3,8 @@ mod inspection;
 mod refresh;
 pub(crate) use inspection::{LiveSys, ProfileStatus, check_updates, profile_update, warn_removed};
 pub(crate) use refresh::{
-    execute as execute_sys_review, managed_summary, migrate_profile, print_deferred,
+    execute as execute_sys_review, managed_request, managed_summary, migrate_profile,
+    print_deferred,
 };
 pub use refresh::{handle_detach, handle_item, handle_refresh};
 mod detect;

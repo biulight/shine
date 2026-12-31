@@ -591,7 +591,7 @@ pub async fn handle_run(config: &Config, command: &EnvRunCommand) -> Result<()> 
                     escape_controls(&format!("{error:#}"))
                 );
             }
-            finish_command_status(status)
+            crate::proc::finish_command_status(status)
         }
         Ok(_) => cleanup,
         Err(error) => {

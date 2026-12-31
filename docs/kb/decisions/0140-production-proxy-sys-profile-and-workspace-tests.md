@@ -5,8 +5,10 @@
 
 For 3.0, [joint grant publication](0218-proxy-publication.md) replaces the proxy
 installation path below. Exercise installation, repair and rollback through
-`transaction::run` with `Operation::Grant`. Construct historical files only as
-inputs to compatibility checks. Keep independent 2.14.2 launcher byte assertions.
+`transaction::run` with `Operation::Grant`. For removal, exercise `uninstall_reviewed`
+and inject failures directly into `transaction::run` with `Operation::Remove`.
+Construct historical files only as inputs to compatibility checks. Keep independent
+2.14.2 launcher byte assertions.
 
 ## Decision
 

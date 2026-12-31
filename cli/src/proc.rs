@@ -1,4 +1,4 @@
-//! Subprocess helpers shared by Git and the secret backends.
+//! Shared subprocess helpers and child exit status propagation.
 
 use anyhow::{Result, bail};
 
@@ -94,6 +94,23 @@ pub(crate) fn ensure_command(name: &str) -> Result<()> {
         bail!("{name} is not installed or not on PATH");
     }
     Ok(())
+}
+
+/// Call after cleanup. A nonzero exit bypasses Rust destructors.
+pub(crate) fn finish_command_status(status: std::process::ExitStatus) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::exit(128 + status.signal().unwrap_or(1));
+    }
+    #[cfg(not(unix))]
+    std::process::exit(1);
 }
 
 #[cfg(test)]

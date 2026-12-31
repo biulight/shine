@@ -187,22 +187,6 @@ pub(super) fn command_builder(
     Ok(child)
 }
 
-pub(super) fn finish_command_status(status: std::process::ExitStatus) -> Result<()> {
-    if status.success() {
-        return Ok(());
-    }
-    if let Some(code) = status.code() {
-        std::process::exit(code);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::exit(128 + status.signal().unwrap_or(1));
-    }
-    #[cfg(not(unix))]
-    std::process::exit(1);
-}
-
 fn absolute_from_current(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())

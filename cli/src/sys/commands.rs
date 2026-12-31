@@ -94,7 +94,7 @@ async fn print_legacy_file(
         );
     }
     let mut request =
-        super::refresh::managed_request(config, &entry.os_id, Some(entry.item_id.clone()), false);
+        super::managed_request(config, &entry.os_id, Some(entry.item_id.clone()), false);
     request.operation = shine_core::lifecycle::LifecycleOperation::Uninstall;
     let plan = runtime.plan_managed_sys(request).await;
     let status = match &plan {

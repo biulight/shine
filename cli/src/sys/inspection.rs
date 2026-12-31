@@ -1,4 +1,3 @@
-use super::refresh::managed_request;
 use super::*;
 use crate::config::Config;
 use crate::output::escape_controls;

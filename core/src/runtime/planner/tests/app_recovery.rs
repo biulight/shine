@@ -83,14 +83,7 @@ async fn second_install_receipt_failure_recovers_only_the_uncommitted_file() {
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|operation| matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(runtime.host().read(&journal).await.unwrap(), interrupted);
 
     let recovery = runtime.plan_app_operation_recovery().await.unwrap();
@@ -213,14 +206,7 @@ async fn second_removal_receipt_failure_preserves_the_first_committed_removal() 
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|operation| matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     assert_eq!(runtime.host().read(&journal).await.unwrap(), interrupted);
     let recovery = runtime.plan_app_operation_recovery().await.unwrap();
     approve_and_recover_app(&runtime, &recovery).await;

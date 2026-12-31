@@ -53,38 +53,7 @@ fn runtime(snapshot: PresetSnapshot) -> CoreRuntime<InMemoryHost> {
 
 #[tokio::test]
 async fn concurrent_managed_sys_installs_preserve_receipts_and_revalidate_approval() {
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file(
-            "sys/ubuntu/shine.toml",
-            br#"version = 2
-[[items]]
-id = 'a'
-label = 'A'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['DOMAIN', 'SERVERS']
-permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
-[items.config]
-domain_env = 'DOMAIN'
-servers_env = 'SERVERS'
-[[items]]
-id = 'b'
-label = 'B'
-mode = 'managed'
-driver = 'split-dns'
-requires_admin = true
-required_env = ['DOMAIN', 'SERVERS']
-permissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}
-[items.config]
-domain_env = 'DOMAIN'
-servers_env = 'SERVERS'
-"#
-            .to_vec(),
-        )
-        .file("sys/ubuntu/a.txt", b"a".to_vec())
-        .file("sys/ubuntu/b.txt", b"b".to_vec())
-        .build();
+    let snapshot = crate::runtime::tests::ubuntu_dns_snapshot(&[("a", "A"), ("b", "B")]);
     let mut runtime = runtime(snapshot);
     runtime.context_mut_for_test().env.extend([
         ("DOMAIN".into(), "corp.test".into()),
@@ -136,7 +105,8 @@ servers_env = 'SERVERS'
                 "/etc/systemd/resolved.conf.d/shine-split-dns-b.conf"
             ))
             .await
-            .is_err()
+            .unwrap_err()
+            .is_not_found()
     );
     let approval = review(&b).await;
     run(b, &approval).await.unwrap();

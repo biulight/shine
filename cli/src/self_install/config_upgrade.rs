@@ -7,9 +7,7 @@ use crate::{apps, colors, output, shells, sys};
 use anyhow::{Context, Result, bail};
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::plan::PermissionV1;
-use shine_core::runtime::{
-    AppPlanRequest, PlanningInputVersions, ShellPlanRequest, SysManagedPlanRequest,
-};
+use shine_core::runtime::{AppPlanRequest, ShellPlanRequest};
 use summary::{
     TargetUpgradeSummary, cache_updated, changed_shell_categories, config_upgrade_summary_parts,
 };
@@ -251,50 +249,53 @@ pub(crate) async fn finish_converged_upgrade(
     .await
 }
 
+fn shell_upgrade(config: &Config, target: Option<String>) -> Request {
+    Request::shell(
+        ShellPlanRequest {
+            operation: LifecycleOperation::Upgrade,
+            target,
+            force: false,
+            purge: false,
+            input_versions: Default::default(),
+        },
+        config,
+    )
+}
+
+fn app_upgrade(config: &Config, target: Option<String>, prune_stale: bool) -> Request {
+    Request::app(
+        AppPlanRequest {
+            operation: LifecycleOperation::Upgrade,
+            target,
+            force: false,
+            purge: false,
+            prune_stale,
+            adopt_json_keys: Default::default(),
+            input_versions: Default::default(),
+        },
+        config,
+    )
+}
+
 async fn upgrade_plan_requests(
     config: &Config,
     target: Option<&str>,
     prune_stale: bool,
-) -> Result<Vec<crate::lifecycle_plan::LifecyclePlanRequest>> {
-    use crate::lifecycle_plan::LifecyclePlanRequest;
+) -> Result<Vec<Request>> {
     if let Some(target) = target {
         return Ok(vec![
             target_upgrade_request(config, target, prune_stale).await?,
         ]);
     }
     let mut requests = vec![
-        LifecyclePlanRequest::shell(
-            ShellPlanRequest {
-                operation: LifecycleOperation::Upgrade,
-                target: None,
-                force: false,
-                purge: false,
-                input_versions: PlanningInputVersions::default(),
-            },
+        shell_upgrade(config, None),
+        app_upgrade(config, None, prune_stale),
+        Request::Sys(sys::managed_request(
             config,
-        ),
-        LifecyclePlanRequest::app(
-            AppPlanRequest {
-                operation: LifecycleOperation::Upgrade,
-                target: None,
-                force: false,
-                purge: false,
-                prune_stale,
-                adopt_json_keys: Default::default(),
-                input_versions: PlanningInputVersions::default(),
-            },
-            config,
-        ),
-        LifecyclePlanRequest::sys(
-            SysManagedPlanRequest {
-                skip_admin: false,
-                operation: LifecycleOperation::Upgrade,
-                os_id: sys::detect_os_id().await?,
-                target: None,
-                input_versions: PlanningInputVersions::default(),
-            },
-            config,
-        ),
+            &sys::detect_os_id().await?,
+            None,
+            false,
+        )),
     ];
     let runtime = crate::core_runtime::from_config(config).await?;
     let os_id = sys::detect_os_id().await?;
@@ -302,7 +303,7 @@ async fn upgrade_plan_requests(
     if let sys::ProfileStatus::Changed(profile) =
         sys::profile_update(config, &runtime, &os_id).await?
     {
-        requests.push(LifecyclePlanRequest::SysInit(profile));
+        requests.push(Request::SysInit(profile));
     }
     Ok(requests)
 }
@@ -330,8 +331,7 @@ async fn target_upgrade_request(
     config: &Config,
     target: &str,
     prune_stale: bool,
-) -> Result<crate::lifecycle_plan::LifecyclePlanRequest> {
-    use crate::lifecycle_plan::LifecyclePlanRequest;
+) -> Result<Request> {
     use crate::shim::{PresetKind, resolve_preset_kind};
     if target.trim().is_empty() {
         bail!("upgrade target must not be empty");
@@ -343,16 +343,12 @@ async fn target_upgrade_request(
         if prune_stale {
             bail!("`--prune-stale` applies only to app targets");
         }
-        return Ok(LifecyclePlanRequest::sys(
-            SysManagedPlanRequest {
-                skip_admin: false,
-                operation: LifecycleOperation::Upgrade,
-                os_id: sys::detect_os_id().await?,
-                target: Some(item.to_string()),
-                input_versions: PlanningInputVersions::default(),
-            },
+        return Ok(Request::Sys(sys::managed_request(
             config,
-        ));
+            &sys::detect_os_id().await?,
+            Some(item.to_string()),
+            false,
+        )));
     }
     let normalized = if let Some(rest) = target.strip_prefix("app/") {
         format!("app/{}", rest.split('/').next().unwrap_or_default())
@@ -363,32 +359,12 @@ async fn target_upgrade_request(
     };
     let (kind, category) = resolve_preset_kind(config, &normalized).await?;
     Ok(match kind {
-        PresetKind::App => LifecyclePlanRequest::app(
-            AppPlanRequest {
-                operation: LifecycleOperation::Upgrade,
-                target: Some(category),
-                force: false,
-                purge: false,
-                prune_stale,
-                adopt_json_keys: Default::default(),
-                input_versions: PlanningInputVersions::default(),
-            },
-            config,
-        ),
+        PresetKind::App => app_upgrade(config, Some(category), prune_stale),
         PresetKind::Shell => {
             if prune_stale {
                 bail!("`--prune-stale` applies only to app targets");
             }
-            LifecyclePlanRequest::shell(
-                ShellPlanRequest {
-                    operation: LifecycleOperation::Upgrade,
-                    target: Some(category),
-                    force: false,
-                    purge: false,
-                    input_versions: PlanningInputVersions::default(),
-                },
-                config,
-            )
+            shell_upgrade(config, Some(category))
         }
     })
 }
@@ -470,7 +446,7 @@ async fn handle_config_target_upgrade(
                 TargetUpgradeSummary::from_app(report, &lifecycle)
             }
         }
-        crate::lifecycle_plan::LifecyclePlanRequest::Shell(request) => {
+        Request::Shell(request) => {
             let (report, lifecycle) = Box::pin(
                 shells::handle_upgrade_installed_target_with_result_approved(
                     config,

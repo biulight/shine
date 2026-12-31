@@ -1,5 +1,6 @@
 use super::*;
 use crate::plan::OpaqueCodeScopeV1;
+use crate::runtime::tests::assert_only_reads_and_locks;
 use crate::runtime::{
     FileMetadata, HostError, HostOperation, InMemoryHost, PresetSnapshot, PresetSourceKind,
     RuntimeContext, RuntimePlatform, SplitDnsRequest, SplitDnsState, SysRunEntry,

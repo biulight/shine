@@ -378,14 +378,7 @@ generator = { script = 'remote.ts', runtime = 'bun', env = [{ source = 'URL', se
         error.downcast_ref::<crate::plan::PlanApprovalError>(),
         Some(&crate::plan::PlanApprovalError::PermissionSetChanged)
     );
-    assert!(
-        runtime.host().operations()[since..]
-            .iter()
-            .all(|operation| matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
 #[tokio::test]
@@ -453,14 +446,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sen
         error.downcast_ref::<crate::plan::PlanApprovalError>(),
         Some(&crate::plan::PlanApprovalError::PermissionSetChanged)
     );
-    assert!(
-        changed.host().operations()[since..]
-            .iter()
-            .all(|operation| matches!(
-                operation,
-                HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-            ))
-    );
+    assert_only_reads_and_locks(&changed.host().operations()[since..]);
 
     runtime
         .install_apps_approved(

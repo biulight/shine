@@ -254,7 +254,7 @@ pub async fn handle_refresh(
     Ok(())
 }
 
-pub(super) fn managed_request(
+pub(crate) fn managed_request(
     config: &Config,
     os: &str,
     target: Option<String>,
