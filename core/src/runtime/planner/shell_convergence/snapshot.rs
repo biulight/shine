@@ -32,13 +32,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 );
                 return Ok(SharedSnapshotAssessment::Blocked);
             };
-            let expected = self.shell_snapshot_identities(&category.name);
-            let destination = self
-                .context()
-                .shine_dir
-                .join("installed/shell")
-                .join(&category.name);
-            if !shell_snapshot_tree_current(self.host(), &destination, &expected).await? {
+            let inventory = self.shell_snapshot_inventory(&category.name)?;
+            let expected = &inventory.files;
+            // Both inventories are sorted by relative path. Ownership ignores mode,
+            // but convergence must also compare executable intent from this same read.
+            let current = installed
+                .iter()
+                .map(|file| {
+                    (
+                        &file.relative_path,
+                        (file.content_hash, file.executable.unwrap_or(false)),
+                    )
+                })
+                .eq(expected.iter().map(|(path, identity)| (path, *identity)));
+            if !current {
+                let destination = self
+                    .context()
+                    .shine_dir
+                    .join("installed/shell")
+                    .join(&category.name);
                 if missing_entries
                     .iter()
                     .any(|entry| entry.category == category.name)
@@ -108,13 +120,11 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         "shell_snapshot_replace_transaction"
                     }),
                 );
-                self.plan_shell_shared_code(category, manifest, &installed, &expected, planning)
+                self.plan_shell_shared_code(category, manifest, &installed, expected, planning)
                     .await?;
                 return Ok(SharedSnapshotAssessment::Replacing);
             }
-            return Ok(SharedSnapshotAssessment::Current(
-                ShellManifest::inventory_digest_for_sources(expected)?,
-            ));
+            return Ok(SharedSnapshotAssessment::Current(inventory.digest));
         }
         Ok(SharedSnapshotAssessment::NotApplicable)
     }

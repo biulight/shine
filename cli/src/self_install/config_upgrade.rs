@@ -7,7 +7,7 @@ use crate::{apps, colors, output, shells, sys};
 use anyhow::{Context, Result, bail};
 use shine_core::lifecycle::LifecycleOperation;
 use shine_core::plan::PermissionV1;
-use shine_core::runtime::{AppPlanRequest, ShellPlanRequest};
+use shine_core::runtime::{AppPlanRequest, CoreRuntime, RealHost, ShellPlanRequest};
 use summary::{
     TargetUpgradeSummary, cache_updated, changed_shell_categories, config_upgrade_summary_parts,
 };
@@ -114,7 +114,12 @@ pub async fn handle_config_upgrade(
         output::SectionSeparator::with_preamble(colors::bold("Upgrading installed configs"))
     };
 
-    let mut requests = upgrade_plan_requests(config, None, prune_stale).await?;
+    let mut requests = upgrade_plan_requests(
+        config,
+        &crate::core_runtime::from_config(config).await?,
+        prune_stale,
+    )
+    .await?;
     let mut skipped = 0;
     if skip_admin {
         (requests, skipped) = without_admin(config, requests).await?;
@@ -240,13 +245,18 @@ pub(crate) async fn finish_converged_upgrade(
     if crate::preset_migration::compatibility_required(&compatibility) {
         return Ok(false);
     }
-    crate::lifecycle_plan::finish_converged_upgrade(
-        config,
-        upgrade_plan_requests(config, canonical.as_deref(), prune_stale).await?,
-        verbose,
-        review_keys,
-    )
-    .await
+    let target = match canonical {
+        Some(target) => Some(target_upgrade_request(config, &target, prune_stale).await?),
+        None => None,
+    };
+    // Profile selection and all three reviews observe the same source snapshot.
+    // A non-converged upgrade still starts a fresh review in normal dispatch.
+    let service = crate::core_runtime::frontend_from_config(config).await?;
+    let requests = match target {
+        Some(request) => vec![request],
+        None => upgrade_plan_requests(config, service.runtime(), prune_stale).await?,
+    };
+    review::finish_converged_upgrade(config, &service, requests, verbose, review_keys).await
 }
 
 fn shell_upgrade(config: &Config, target: Option<String>) -> Request {
@@ -279,29 +289,18 @@ fn app_upgrade(config: &Config, target: Option<String>, prune_stale: bool) -> Re
 
 async fn upgrade_plan_requests(
     config: &Config,
-    target: Option<&str>,
+    runtime: &CoreRuntime<RealHost>,
     prune_stale: bool,
 ) -> Result<Vec<Request>> {
-    if let Some(target) = target {
-        return Ok(vec![
-            target_upgrade_request(config, target, prune_stale).await?,
-        ]);
-    }
+    let os_id = sys::detect_os_id().await?;
     let mut requests = vec![
         shell_upgrade(config, None),
         app_upgrade(config, None, prune_stale),
-        Request::Sys(sys::managed_request(
-            config,
-            &sys::detect_os_id().await?,
-            None,
-            false,
-        )),
+        Request::Sys(sys::managed_request(config, &os_id, None, false)),
     ];
-    let runtime = crate::core_runtime::from_config(config).await?;
-    let os_id = sys::detect_os_id().await?;
-    sys::warn_removed(&runtime, &os_id);
+    sys::warn_removed(runtime, &os_id);
     if let sys::ProfileStatus::Changed(profile) =
-        sys::profile_update(config, &runtime, &os_id).await?
+        sys::profile_update(config, runtime, &os_id).await?
     {
         requests.push(Request::SysInit(profile));
     }
@@ -310,10 +309,7 @@ async fn upgrade_plan_requests(
 
 async fn apply_profile(
     config: &Config,
-    (runtime, reviewed): (
-        shine_core::runtime::CoreRuntime<shine_core::runtime::RealHost>,
-        review::ReviewedLifecyclePlan,
-    ),
+    (runtime, reviewed): (CoreRuntime<RealHost>, review::ReviewedLifecyclePlan),
 ) -> Result<bool> {
     let shine_core::frontend::OperationDetails::SysInit(result) =
         sys::execute_sys_review(config, runtime, reviewed).await?

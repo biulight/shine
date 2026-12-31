@@ -148,19 +148,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         {
             return Ok((true, None));
         }
-        let expected = self.shell_snapshot_identities(category);
+        let expected = self.shell_snapshot_inventory(category)?;
         let root = self
             .context()
             .shine_dir
             .join("installed/shell")
             .join(category);
-        if !shell_snapshot_tree_current(self.host(), &root, &expected).await? {
+        if !shell_snapshot_tree_current(self.host(), &root, &expected.files).await? {
             return Ok((false, None));
         }
-        Ok((
-            true,
-            Some(ShellManifest::inventory_digest_for_sources(expected)?),
-        ))
+        Ok((true, Some(expected.digest)))
     }
 
     pub async fn inspect_shells(&self) -> Result<Vec<ShellFileInspection>> {

@@ -23,12 +23,6 @@ impl ShellManifestEntry {
 }
 
 impl ShellManifest {
-    pub(in crate::runtime) fn inventory_digest_for_sources(
-        files: BTreeMap<PathBuf, (u64, bool)>,
-    ) -> Result<crate::plan::SnapshotDigestV1> {
-        inventory_digest(files.into_iter().map(|(path, (hash, _))| (path, hash)))
-    }
-
     pub(in crate::runtime) fn owns_snapshot_tree(
         &self,
         category: &str,
@@ -49,7 +43,7 @@ impl ShellManifest {
         let digest = inventory_digest(
             files
                 .iter()
-                .map(|file| (file.relative_path.clone(), file.content_hash)),
+                .map(|file| (file.relative_path.as_path(), file.content_hash)),
         )?;
         // A command-scoped update may leave siblings on an older digest. Every
         // receipt claiming this inventory must name its actual source and bytes.
@@ -92,25 +86,49 @@ impl ShellManifest {
     }
 }
 
-fn inventory_digest(
-    files: impl IntoIterator<Item = (PathBuf, u64)>,
+fn inventory_digest<'a>(
+    files: impl IntoIterator<Item = (&'a Path, u64)>,
 ) -> Result<crate::plan::SnapshotDigestV1> {
     let mut digest = crate::plan::SnapshotDigestV1::builder("shine.shell.installed.v1");
     // Modes are bound by the transaction. A mode-only repair keeps ownership.
     for (path, hash) in files {
         path.to_str().context("non-UTF-8 Shell snapshot path")?;
-        let label = shell_logical_path(&path);
+        let label = shell_logical_path(path);
         digest.add_observation(label, hash.to_be_bytes())?;
     }
     Ok(digest.finish())
 }
 
 impl<H> CoreRuntime<H> {
+    pub(in crate::runtime) fn shell_snapshot_inventory(
+        &self,
+        category: &str,
+    ) -> Result<Arc<ShellSnapshotInventory>> {
+        let mut snapshots = self
+            .shell_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(inventory) = snapshots.get(category) {
+            return Ok(Arc::clone(inventory));
+        }
+        let files = self.shell_snapshot_identities(category);
+        let digest = inventory_digest(
+            files
+                .iter()
+                .map(|(path, (hash, _))| (path.as_path(), *hash)),
+        )?;
+        let inventory = Arc::new(ShellSnapshotInventory { files, digest });
+        if !inventory.files.is_empty() {
+            snapshots.insert(category.to_owned(), Arc::clone(&inventory));
+        }
+        Ok(inventory)
+    }
+
     pub(in crate::runtime) fn shell_snapshot_digest(
         &self,
         category: &str,
     ) -> Result<crate::plan::SnapshotDigestV1> {
-        ShellManifest::inventory_digest_for_sources(self.shell_snapshot_identities(category))
+        Ok(self.shell_snapshot_inventory(category)?.digest)
     }
 }
 

@@ -687,6 +687,33 @@ fn relinking_explicit_user_overlay_preserves_bytes_and_mtime() {
 }
 
 #[test]
+fn converged_upgrade_checks_managed_overlay_before_and_after_one_runtime_capture() {
+    let f = Fixture::new();
+    assert!(f.link_git(false).status.success());
+    let trace = f.0.join("upgrade-trace.jsonl");
+    let out = f
+        .command(false)
+        .env_remove("GIT_TRACE2_PARENT_SID")
+        .env("GIT_TRACE2_EVENT", &trace)
+        .arg("upgrade")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("Nothing to upgrade."),
+        "{out:?}"
+    );
+    let calls: Vec<_> = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|e| e["event"] == "start" && !e["sid"].as_str().unwrap().contains('/'))
+        .map(|e| e["argv"][1].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(calls, ["rev-parse", "config", "rev-parse"].repeat(2));
+}
+
+#[test]
 fn localized_pull_skips_plain_base_and_updates_git_overlay() {
     let f = Fixture::new();
     let expected = f.prepare_manual_overlay_update();

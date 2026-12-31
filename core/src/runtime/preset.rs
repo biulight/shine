@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::plan::{SnapshotDigestError, SnapshotDigestV1};
 
@@ -52,6 +52,7 @@ struct SnapshotData {
     byte_map: OnceLock<BTreeMap<String, Vec<u8>>>,
     digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
     lifecycle_digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
+    shell_code_digests: Mutex<BTreeMap<String, SnapshotDigestV1>>,
 }
 
 impl PartialEq for PresetSnapshot {
@@ -215,14 +216,49 @@ impl PresetSnapshot {
         &self,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Result<SnapshotDigestV1, SnapshotDigestError> {
-        let mut builder = SnapshotDigestV1::builder("external-code");
         let paths = paths.into_iter().collect::<BTreeSet<_>>();
+        // Only complete Shell categories share a digest. Subsets and mixed selections
+        // must bind exactly the caller's paths, even after a full review.
+        let category = self.complete_shell_category(&paths);
+        if let Some(category) = category
+            && let Some(digest) = self
+                .0
+                .shell_code_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(category)
+        {
+            return Ok(*digest);
+        }
+        let mut builder = SnapshotDigestV1::builder("external-code");
         for path in paths {
             if let Some(file) = self.file(path) {
                 add_file_observation(&mut builder, path, file)?;
             }
         }
-        Ok(builder.finish())
+        let digest = builder.finish();
+        if let Some(category) = category {
+            self.0
+                .shell_code_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(category.to_owned(), digest);
+        }
+        Ok(digest)
+    }
+
+    fn complete_shell_category<'a>(&self, paths: &BTreeSet<&'a str>) -> Option<&'a str> {
+        let ("shell", category) = logical_category(paths.first()?)? else {
+            return None;
+        };
+        let prefix = format!("shell/{category}/");
+        self.0
+            .effective
+            .range(prefix.clone()..)
+            .map(|(path, _)| path.as_str())
+            .take_while(|path| path.starts_with(&prefix))
+            .eq(paths.iter().copied())
+            .then_some(category)
     }
 
     /// Validate the complete effective tree before any consumer turns keys back into paths.
@@ -423,6 +459,7 @@ impl PresetSnapshotBuilder {
             byte_map: OnceLock::new(),
             digest: OnceLock::new(),
             lifecycle_digest: OnceLock::new(),
+            shell_code_digests: Mutex::default(),
         }))
     }
 }
@@ -640,6 +677,41 @@ mod tests {
                 .unwrap()
         };
         assert_ne!(digest(Embedded), digest(External));
+    }
+
+    #[test]
+    fn shell_code_digest_keeps_exact_selections_and_captures_separate() {
+        let command = "shell/demo/run";
+        let helper = "shell/demo/lib/helper";
+        let other = "shell/demo-extra/run";
+        let snapshot = PresetSnapshot::builder(External)
+            .file(command, b"run".to_vec())
+            .file(helper, b"same".to_vec())
+            .overlay_file(helper, b"same".to_vec())
+            .file(other, b"run".to_vec())
+            .build();
+        let subset = snapshot.code_digest_v1([command]).unwrap();
+        let full = snapshot.code_digest_v1([command, helper]).unwrap();
+        assert_ne!(subset, full);
+        assert_eq!(snapshot.code_digest_v1([command]).unwrap(), subset);
+        assert_ne!(
+            snapshot.code_digest_v1([command, helper, other]).unwrap(),
+            full
+        );
+        assert_ne!(snapshot.code_digest_v1([other]).unwrap(), full);
+        assert_eq!(
+            snapshot
+                .clone()
+                .code_digest_v1([helper, command, helper])
+                .unwrap(),
+            full
+        );
+
+        // Revealing identical base bytes still changes the trusted source layer.
+        for edit in [None, Some(b"changed".as_slice())] {
+            let edited = snapshot.with_file_edits([(helper, edit)]).unwrap();
+            assert_ne!(edited.code_digest_v1([command, helper]).unwrap(), full);
+        }
     }
 
     #[test]

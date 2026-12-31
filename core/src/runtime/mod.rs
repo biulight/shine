@@ -345,6 +345,10 @@ pub trait SelfUninstallCheck<H>: Send + Sync {
 pub struct CoreRuntime<H> {
     pub(crate) analysis: CodeAnalysisSession,
     analysis_source: std::sync::OnceLock<crate::plan::SnapshotDigestV1>,
+    // Only source bytes from this runtime's immutable PresetSnapshot, never installed state.
+    shell_snapshots: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Arc<shell::ShellSnapshotInventory>>,
+    >,
     pub(crate) operation_code_grants: Vec<crate::trust::TrustGrantV1>,
     secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
@@ -369,6 +373,7 @@ impl<H> CoreRuntime<H> {
             secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
             analysis_source: std::sync::OnceLock::new(),
+            shell_snapshots: Default::default(),
             host,
             installer_color: false,
             installer_progress: (false, None),

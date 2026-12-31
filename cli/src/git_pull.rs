@@ -237,11 +237,12 @@ pub(crate) fn git_reports_no_repository(output: &std::process::Output) -> bool {
         && lines.next().is_none()
 }
 
-async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
+async fn repository_paths(path: &Path, flags: &[&str]) -> Result<Option<Vec<u8>>> {
     let output = git_command()
         // This probe classifies Git's non-repository diagnostic.
         .env("LC_ALL", "C")
-        .args(["rev-parse", "--show-toplevel"])
+        .arg("rev-parse")
+        .args(flags)
         .current_dir(path)
         .output()
         .await
@@ -259,8 +260,14 @@ async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
         );
     }
 
-    let root =
-        git_path_output(output.stdout).context("git returned a non-UTF-8 repository path")?;
+    Ok(Some(output.stdout))
+}
+
+async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(output) = repository_paths(path, &["--show-toplevel"]).await? else {
+        return Ok(None);
+    };
+    let root = git_path_output(output).context("git returned a non-UTF-8 repository path")?;
     if root.as_os_str().is_empty() {
         bail!(
             "git returned an empty repository root for {}",
@@ -574,17 +581,32 @@ fn ensure_managed_metadata(dir: &Path) -> Result<()> {
 async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
     ensure_managed_metadata(dir)?;
     let expected = tokio::fs::canonicalize(dir).await?;
-    let root = repository_root(dir)
+    let paths = repository_paths(dir, &["--show-toplevel", "--absolute-git-dir"])
         .await?
         .context("managed overlay is not a Git checkout")?;
-    let git_dir = git_output(dir, &["rev-parse", "--absolute-git-dir"]).await?;
-    if !git_dir.status.success()
-        || tokio::fs::canonicalize(root).await? != expected
-        || tokio::fs::canonicalize(
-            git_path_output(git_dir.stdout).context("Git returned a non-UTF-8 metadata path")?,
-        )
-        .await?
-            != expected.join(".git")
+    let mut lines = paths.split_inclusive(|b| *b == b'\n');
+    let (root, git_dir) = match (lines.next(), lines.next(), lines.next()) {
+        (Some(root), Some(git), None) if git.ends_with(b"\n") => (
+            git_path_output(root.to_vec())?,
+            git_path_output(git.to_vec())?,
+        ),
+        // Git has no NUL-delimited rev-parse path output. A newline in either
+        // directory name requires separate queries to recover exact boundaries.
+        (_, _, Some(_)) => {
+            let root = repository_root(dir)
+                .await?
+                .context("managed overlay is not a Git checkout")?;
+            let git = git_output(dir, &["rev-parse", "--absolute-git-dir"]).await?;
+            anyhow::ensure!(
+                git.status.success(),
+                "managed overlay Git repository escapes its directory"
+            );
+            (root, git_path_output(git.stdout)?)
+        }
+        _ => bail!("Git returned incomplete managed checkout paths"),
+    };
+    if tokio::fs::canonicalize(root).await? != expected
+        || tokio::fs::canonicalize(git_dir).await? != expected.join(".git")
     {
         bail!("managed overlay Git repository escapes its directory");
     }
@@ -1317,6 +1339,47 @@ mod tests {
         binding::record(mirror, "fixture", None, || Ok(()))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_overlay_rejects_duplicate_and_multiline_bindings() {
+        let root = temp_dir("binding");
+        test_overlay(&root).await;
+        let config = root.join(".git/config");
+        let original = std::fs::read(&config).unwrap();
+        for key in ["remote.origin.url", "shine.overlayBinding"] {
+            git(&root, &["config", "--add", key, "fixture"]);
+            let error = verified_source("fixture", None, &root).await.unwrap_err();
+            assert!(
+                error.to_string().contains("ambiguous managed checkout"),
+                "{error}"
+            );
+            std::fs::write(&config, &original).unwrap();
+        }
+        git(
+            &root,
+            &[
+                "config",
+                "remote.origin.url",
+                "fixture\nshine.overlaybinding\nother",
+            ],
+        );
+        assert!(verified_source("fixture", None, &root).await.is_err());
+        git(&root, &["config", "--unset", "shine.overlayBinding"]);
+        assert!(matches!(
+            selected_source("fixture", None, &root).await.unwrap(),
+            shine_core::runtime::OverlaySource::Unverified
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_overlay_keeps_newlines_in_repository_paths() {
+        let root = temp_dir("two\nlines");
+        test_overlay(&root).await;
+        verified_source("fixture", None, &root).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

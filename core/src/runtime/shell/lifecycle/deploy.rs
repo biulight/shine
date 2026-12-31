@@ -367,8 +367,8 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                     .verified_snapshot_digest(&category.name, &destination, files)?
                     .context("unverified previous Shell snapshot")?;
                 if scope == ShellManifestUpdateScope::Commands {
-                    let new = self.shell_snapshot_digest(&category.name)?;
-                    let inventory = self.shell_snapshot_identities(&category.name);
+                    let inventory = self.shell_snapshot_inventory(&category.name)?;
+                    let new = inventory.digest;
                     // Transfer only inventory evidence. The sibling must already prove
                     // the old tree and still consume the same file with the same bytes.
                     for sibling in &mut planned_manifest.entries {
@@ -384,6 +384,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
                         }
                         let relative = sibling.source_path.strip_prefix(&destination)?;
                         if inventory
+                            .files
                             .get(relative)
                             .is_none_or(|(hash, _)| *hash != sibling.content_hash)
                         {

@@ -257,11 +257,11 @@ pub(crate) async fn review_upgrade_plans(
 /// fresh approval path; no reviewed request or approval leaves this fast path.
 pub(crate) async fn finish_converged_upgrade(
     config: &Config,
+    service: &crate::core_runtime::ConfiguredFrontend,
     requests: Vec<LifecyclePlanRequest>,
     verbose: bool,
     review_keys: bool,
 ) -> Result<bool> {
-    let service = crate::core_runtime::frontend_from_config(config).await?;
     let mut planned = Vec::new();
     for request in requests {
         let report = service

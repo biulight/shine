@@ -779,14 +779,12 @@ exec "$REAL_SHINE" "$@""#,
     --version) echo 1.3.0 ;;
     -d|--decrypt) printf decrypted ;;
     rev-parse) case "$2" in
-        --show-toplevel) echo "$PWD" ;;
-        --absolute-git-dir) echo "$PWD/.git" ;;
+        --show-toplevel) printf '%s\n%s\n' "$PWD" "$PWD/.git" ;;
         --verify) echo "$OID" ;;
         *) exit 2 ;;
     esac ;;
-    config) case "$6" in
-        remote.origin.url) printf 'fixture\0' ;;
-        shine.overlayBinding) printf '%s\0' "$RECORD" ;;
+    config) case "$5" in
+        --get-regexp) printf 'remote.origin.url\nfixture\0shine.overlaybinding\n%s\0' "$RECORD" ;;
         *) exit 2 ;;
     esac ;;
     *) echo "target $CHILD" >> "$HOME/log"

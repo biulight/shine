@@ -17,7 +17,7 @@ pub(super) fn selector(url: &str, branch: Option<&str>) -> Result<SnapshotDigest
     Ok(digest.finish())
 }
 
-async fn value(dir: &Path, key: &str) -> Result<Option<String>> {
+async fn checkout_config(dir: &Path) -> Result<Vec<u8>> {
     let result = git_output(
         dir,
         &[
@@ -25,25 +25,41 @@ async fn value(dir: &Path, key: &str) -> Result<Option<String>> {
             "--local",
             "--no-includes",
             "--null",
-            "--get-all",
-            key,
+            "--get-regexp",
+            r"^(shine\.overlaybinding|remote\.origin\.url)$",
         ],
     )
     .await?;
     if result.status.code() == Some(1) && result.stdout.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     anyhow::ensure!(
-        result.status.success(),
+        result.status.success() && result.stdout.ends_with(&[0]),
         "unable to read managed checkout configuration"
     );
-    let mut value =
-        String::from_utf8(result.stdout).context("invalid managed checkout configuration")?;
-    anyhow::ensure!(
-        value.pop() == Some('\0') && !value.contains('\0'),
-        "ambiguous managed checkout configuration"
-    );
-    Ok(Some(value))
+    Ok(result.stdout)
+}
+
+// Git emits key LF value NUL. A valueless key omits LF, and values can contain LF.
+// Validate a key only when needed so an unbound checkout can still be inspected.
+fn value<'a>(config: &'a [u8], key: &str) -> Result<Option<&'a str>> {
+    let mut value = None;
+    for record in config.split_inclusive(|b| *b == 0) {
+        let mut fields = record[..record.len() - 1].splitn(2, |b| *b == b'\n');
+        let name = fields.next().unwrap_or_default();
+        anyhow::ensure!(
+            matches!(name, b"shine.overlaybinding" | b"remote.origin.url"),
+            "invalid managed checkout configuration"
+        );
+        if name == key.as_bytes() {
+            anyhow::ensure!(value.is_none(), "ambiguous managed checkout configuration");
+            value = Some(
+                std::str::from_utf8(fields.next().unwrap_or_default())
+                    .context("invalid managed checkout configuration")?,
+            );
+        }
+    }
+    Ok(value)
 }
 
 async fn head(dir: &Path) -> Result<String> {
@@ -110,19 +126,20 @@ pub(crate) fn local_source_evidence(dir: &Path) -> Result<SnapshotDigestV1> {
     Ok(digest.finish())
 }
 
-async fn origin_matches(dir: &Path, url: &str) -> Result<bool> {
-    let Some(actual) = value(dir, "remote.origin.url").await? else {
+fn origin_matches(config: &[u8], url: &str) -> Result<bool> {
+    let Some(actual) = value(config, "remote.origin.url")? else {
         return Ok(false);
     };
     Ok(actual == url
-        || (cfg!(windows) && Path::new(url).is_absolute() && Path::new(&actual) == Path::new(url)))
+        || (cfg!(windows) && Path::new(url).is_absolute() && Path::new(actual) == Path::new(url)))
 }
 
 pub(super) async fn matches(dir: &Path, url: &str, branch: Option<&str>) -> Result<bool> {
-    if !origin_matches(dir, url).await? {
+    let config = checkout_config(dir).await?;
+    if !origin_matches(&config, url)? {
         return Ok(false);
     }
-    let Some(record) = value(dir, KEY).await? else {
+    let Some(record) = value(&config, "shine.overlaybinding")? else {
         return Ok(false);
     };
     Ok(record == format!("{}:{}", selector(url, branch)?.as_hex(), head(dir).await?))
@@ -135,7 +152,7 @@ pub(super) async fn record(
     verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
     ensure_managed_checkout(dir).await?;
-    anyhow::ensure!(origin_matches(dir, url).await?, MISMATCH);
+    anyhow::ensure!(origin_matches(&checkout_config(dir).await?, url)?, MISMATCH);
     let record = format!("{}:{}", selector(url, branch)?.as_hex(), head(dir).await?);
     verify()?;
     run_git(
@@ -161,12 +178,13 @@ pub(crate) async fn selected_source(
         return Ok(OverlaySource::Unverified);
     }
     ensure_managed_checkout(dir).await?;
-    let Some(record) = value(dir, KEY).await? else {
+    let config = checkout_config(dir).await?;
+    let Some(record) = value(&config, "shine.overlaybinding")? else {
         return Ok(OverlaySource::Unverified);
     };
     let identity = selector(url, branch)?;
     anyhow::ensure!(
-        origin_matches(dir, url).await?
+        origin_matches(&config, url)?
             && record == format!("{}:{}", identity.as_hex(), head(dir).await?),
         MISMATCH
     );

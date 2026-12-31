@@ -44,6 +44,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+
+pub(super) struct ShellSnapshotInventory {
+    pub(super) files: BTreeMap<PathBuf, (u64, bool)>,
+    pub(super) digest: crate::plan::SnapshotDigestV1,
+}
 
 #[derive(Default)]
 pub(crate) struct ShellDeploymentInputs {
@@ -704,24 +710,17 @@ pub(super) fn planned_shell_managed_roots(
 }
 
 impl<H> CoreRuntime<H> {
-    pub(super) fn shell_snapshot_identities(
-        &self,
-        category: &str,
-    ) -> BTreeMap<PathBuf, (u64, bool)> {
+    fn shell_snapshot_identities(&self, category: &str) -> BTreeMap<PathBuf, (u64, bool)> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .iter_files()
-            .filter_map(|(logical, bytes)| {
+            .effective_files()
+            .filter_map(|(logical, file)| {
                 logical.strip_prefix(&prefix).map(|relative| {
                     (
                         PathBuf::from(relative),
                         (
-                            crate::install::hash_content(bytes),
-                            cfg!(unix)
-                                && self
-                                    .presets()
-                                    .file(logical)
-                                    .is_some_and(|file| file.executable),
+                            crate::install::hash_content(&file.bytes),
+                            cfg!(unix) && file.executable,
                         ),
                     )
                 })
@@ -765,17 +764,14 @@ impl<H> CoreRuntime<H> {
     pub(super) fn shell_snapshot_files(&self, category: &str) -> Vec<ShellSnapshotFile> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .iter_files()
-            .filter_map(|(logical, bytes)| {
+            .effective_files()
+            .filter_map(|(logical, file)| {
                 logical
                     .strip_prefix(&prefix)
                     .map(|relative| ShellSnapshotFile {
                         relative_path: PathBuf::from(relative),
-                        bytes: bytes.clone(),
-                        executable: self
-                            .presets()
-                            .file(logical)
-                            .is_some_and(|file| file.executable),
+                        bytes: file.bytes.clone(),
+                        executable: file.executable,
                     })
             })
             .collect()

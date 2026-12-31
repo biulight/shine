@@ -2884,6 +2884,41 @@ async fn current_shell_output_does_not_need_a_rollback_path() {
 }
 
 #[tokio::test]
+async fn shell_snapshot_upgrade_reads_one_inventory_and_observes_later_edits() {
+    let runtime = external_demo_runtime(b"#!/bin/sh\n");
+    let entry = install_demo_with_receipt(&runtime).await;
+    let metadata = entry.source_path.with_file_name("shine.toml");
+    assert!(runtime.shell_snapshot_current("demo").await.unwrap());
+    let mut request = shell_install_request();
+    request.operation = LifecycleOperation::Upgrade;
+    let start = runtime.host().operations().len();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    assert!(plan.is_converged_upgrade());
+    assert_eq!(
+        runtime.host().operations()[start..]
+            .iter()
+            .filter(|op| matches!(op, HostOperation::Read(p) if p == &metadata))
+            .count(),
+        1
+    );
+    #[cfg(unix)]
+    {
+        runtime.host().set_mode(&metadata, 0o100755).await.unwrap();
+        assert!(!runtime.shell_snapshot_current("demo").await.unwrap());
+        let changed = runtime.plan_shells(request.clone()).await.unwrap();
+        assert_plan_diagnostic(&changed, "shell_snapshot_replace_transaction");
+        runtime.host().set_mode(&metadata, 0o100644).await.unwrap();
+        assert!(runtime.shell_snapshot_current("demo").await.unwrap());
+    }
+    runtime
+        .host()
+        .put_file(&metadata, b"unreviewed edit".to_vec());
+    assert!(!runtime.shell_snapshot_current("demo").await.unwrap());
+    let changed = runtime.plan_shells(request).await.unwrap();
+    assert_plan_diagnostic(&changed, "shell_snapshot_unverified");
+}
+
+#[tokio::test]
 async fn current_snapshot_edit_during_preparation_cannot_trigger_direct_replacement() {
     let runtime = external_demo_runtime(b"#!/bin/sh\n");
     install_demo_with_receipt(&runtime).await;
