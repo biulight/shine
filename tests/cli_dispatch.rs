@@ -10370,7 +10370,7 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
             let refused = during_admin_wait(
                 &fixture,
                 domain,
-                &mut admin_wait_command(&fixture, domain),
+                &mut admin_wait_command(&fixture, &[domain, "recover", "--yes"]),
                 || {
                     fs::rename(&state, &old).unwrap();
                     fs::rename(&other, &state).unwrap();
@@ -11027,15 +11027,18 @@ fn stage41_unreadable_project_does_not_block_capture_or_lock_recheck() {
     }
 }
 
-fn admin_wait_command(f: &Fixture, operation: &str) -> Command {
+fn admin_wait_command(f: &Fixture, args: &[&str]) -> Command {
     let mut child = f.configure(Command::new(std::env::current_exe().unwrap()));
+    // Upgrade normally runs on the CLI main thread. Reserve 8 MiB on the
+    // probe's libtest worker only, as cli/build.rs does for shine.exe.
     child
+        .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
         .args([
             "--exact",
             "stage41_admin_wait_requires_contention",
             "--nocapture",
         ])
-        .env("SHINE_TEST_ADMIN_WAIT", operation);
+        .env("SHINE_TEST_ADMIN_WAIT", args.join(" "));
     child
 }
 
@@ -11064,11 +11067,15 @@ async fn stage41_admin_wait_requires_contention() {
         PathBuf::from(std::env::var_os("SHINE_CONFIG_DIR").unwrap()),
         root.join("state")
     );
-    let args = match operation.as_str() {
-        "install" => ["install", "app/demo", "--yes"],
-        "app" | "sys" => [&operation, "recover", "--yes"],
-        _ => panic!("unknown lock fixture"),
-    };
+    let args = operation.split_ascii_whitespace().collect::<Vec<_>>();
+    assert!(matches!(
+        args.as_slice(),
+        ["install", "app/demo" | "shell/tools/tool", "--yes"]
+            | ["app" | "sys", "recover", "--yes"]
+            | ["upgrade", "--yes"]
+            | ["upgrade", "app/demo" | "shell/tools", "--yes"]
+            | ["sys", "disable", "plain", "--yes"]
+    ));
     let cli = cli::commands::Cli::parse_from(std::iter::once("shine").chain(args));
     let mut dispatch = Box::pin(cli::dispatch::run(cli));
     // With a cached version, private state and no lifecycle probe racing
@@ -11105,16 +11112,30 @@ fn during_admin_wait(
     change: impl FnOnce(),
 ) -> Output {
     use std::time::{Duration, Instant};
-    let blocker = fs::File::create(f.0.join("tmp/shine-admin.lockfile")).unwrap();
+    // Multiple waits can share one fixture. Keep the existing lock files intact
+    // and never let a previous child signal readiness for the next one.
+    let waiting = f.0.join("tmp/admin-waiting");
+    if waiting.try_exists().unwrap() {
+        fs::remove_file(&waiting).unwrap();
+    }
+    let open_lock = |path| {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap()
+    };
+    let blocker = open_lock(f.0.join("tmp/shine-admin.lockfile"));
     blocker.try_lock().unwrap();
-    let probe = fs::File::create(f.0.join(format!("state/{domain}-lifecycle.lock"))).unwrap();
+    let probe = open_lock(f.0.join(format!("state/{domain}-lifecycle.lock")));
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let waiting = f.0.join("tmp/admin-waiting");
     while !waiting.exists() {
         if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
@@ -11132,7 +11153,10 @@ fn during_admin_wait(
     assert!(child.try_wait().unwrap().is_none());
     change();
     drop(blocker);
-    child.wait_with_output().unwrap()
+    let output = child.wait_with_output().unwrap();
+    // A libtest panic or a crashed probe must not count as a CLI refusal.
+    assert!(matches!(output.status.code(), Some(0 | 1)), "{output:?}");
+    output
 }
 
 fn stage41_install_command(f: &Fixture) -> Command {
@@ -11147,11 +11171,7 @@ fn stage41_install_command(f: &Fixture) -> Command {
     .unwrap();
     fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
     fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
-    let mut cmd = admin_wait_command(f, "install");
-    // This child runs dispatch on a libtest worker. Match the 8 MiB stack that
-    // cli/build.rs reserves for the main thread of shine.exe.
-    #[cfg(all(windows, target_env = "msvc"))]
-    cmd.env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string());
+    let mut cmd = admin_wait_command(f, &["install", "app/demo", "--yes"]);
     cmd.current_dir(&sources).env("SHINE_PRESETS", &sources);
     cmd
 }

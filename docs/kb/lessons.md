@@ -1,13 +1,22 @@
 # Lessons Learned
 
-## Match the Windows CLI stack in the lock contention fixture
+## Confirm administrator lock contention before editing an upgrade target
 
-The [install probe](../../tests/cli_dispatch.rs) relaunches the test binary and polls
-dispatch on a libtest worker. On Windows MSVC it exited with `0xC00000FD` before
-signaling contention. The [8 MiB stack reserve](../../cli/build.rs) applies only to
-`shine.exe`. Match it with `RUST_MIN_STACK` on the probe child alone. Run both
-`stage41_admin_wait` tests with the runner's default stack to cover the uncontended
-install and the input rechecks under contention.
+The [two-file upgrade](../../tests/cli_dispatch/cross_project_upgrade.rs) can hold
+the App lifecycle lock while still preparing file actions. On Windows, editing the
+second file then releasing the administrator lock before the first attempt reproduced
+a successful first update with the edit preserved. A fixed delay cannot establish
+the [first-action wait](decisions/0202-first-action-upgrade-batch.md).
+
+Use the [dispatch probe](../../tests/cli_dispatch.rs) with a cached version and
+only the administrator lock blocked. Let its paused clock observe repeated retries
+before probing the lifecycle lock. Start each wait with a fresh signal. Check that
+uncontended dispatch emits none and that refusal identifies the reviewed domain.
+
+The probe polls dispatch on a libtest worker. The default stack overflowed on
+Windows MSVC during install and on macOS during upgrade. Match the
+[8 MiB CLI stack](../../cli/build.rs) with `RUST_MIN_STACK` on the probe child
+alone. Run `stage41_admin_wait` and `stage42` with the runner's default stack.
 
 ## Isolate Windows test tools before replacing the user profile
 

@@ -64,13 +64,21 @@ impl Projects {
         .unwrap();
     }
 
-    fn command(&self, project: &str, args: &[&str]) -> Command {
-        let mut c = self.f.command();
+    fn in_project(&self, project: &str, mut c: Command) -> Command {
         c.env("SHINE_PRESETS", &self.sources)
             .env("NO_COLOR", "1")
-            .current_dir(self.f.0.join(project))
-            .args(args);
+            .current_dir(self.f.0.join(project));
         c
+    }
+
+    fn command(&self, project: &str, args: &[&str]) -> Command {
+        let mut c = self.in_project(project, self.f.command());
+        c.args(args);
+        c
+    }
+
+    fn admin_probe(&self, args: &[&str]) -> Command {
+        self.in_project("beta", admin_wait_command(&self.f, args))
     }
 
     #[track_caller]
@@ -126,15 +134,15 @@ impl Projects {
         args: &[&str],
         change: impl FnOnce(),
     ) -> Output {
-        let blocked = if domain == "admin" {
-            self.f.0.join("tmp/shine-admin.lockfile")
-        } else {
-            self.state.join(format!("{domain}-lifecycle.lock"))
-        };
+        if domain == "admin" {
+            // The lifecycle lock covers planning too. Confirm admin contention
+            // and the held domain before allowing the edit.
+            return during_admin_wait(&self.f, held, &mut self.admin_probe(args), change);
+        }
         let lock = fs::File::options()
             .read(true)
             .write(true)
-            .open(blocked)
+            .open(self.state.join(format!("{domain}-lifecycle.lock")))
             .unwrap();
         lock.try_lock().unwrap();
         let probe = fs::File::options()
@@ -160,15 +168,6 @@ impl Projects {
                 "missing {domain} wait"
             );
             std::thread::sleep(Duration::from_millis(10));
-        }
-        if domain == "admin" {
-            // Allow the initial observation under the lifecycle lock to finish.
-            std::thread::sleep(Duration::from_millis(350));
-            assert!(child.try_wait().unwrap().is_none());
-            assert!(matches!(
-                probe.try_lock(),
-                Err(fs::TryLockError::WouldBlock)
-            ));
         }
         change();
         drop(lock);
@@ -324,7 +323,7 @@ fn batch_waiting_on_admin_lock_observes_the_other_domains_but_ignores_projects()
     p.user("two");
     let before = upgrade_tree_state(&p.state);
     let out = p.blocked_upgrade("admin", || fs::write(&p.app, "personal").unwrap());
-    assert!(!out.status.success(), "{out:?}");
+    assert_failed_with(&out, "revalidate the App upgrade");
 
     assert_eq!(fs::read(&p.app).unwrap(), b"personal");
     assert_eq!(before, upgrade_tree_state(&p.state));
@@ -482,16 +481,60 @@ fn shell_command_suffix_updates_the_installed_category_across_projects() {
     );
 }
 
-#[test]
-fn first_wait_rechecks_both_app_files() {
+fn two_file_app_upgrade() -> Projects {
     let p = Projects::new("snapshot");
     write_app_fixture(&p.f, "demo", "demo", &["data", "second"]);
     p.run("alpha", &["install", "app/demo", "--yes"]);
-    let other = p.app.with_file_name("second");
     for file in ["data", "second"] {
         fs::write(p.sources.join("app/demo").join(file), "new").unwrap();
     }
-    p.assert_pair("app", &p.app, &other, b"managed", b"new");
+    p
+}
+
+#[test]
+fn uncontended_app_upgrade_does_not_signal_admin_wait() {
+    let p = two_file_app_upgrade();
+    let out = p.admin_probe(&["upgrade", "--yes"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!p.f.0.join("tmp/admin-waiting").try_exists().unwrap());
+    assert_eq!(fs::read(&p.app).unwrap(), b"new");
+    assert_eq!(fs::read(p.app.with_file_name("second")).unwrap(), b"new");
+}
+
+#[test]
+fn app_upgrade_keeps_an_edit_already_present_at_review() {
+    let p = two_file_app_upgrade();
+    let before = app_receipts(&p.f);
+    let second = p.app.with_file_name("second");
+    fs::write(&second, "local edit").unwrap();
+    // Run the standalone CLI with the edit visible from the start.
+    p.run("beta", &["upgrade", "--yes"]);
+    assert_eq!(fs::read(&p.app).unwrap(), b"new");
+    assert_eq!(fs::read(second).unwrap(), b"local edit");
+    let after = app_receipts(&p.f);
+    assert_app_receipt_kept(&before, &after, "app/demo/second");
+    assert_eq!(
+        after.find_by_source("app/demo/data").unwrap().content_hash,
+        shine_core::install::hash_content(b"new")
+    );
+    assert!(
+        !p.state
+            .join("app-operation-journal.toml")
+            .try_exists()
+            .unwrap()
+    );
+}
+
+#[test]
+fn first_wait_rechecks_both_app_files() {
+    let p = two_file_app_upgrade();
+    p.assert_pair(
+        "app",
+        &p.app,
+        &p.app.with_file_name("second"),
+        b"managed",
+        b"new",
+    );
 }
 
 #[test]
@@ -542,14 +585,18 @@ impl Projects {
         });
         assert_eq!(fs::read(first).unwrap(), before, "{out:?}");
         assert_eq!(fs::read(second).unwrap(), b"local edit", "{out:?}");
-        assert!(!out.status.success(), "{out:?}");
-        assert_eq!(fs::read(&manifest).unwrap(), receipt);
-        assert!(
-            !self
-                .state
-                .join(format!("{domain}-operation-journal.toml"))
-                .exists()
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_stderr_contains(
+            &out,
+            match domain {
+                "app" => "revalidate the App upgrade",
+                "shell" => "revalidate the Shell upgrade",
+                _ => unreachable!(),
+            },
         );
+        assert_eq!(fs::read(&manifest).unwrap(), receipt);
+        let journal = self.state.join(format!("{domain}-operation-journal.toml"));
+        assert!(!journal.try_exists().unwrap());
         fs::write(second, before).unwrap();
         let ok = self.waiting_upgrade("admin", domain, &args, || {
             fs::write(self.f.0.join("beta/shine.env.toml"), "broken=[").unwrap()
@@ -557,6 +604,19 @@ impl Projects {
         assert!(ok.status.success(), "{ok:?}");
         assert_eq!(fs::read(first).unwrap(), after);
         assert_eq!(fs::read(second).unwrap(), after);
+        if domain == "app" {
+            let updated = app_receipts(&self.f);
+            for source in ["app/demo/data", "app/demo/second"] {
+                assert_eq!(
+                    updated.find_by_source(source).unwrap().content_hash,
+                    shine_core::install::hash_content(after)
+                );
+            }
+        } else {
+            // Only the rendered values changed. The Shell sources are identical.
+            assert_eq!(fs::read(&manifest).unwrap(), receipt);
+        }
+        assert!(!journal.try_exists().unwrap());
     }
 }
 
