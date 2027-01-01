@@ -1489,9 +1489,19 @@ mod tests {
         let profile = fs::read_to_string(managed_shell_profile_path(&config))
             .await
             .unwrap();
-        for config_path in
-            super::super::get_shell_config_paths(&config.shell_type, &config.home_dir).unwrap()
-        {
+        let paths = super::super::get_shell_config_paths(&config.shell_type, &config.home_dir);
+        assert_eq!(
+            paths,
+            [
+                config
+                    .home_dir
+                    .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+                config
+                    .home_dir
+                    .join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+            ]
+        );
+        for config_path in paths {
             let content = fs::read_to_string(&config_path).await.unwrap();
             assert!(
                 content.contains(". (Join-Path $HOME 'shell/profile.ps1')"),

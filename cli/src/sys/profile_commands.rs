@@ -33,11 +33,10 @@ async fn handle_profile_state(
     let os_id = detect_os_id().await?;
     let sys_shell: &'static str = config.shell_type.into();
     let plan_request = shine_core::runtime::SysProfilePlanRequest {
-        os_id: os_id.clone(),
+        os_id,
         item_id: item_id.to_string(),
         enabled,
     };
-    let request = crate::lifecycle_plan::LifecyclePlanRequest::sys_profile(plan_request.clone());
     if dry_run {
         let runtime = crate::core_runtime::from_config(config).await?;
         let plan = runtime.plan_sys_profile(plan_request).await?;
@@ -49,6 +48,7 @@ async fn handle_profile_state(
         );
         return Ok(());
     }
+    let request = crate::lifecycle_plan::LifecyclePlanRequest::SysProfile(plan_request);
     let reviewed = crate::lifecycle_plan::review_plans(config, [request], yes)
         .await?
         .into_iter()

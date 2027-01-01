@@ -51,7 +51,7 @@
 | F08 | 身份 0199 | [CLI](../../../tests/cli_dispatch.rs) `f08_age_reads_the_same_runtime_identities_from_two_projects` | 核对本机、代理、Workspace、Broker 实际身份，区分默认、显式缺失与手机，输出仍按调用目录 |
 | F09 | 加密 0207–0209 | [Workspace](../../../tests/workspace_secret_files.rs) `f09_cache_tracks_only_effective_ordered_recipients_and_backend` | 双向跨层拒绝零调用，stdin 成功。跨项目封存、文件组及缓存核对实际收件人 |
 | F10 | 代理 0216 | [取值](../../../cli/src/env/proxy/values/tests.rs) `f10_proxy_partial_project_never_mixes_sources` | 两种策略按整条规则选值，失败不启动，合法停用透传。显式 Env、SSH 和 Broker 分验 |
-| F11 | 安装 0201–0202、0206 | [CLI](../../../tests/cli_dispatch.rs) `projects_share_outputs_approvals_and_read_only_convergence` | 改项目仍收敛，改用户输入或换锁使审批失效，含批量、刷新和拉取后重建 |
+| F11 | 安装 0201–0202、0206 | [CLI](../../../tests/cli_dispatch/cross_project_upgrade.rs) `projects_share_outputs_approvals_and_read_only_convergence` | 改项目仍收敛，改用户输入或换锁使审批失效，含批量、刷新和拉取后重建 |
 | F12 | Shell、代理 0203–0206、0217 | [Live](../../../tests/live_bun_launch.rs) `stage44_native_live_executes_and_sources_in_the_callers_shell` | 干扰运行时下联跑新旧 Bun、Native、source 和代理，核对参数、流、状态及目录变化时拒绝启动 |
 | F13 | 安装 0198 | [CLI](../../../tests/cli_dispatch.rs) `f13_project_install_and_upgrade_use_user_app_root_and_shell_mode` | 项目设置不改变安装，验证已有自安装记录、保存和自卸载，保留旧项目原文 |
 | F14 | 身份 0199 | [CLI](../../../tests/cli_dispatch.rs) `f14_review_binds_runtime_paths_once_before_tools_and_never_prompts_a_proxy` | 终端只确认本次，非交互和自动代理遇待审路径不调用后端 |

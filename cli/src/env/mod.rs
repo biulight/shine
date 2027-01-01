@@ -117,6 +117,14 @@ pub fn secret_key(key: &str) -> String {
     format!("{key}_SECRET")
 }
 
+fn clean_recipients(recipients: &[String]) -> Vec<String> {
+    recipients
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

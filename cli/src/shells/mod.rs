@@ -45,38 +45,26 @@ pub fn get_shell() -> Result<ShellType> {
 }
 
 pub fn get_shell_config_path(shell_type: &ShellType, home_path: &Path) -> Result<PathBuf> {
-    get_shell_config_paths(shell_type, home_path)?
+    get_shell_config_paths(shell_type, home_path)
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("shell config paths should never be empty"))
 }
 
-fn get_shell_config_paths(shell_type: &ShellType, home_path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn get_shell_config_paths(shell_type: &ShellType, home_path: &Path) -> Vec<PathBuf> {
     match shell_type {
-        ShellType::Bash => Ok(vec![home_path.join(".bashrc")]),
-        ShellType::Fish => Ok(vec![home_path.join(".config/fish/config.fish")]),
-        ShellType::Zsh => Ok(vec![home_path.join(".zshrc")]),
+        ShellType::Bash => vec![home_path.join(".bashrc")],
+        ShellType::Fish => vec![home_path.join(".config/fish/config.fish")],
+        ShellType::Zsh => vec![home_path.join(".zshrc")],
+        ShellType::PowerShell if cfg!(windows) => vec![
+            home_path.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+            home_path.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
+        ],
         ShellType::PowerShell => {
-            if cfg!(windows) {
-                Ok(vec![
-                    home_path.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
-                    home_path.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
-                ])
-            } else {
-                Ok(vec![home_path.join(
-                    ".config/powershell/Microsoft.PowerShell_profile.ps1",
-                )])
-            }
+            vec![home_path.join(".config/powershell/Microsoft.PowerShell_profile.ps1")]
         }
-        ShellType::Elvish => Ok(vec![home_path.join(".config/elvish/rc.elv")]),
+        ShellType::Elvish => vec![home_path.join(".config/elvish/rc.elv")],
     }
-}
-
-pub(crate) fn shell_config_paths_for_core(
-    shell_type: &ShellType,
-    home_path: &Path,
-) -> Result<Vec<PathBuf>> {
-    get_shell_config_paths(shell_type, home_path)
 }
 
 #[cfg(test)]

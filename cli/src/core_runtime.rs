@@ -554,7 +554,7 @@ async fn context_from_config(
         shell_config_paths: if config.defer_shell_loaders {
             Vec::new()
         } else {
-            crate::shells::shell_config_paths_for_core(&config.shell_type, &config.home_dir)?
+            crate::shells::get_shell_config_paths(&config.shell_type, &config.home_dir)
                 .iter()
                 .map(|path| absolute(path))
                 .collect::<Result<Vec<_>>>()?
@@ -620,8 +620,7 @@ fn embedded_shell_catalog(
     );
     context.shell = shell;
     context.shell_config_paths =
-        crate::shells::shell_config_paths_for_core(&context.shell, &context.home_dir)
-            .expect("built-in shell config paths");
+        crate::shells::get_shell_config_paths(&context.shell, &context.home_dir);
     CoreRuntime::new(RealHost, context, snapshot)
 }
 

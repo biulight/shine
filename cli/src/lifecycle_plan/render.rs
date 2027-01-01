@@ -1,5 +1,6 @@
 //! Pure terminal projection of reviewed Plans; never creates approval.
 
+mod blocked;
 mod bootstrap;
 mod code_boundaries;
 mod compact;
@@ -9,6 +10,10 @@ mod labels;
 mod permissions;
 mod upgrade;
 
+pub(crate) use blocked::ADMIN_JSON_HANDOFF_NOTICE;
+pub(super) use blocked::blocked_plan_error;
+#[cfg(test)]
+pub(super) use blocked::blocked_plan_message;
 pub(super) use bootstrap::*;
 pub(super) use code_boundaries::*;
 pub(super) use compact::*;

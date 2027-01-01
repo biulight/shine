@@ -5,7 +5,7 @@ use base64::Engine as _;
 use shine_core::shell_quote::posix_single_quote as posix_shell_quote;
 use shine_core::shell_quote::powershell_single_quote as powershell_string_quote;
 
-use super::{EnvConfig, StoredValue, resolve_stored_value, secret_key};
+use super::{EnvConfig, StoredValue, clean_recipients, resolve_stored_value, secret_key};
 use crate::config::{Config, EnvLayer, EnvLayerKind, EnvWriteOptions, EnvWritePlan};
 use crate::output::escape_controls;
 use crate::secret::{BackendKind, EncryptRecipients};
@@ -547,14 +547,6 @@ fn resolve_encrypt_backend(config: &Config, backend: Option<&str>) -> Result<Bac
     Ok(BackendKind::default())
 }
 
-fn clean_recipients(recipients: &[String]) -> Vec<String> {
-    recipients
-        .iter()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect()
-}
-
 fn resolve_encrypt_recipients(
     backend: BackendKind,
     cli_recipients: &[String],
@@ -942,6 +934,10 @@ mod tests {
         config.gpg_recipients = vec!["config@example.com".into(), "team@example.com".into()];
         for (cli, expected) in [
             (vec!["cli@example.com".into()], &["cli@example.com"][..]),
+            (
+                vec![" b ".into(), " ".into(), "a".into(), "b".into()],
+                &["b", "a", "b"],
+            ),
             (vec![], &["config@example.com", "team@example.com"][..]),
         ] {
             let EncryptRecipients::Gpg(values) =

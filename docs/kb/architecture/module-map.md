@@ -137,6 +137,7 @@ Update this file when modules move, split, merge, or take on a different respons
 |---|---|
 | `cli/src/main.rs` | Process entry, Clap parsing, early completion and Tokio setup |
 | `cli/src/dispatch/` | User and execution view selection, `before_config.rs` owns initialization-free routing, domain modules own App/Shell/Sys/Env/Preset dispatch, and `tests.rs` owns parser/routing regressions |
+| `tests/cli_dispatch.rs`, `tests/cli_dispatch/` | CLI integration tests with cross-project upgrade (`stage42`) and Unix self-uninstall profile checks in the same test binary |
 | `cli/src/lib.rs` | Library module tree; exposes handlers that require lib-level tests |
 | `cli/src/commands/cli.rs` | Root Clap parser and top-level argument types |
 | `cli/src/commands/*.rs` | Domain subcommand enums and argument types |
@@ -153,7 +154,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `cli/src/core_runtime.rs` | CLI settings and embedded-byte supply into the shared host-backed runtime bootstrap and Frontend Service construction; tests cover live overlay readers versus captured snapshots and review authority |
 | `cli/src/lifecycle_plan.rs` | Default-No/non-TTY approval policy, input identities and batch prevalidation; retains the public review adapter |
 | `cli/src/lifecycle_plan/configuration.rs` | Private configuration revisions and file rechecks after lifecycle lock waits |
-| `cli/src/lifecycle_plan/render.rs`, `render/` | Pure Plan display facade with built-in install summaries and compact/detailed/bootstrap layouts, conservative permission summaries, code-boundary review and semantic labels |
+| `cli/src/lifecycle_plan/render.rs`, `render/` | Pure Plan display with install summaries, compact/detailed/bootstrap layouts, permissions, code boundaries, labels and blocked-plan diagnostics (`blocked.rs`) |
 | `cli/src/lifecycle_plan/prepared.rs` | Private reviewed-request handoffs, named three-domain upgrade prevalidation and consuming typed report execution; Core retains fresh approval checks |
 | `cli/src/lifecycle_plan/prepared/tests.rs` | Batch shape/domain rejection before capture, all-domain prevalidation before execution and apply-time revalidation regressions |
 | `cli/src/lifecycle_plan/classification.rs` | Terminal-only typed grouping of unchanged Plan steps, routine notices and conservative unknown-diagnostic fallback |

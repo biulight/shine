@@ -615,6 +615,11 @@ fn seal_encryption_gpg_recipients_priority_is_cli_workspace_config() {
     for (overrides, workspace, expected) in [
         (cli.as_slice(), Some(&workspace_encryption), &["cli"][..]),
         (
+            &[" \t".to_string()],
+            Some(&workspace_encryption),
+            &["workspace-one", "workspace-two"],
+        ),
+        (
             &[],
             Some(&workspace_encryption),
             &["workspace-one", "workspace-two"],

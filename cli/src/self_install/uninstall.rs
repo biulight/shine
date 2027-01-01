@@ -305,7 +305,7 @@ impl Cleanup {
             }
             use shine_core::runtime::ShellType;
             for shell in ShellType::ALL {
-                let mut paths = shells::shell_config_paths_for_core(&shell, &config.home_dir)?;
+                let mut paths = shells::get_shell_config_paths(&shell, &config.home_dir);
                 if os == "macos" && shell == ShellType::Zsh {
                     paths.push(config.home_dir.join(".zprofile"));
                 }

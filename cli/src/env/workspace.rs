@@ -63,6 +63,7 @@ use sources::{Binding, effective_bindings};
 pub(super) use values::SensitiveValues;
 
 use super::broker::{SourceSnapshot, WorkspaceSnapshot};
+use super::clean_recipients;
 use crate::commands::EnvWorkspaceExportFormat;
 use crate::secret::{BackendKind, EncryptRecipients};
 use crate::{config::Config, secret};
@@ -136,14 +137,6 @@ pub(crate) fn validate_migrated_workspace(path: &Path, document: &DocumentMut) -
     parse_workspace(path, &document.to_string())
         .map(|_| ())
         .map_err(|_| anyhow::anyhow!("expected a valid workspace definition after migration"))
-}
-
-fn clean_recipients(recipients: &[String]) -> Vec<String> {
-    recipients
-        .iter()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect()
 }
 
 fn resolve_sources(workspace_path: &Path, files: &[String], mode: &str) -> Result<Vec<PathBuf>> {

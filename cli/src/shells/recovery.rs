@@ -6,7 +6,7 @@ use anyhow::Result;
 pub async fn handle_recover_approved(config: &Config, yes: bool) -> Result<()> {
     let reviewed = crate::lifecycle_plan::review_plans(
         config,
-        [crate::lifecycle_plan::LifecyclePlanRequest::shell_recovery()],
+        [crate::lifecycle_plan::LifecyclePlanRequest::ShellRecovery],
         yes,
     )
     .await?

@@ -23,7 +23,7 @@ impl TargetUpgradeSummary {
             maintenance: cache_updated(lifecycle),
             user_modified: preserved_app_resources(lifecycle),
             link_conflicts: 0,
-            failed: app_upgrade_failure_count(&report),
+            failed: report.failed,
             restart_hints: report.restart_hints,
         }
     }
@@ -83,10 +83,6 @@ pub(super) fn config_upgrade_summary_parts(
     output::push_count(&mut parts, link_conflicts, colors::yellow, "link conflicts");
     output::push_count(&mut parts, failed, colors::red, "failed");
     parts
-}
-
-pub(super) fn app_upgrade_failure_count(report: &apps::AppUpgradeReport) -> usize {
-    report.failed
 }
 
 pub(super) fn changed_shell_categories(result: &shine_core::lifecycle::LifecycleResultV1) -> usize {
