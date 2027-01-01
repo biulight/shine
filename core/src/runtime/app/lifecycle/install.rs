@@ -17,6 +17,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         request: AppLifecycleRequest,
         plan: Option<&PlanV1>,
         mut approved: Option<ApprovedAppInstall<'_>>,
+        changed: BTreeSet<String>,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
@@ -25,11 +26,29 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             categories,
             assessed,
         } = self
-            .prepare_app_install(&request, plan, observer, interaction)
-            .await?;
+            .prepare_app_install(&request, plan, changed.clone(), observer, interaction)
+            .await
+            .map_err(|error| match plan {
+                Some(plan) => Self::app_partial_failure(error, plan, &changed, &BTreeSet::new()),
+                None => error,
+            })?;
         for assessment in assessed {
-            self.install_app_file(assessment, &request, &mut approved, &mut state)
-                .await?;
+            if let Err(error) = self
+                .install_app_file(assessment, &request, plan, &mut approved, &mut state)
+                .await
+            {
+                let Some(plan) = plan else { return Err(error) };
+                // Include durable receipt-only changes without scheduling a reload.
+                let mut completed = state.changed;
+                let mut hints = BTreeSet::new();
+                for file in state.report.files {
+                    if file.status == LifecycleStatus::Changed {
+                        completed.insert(file.category);
+                        hints.extend(file.restart_hint);
+                    }
+                }
+                return Err(Self::app_partial_failure(error, plan, &completed, &hints));
+            }
         }
 
         if let Some(approved) = approved
@@ -46,6 +65,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         &self,
         request: &AppLifecycleRequest,
         plan: Option<&PlanV1>,
+        changed: BTreeSet<String>,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<PreparedInstall> {
@@ -59,7 +79,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
 
         // Schema compatibility is checked before cache extraction, generator
         // execution, authorization, or destination mutation.
-        let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_app_manifest().await?;
         let mut report = AppLifecycleReport::new(
             LifecycleOperation::Install,
             request.dry_run,
@@ -152,11 +172,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             .filter(|assessment| {
                 assessment.file.requires_admin
                     && !assessment.keeps_personal_file(&manifest)
-                    && !plan.is_some_and(|plan| assessment.unchanged_privileged_copy(plan))
+                    && !plan.is_some_and(|plan| assessment.unchanged_by_plan(plan))
             })
             .count();
-        // Decide before dispatch. Direct copies may not persist their receipts
-        // until the entire file loop has completed.
+        // Decide before dispatch, including any unprivileged sibling writes.
         if !request.dry_run
             && admin_count > 0
             && !self.context.running_as_admin
@@ -169,11 +188,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             state: InstallState {
                 manifest,
                 report,
-                changed: self
-                    .secret_changes
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))?
-                    .clone(),
+                changed,
             },
             categories,
             assessed,
@@ -184,6 +199,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         &self,
         assessment: AssessedAppFile,
         request: &AppLifecycleRequest,
+        plan: Option<&PlanV1>,
         approved: &mut Option<ApprovedAppInstall<'_>>,
         state: &mut InstallState,
     ) -> Result<()> {
@@ -201,7 +217,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         if assessment.keeps_personal_file(manifest)
             || approved
                 .as_ref()
-                .is_some_and(|a| assessment.unchanged_privileged_copy(a.plan))
+                .is_some_and(|a| assessment.unchanged_by_plan(a.plan))
         {
             report.lifecycle.push(LifecycleOutcomeV1::new(
                 &target,
@@ -209,15 +225,20 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 LifecycleStatus::Unchanged,
                 [],
             ));
-            let mut file = app_upgrade_file_report(&assessment, AppFileOutcome::Unchanged);
-            file.backup = manifest
+            let backup = manifest
                 .find_by_dest(&assessment.destination)
                 .and_then(|entry| entry.backup.clone());
-            report.files.push(file);
+            report.files.push(app_file_report(
+                &assessment,
+                AppFileOutcome::Unchanged,
+                backup,
+            ));
             return Ok(());
         }
         let content = match &assessment.content {
-            AppContentAssessment::Ready(content) => content.as_slice(),
+            AppContentAssessment::Ready(content) | AppContentAssessment::Generated(content) => {
+                content.as_slice()
+            }
             AppContentAssessment::NotEvaluated => {
                 bail!("App assessment did not contain install content")
             }
@@ -232,81 +253,82 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                     )
                     .with_diagnostic_code("app_generator_unavailable"),
                 );
-                report.files.push(
-                    AppFileReportContext {
-                        category: assessment.category.name,
-                        source,
-                        destination: assessment.destination,
-                        transforms: assessment.file.transforms,
-                        backup: None,
-                        uninstall_strategy: None,
-                        restart_hint: assessment.file.restart_hint,
-                    }
-                    .finish(AppFileOutcome::GeneratorPreserved(error.clone())),
-                );
+                report.files.push(app_file_report(
+                    &assessment,
+                    AppFileOutcome::GeneratorPreserved(error.clone()),
+                    None,
+                ));
                 return Ok(());
             }
         };
         let previous = manifest.find_by_dest(&assessment.destination).cloned();
-        let resource = source.display().to_string();
-        if let Some(approved) = approved.as_mut() {
-            self.prepare_generated_json_adoption(approved, &assessment, manifest, content)
-                .await?;
-        }
-        let action_index = approved.as_ref().and_then(|approved| {
-                approved.action_irs.iter().position(|ir| {
-                    matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
-                })
-            });
         let mut journal_execution = None;
-        let outcome = if let Some(index) = action_index {
-            let approved = approved.as_mut().expect("approved App actions");
-            let action_ir = approved.action_irs.remove(index);
-            let is_update = matches!(
-                action_ir.actions.as_slice(),
-                [action] if matches!(action.kind, crate::action::ActionKindV1::UpdateManagedFile { .. })
+        let mut effects = Vec::new();
+        let recreation = approved.as_ref().is_some_and(|a| {
+            assessment.file.update_kind(a.plan, &target) == Some(&PlanStepKindV1::AppFileRecreation)
+        });
+        // Invalid generator output fails this file before any transaction starts.
+        let reviewed = approved
+            .as_mut()
+            .map(|a| desired_app_hash(&assessment.file, content).map(|hash| (a, hash)));
+        if !recreation
+            && let Some(Ok((approved, hash))) = &reviewed
+            && let Some(entry) = &previous
+            && self
+                .update_matching_app_receipt(
+                    approved,
+                    manifest,
+                    &assessment,
+                    entry,
+                    *hash,
+                    &mut effects,
+                )
+                .await?
+        {
+            report.lifecycle.push(LifecycleOutcomeV1::new(
+                target,
+                Some(source.display().to_string()),
+                LifecycleStatus::Changed,
+                [LifecycleEffect::ReceiptWritten],
+            ));
+            let mut file =
+                app_file_report(&assessment, AppFileOutcome::Installed, entry.backup.clone());
+            file.restart_hint = None;
+            report.files.push(file);
+            return Ok(());
+        }
+        let mut payload = Cow::Borrowed(content);
+        let outcome = if let Some(Err(error)) = reviewed {
+            Err(error)
+        } else if let Some(Ok((approved, hash))) = reviewed
+            && let Some(ir) = self
+                .take_app_file_action(approved, &assessment, manifest, hash, &mut payload)
+                .await?
+        {
+            let creates_backup = matches!(
+                ir.actions[0].kind,
+                ActionKindV1::CreateManagedFileWithBackup { .. }
             );
-            let is_json = matches!(
-                action_ir.actions.as_slice(),
-                [action] if matches!(action.kind, crate::action::ActionKindV1::MergeManagedJson { .. })
-            );
-            let execution = if is_json {
-                self.execute_app_managed_json_merge_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                    content,
-                )
-                .await?
-            } else if is_update {
-                self.execute_app_managed_file_update_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                    content,
-                )
-                .await?
-            } else {
-                self.execute_app_managed_file_creation_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                    content,
-                )
-                .await?
-            };
-            let backup = (!is_update).then(|| execution.backup.clone()).flatten();
+            let execution = self.execute_app_file_write(approved, ir, &payload).await?;
+            let backup = execution.backup.clone().filter(|_| creates_backup);
             journal_execution = Some(execution);
-            let installed_hash = desired_app_hash(&assessment.file, content)?;
             Ok(match backup {
-                Some(backup) => InstallOutcome::BackedUpAndInstalled {
-                    backup,
-                    hash: installed_hash,
-                },
-                None => InstallOutcome::Installed {
-                    hash: installed_hash,
-                },
+                Some(backup) => InstallOutcome::BackedUpAndInstalled { backup, hash },
+                None => InstallOutcome::Installed { hash },
             })
+        } else if recreation {
+            let entry = previous
+                .as_ref()
+                .context("missing App recreation receipt")?;
+            self.recreate_unchanged_app_file(
+                manifest,
+                &assessment,
+                entry,
+                content,
+                desired_app_hash(&assessment.file, content)?,
+                &mut effects,
+            )
+            .await?
         } else {
             self.install_app_content(
                 &assessment.file,
@@ -325,101 +347,99 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             )
             .await
         };
-        let (effects, backup, file_outcome) = match outcome {
+        let mut backup = previous.as_ref().and_then(|e| e.backup.clone());
+        let (new_hash, file_outcome) = match outcome {
             Ok(InstallOutcome::Installed { hash }) => {
-                if !request.dry_run {
-                    manifest.upsert(app_entry(
-                        &assessment,
-                        hash,
-                        previous.as_ref().and_then(|entry| entry.backup.clone()),
-                    ));
-                    if let Some(execution) = journal_execution {
-                        // The matching ownership receipt must be durable
-                        // before the executor is allowed to clear the
-                        // operation journal.
-                        self.persist_app_operation(manifest, &execution).await?;
-                    }
-                }
-                changed.insert(assessment.category.name.clone());
+                effects.insert(0, LifecycleEffect::ResourceWritten);
                 (
-                    vec![
-                        LifecycleEffect::ResourceWritten,
-                        LifecycleEffect::ReceiptWritten,
-                    ],
-                    previous.and_then(|entry| entry.backup),
+                    (!recreation || journal_execution.is_some()).then_some(hash),
                     AppFileOutcome::Installed,
                 )
             }
-            Ok(InstallOutcome::BackedUpAndInstalled { backup, hash }) => {
-                if !request.dry_run {
-                    manifest.upsert(app_entry(&assessment, hash, Some(backup.clone())));
-                    if let Some(execution) = journal_execution {
-                        self.persist_app_operation(manifest, &execution).await?;
-                    }
-                }
-                changed.insert(assessment.category.name.clone());
-                (
-                    vec![
-                        LifecycleEffect::BackupCreated,
-                        LifecycleEffect::ResourceWritten,
-                        LifecycleEffect::ReceiptWritten,
-                    ],
-                    None,
-                    AppFileOutcome::BackedUp(backup),
-                )
+            Ok(InstallOutcome::BackedUpAndInstalled { backup: path, hash }) => {
+                effects.extend([
+                    LifecycleEffect::BackupCreated,
+                    LifecycleEffect::ResourceWritten,
+                ]);
+                backup = Some(path.clone());
+                (Some(hash), AppFileOutcome::BackedUp(path))
             }
             Ok(InstallOutcome::AlreadyManaged) => {
                 let hash = desired_app_hash(&assessment.file, content)?;
-                let receipt_needed = previous.as_ref().is_none_or(|entry| {
-                    entry.content_hash != hash
-                        || entry.install_strategy != assessment.file.install_strategy
-                });
-                let backup = previous.and_then(|entry| entry.backup);
-                if receipt_needed {
-                    manifest.upsert(app_entry(&assessment, hash, backup.clone()));
-                    changed.insert(assessment.category.name.clone());
-                    (
-                        vec![LifecycleEffect::ReceiptWritten],
-                        backup,
-                        AppFileOutcome::Installed,
-                    )
+                if previous.as_ref().is_some_and(|entry| {
+                    entry.content_hash == hash
+                        && entry.install_strategy == assessment.file.install_strategy
+                }) {
+                    (None, AppFileOutcome::Unchanged)
                 } else {
-                    (Vec::new(), backup, AppFileOutcome::Unchanged)
+                    (Some(hash), AppFileOutcome::Installed)
                 }
             }
-            Ok(InstallOutcome::DryRun) => (
-                vec![
-                    LifecycleEffect::ResourceWritePreviewed,
-                    LifecycleEffect::ReceiptWritePreviewed,
-                ],
-                previous.and_then(|entry| entry.backup),
-                AppFileOutcome::PreviewInstall,
-            ),
-            Err(error) => (
-                Vec::new(),
-                previous.and_then(|entry| entry.backup),
-                AppFileOutcome::Failed(format!("{error:#}")),
-            ),
+            Ok(InstallOutcome::DryRun) => {
+                if plan.and_then(|p| assessment.file.update_kind(p, &target))
+                    != Some(&PlanStepKindV1::AppMatchingReceiptUpdate)
+                {
+                    effects.push(LifecycleEffect::ResourceWritePreviewed);
+                }
+                effects.push(LifecycleEffect::ReceiptWritePreviewed);
+                (None, AppFileOutcome::PreviewInstall)
+            }
+            Err(error) => (None, AppFileOutcome::Failed(format!("{error:#}"))),
         };
+        // A cleanup failure still leaves a durable change. Record it only after saving.
+        if !request.dry_run
+            && !effects.contains(&LifecycleEffect::ReceiptWritten)
+            && let Some(hash) = new_hash
+        {
+            let mut next = app_entry(&assessment, hash, backup.clone());
+            // A fallback may repair the same generated values while recording
+            // new personal exceptions. Those exceptions still need to be saved.
+            let same_fallback = if let Some(old) = &previous
+                && old.uses_env
+                && !next.uses_env
+                && assessment.file.generator.is_some()
+                && old.matches_source(&next.source)
+                && old.requires_admin == next.requires_admin
+                && old.content_hash == hash
+            {
+                let same = old.install_strategy == next.install_strategy;
+                next.uses_env = same
+                    || matches!((&old.install_strategy, &next.install_strategy),
+                    (AppInstallStrategy::JsonMerge { managed_keys: before, .. },
+                     AppInstallStrategy::JsonMerge { managed_keys: after, .. })
+                    if before.len() == after.len() && assessment.file.reduces_json_ownership(old));
+                same
+            } else {
+                false
+            };
+            if !same_fallback || journal_execution.is_some() {
+                manifest.upsert(next);
+                effects.push(LifecycleEffect::ReceiptWritten);
+                if journal_execution.is_some() {
+                    self.save_app_operation_receipt(manifest).await?;
+                } else {
+                    manifest.save(&self.io(), &self.context.shine_dir).await?;
+                }
+            }
+        }
         let status = file_outcome.status();
+        if status == LifecycleStatus::Changed {
+            changed.insert(assessment.category.name.clone());
+        }
         let mut lifecycle =
             LifecycleOutcomeV1::new(target, Some(source.display().to_string()), status, effects);
         if file_outcome.has_error() {
             lifecycle = lifecycle.with_diagnostic_code("app_install_failed");
         }
+        let mut file = app_file_report(&assessment, file_outcome, backup);
+        if lifecycle.effects == [LifecycleEffect::ReceiptWritePreviewed] {
+            file.restart_hint = None;
+        }
         report.lifecycle.push(lifecycle);
-        report.files.push(
-            AppFileReportContext {
-                category: assessment.category.name,
-                source,
-                destination: assessment.destination,
-                transforms: assessment.file.transforms,
-                backup,
-                uninstall_strategy: None,
-                restart_hint: assessment.file.restart_hint,
-            }
-            .finish(file_outcome),
-        );
+        report.files.push(file);
+        if let Some(execution) = journal_execution {
+            self.commit_app_managed_file_operation(&execution).await?;
+        }
         Ok(())
     }
 
@@ -431,12 +451,16 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         observer: &mut impl RuntimeObserver,
     ) -> Result<AppLifecycleReport> {
         let InstallState {
-            manifest,
             mut report,
-            changed,
+            mut changed,
+            manifest,
         } = state;
         if !request.dry_run {
-            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
+            // Retain the empty installation record when no file succeeded.
+            if manifest.entries.is_empty() {
+                manifest.save(&self.io(), &self.context.shine_dir).await?;
+            }
+            changed.retain(|id| !report.lifecycle.app_target_failed(&format!("app/{id}")));
             let hooks = self
                 .run_app_hooks(
                     AppHookRequest {

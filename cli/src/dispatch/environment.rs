@@ -10,11 +10,8 @@ async fn execute_proxy(
 ) -> Result<()> {
     let (name, args) = invocation.split_first().context("missing proxy command")?;
     let command = name.to_str().context("proxy command name must be UTF-8")?;
-    env::proxy::exec(config, legacy_target, command, args, |loaded| {
-        warn_legacy_hooks(loaded);
-        warn_runtime_schema(loaded);
-    })
-    .await
+    // Migration reminders belong to management commands, outside the target's stderr.
+    env::proxy::exec(config, legacy_target, command, args).await
 }
 
 pub(super) async fn dispatch(config: &Config, command: EnvCommands) -> Result<()> {

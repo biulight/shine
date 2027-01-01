@@ -3,9 +3,9 @@
 //! This module is public only so workspace adapters can share one service.
 //! It is not a general remote API or a stability promise for [`CoreRuntime`].
 
-use crate::install::AppManifest;
+use crate::install::manifest::valid_receipt_segment as valid_segment;
 use crate::runtime::{
-    CoreRuntime, FileSystemObservationHost, ShellManifest, SysRunManifest, command_path_for_name,
+    CoreRuntime, FileSystemObservationHost, ShellManifest, command_path_for_name,
 };
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
@@ -300,11 +300,9 @@ impl<H: FileSystemObservationHost> FrontendService<H> {
             }
         }
 
-        let manifest = AppManifest::load(self.runtime.host(), &self.runtime.context().shine_dir)
-            .await
-            .map_err(|error| {
-                FrontendServiceError::new("frontend_inventory_app_state_failed", error)
-            })?;
+        let manifest = self.runtime.inspect_app_manifest().await.map_err(|error| {
+            FrontendServiceError::new("frontend_inventory_app_state_failed", error)
+        })?;
         for entry in self
             .runtime
             .observed_secret_store()
@@ -323,7 +321,7 @@ impl<H: FileSystemObservationHost> FrontendService<H> {
             );
         }
         for entry in manifest.entries {
-            let Some(category) = app_manifest_category(&entry.source) else {
+            let Some(category) = entry.inventory_category() else {
                 diagnostics.push(FrontendDiagnosticV1::warning(
                     "frontend_inventory_receipt_target_invalid",
                     None,
@@ -418,7 +416,9 @@ impl<H: FileSystemObservationHost> FrontendService<H> {
             }
         }
 
-        let manifest = SysRunManifest::load(self.runtime.host(), &self.runtime.context().shine_dir)
+        let manifest = self
+            .runtime
+            .inspect_sys_run_manifest()
             .await
             .map_err(|error| {
                 FrontendServiceError::new("frontend_inventory_sys_state_failed", error)
@@ -486,26 +486,13 @@ fn mark_installed(
     }
 }
 
-fn app_manifest_category(source: &str) -> Option<&str> {
-    let mut parts = source.splitn(3, '/');
-    (parts.next()? == "app")
-        .then(|| parts.next())
-        .flatten()
-        .filter(|category| valid_segment(category))
-        .filter(|_| parts.next().is_some_and(|resource| !resource.is_empty()))
-}
-
-fn valid_segment(value: &str) -> bool {
-    !value.is_empty() && !matches!(value, "." | "..") && !value.contains(['/', '\\'])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::{AppEntry, AppInstallStrategy};
+    use crate::install::{AppEntry, AppInstallStrategy, AppManifest};
     use crate::runtime::{
         InMemoryHost, PresetSnapshot, PresetSourceKind, RuntimeContext, RuntimePlatform,
-        ShellManifestEntry, SysItemStatus, SysRunEntry,
+        ShellManifestEntry, SysItemStatus, SysRunEntry, SysRunManifest,
     };
     use std::path::PathBuf;
 

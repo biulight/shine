@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::ordinary_creation_journal;
 use base64::Engine as _;
-use shine_core::lifecycle::LifecycleOperation;
+use shine_core::lifecycle::{LifecycleEffect, LifecycleOperation};
 use shine_core::plan::PlanApprovalV1;
 use shine_core::runtime::*;
 #[cfg(unix)]
@@ -19,6 +19,7 @@ struct Fake {
     fail_decrypt: AtomicBool,
     fail_receipt: AtomicBool,
     fail_cleanup: AtomicBool,
+    fail_journal_clear: AtomicBool,
     fail_create: AtomicBool,
     fail_rollback_access: AtomicBool,
     fail_applied_journal: AtomicBool,
@@ -63,6 +64,12 @@ impl SecretFileIo for Fake {
         self.io.fingerprint(b)
     }
     fn save_state(&self, n: &str, b: Option<&[u8]>) -> Result<()> {
+        if n == "app-secret-operation.json"
+            && b.is_none()
+            && self.fail_journal_clear.swap(false, Ordering::SeqCst)
+        {
+            anyhow::bail!("injected journal clear failure");
+        }
         if n == "app-secret-operation.json"
             && b.is_some_and(|bytes| {
                 serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["applied"].is_object()
@@ -208,6 +215,7 @@ target='secrets/password'
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file("app/demo/shine.toml", metadata.as_bytes().to_vec())
         .file("app/demo/compose.yml", b"services: {}".to_vec())
+        .file("app/demo/settings.json", br#"{"services":{}}"#.to_vec())
         .file(
             "app/demo/shine.workspace.toml",
             workspace.as_bytes().to_vec(),
@@ -262,6 +270,66 @@ async fn install(runtime: &CoreRuntime<RealHost>, force: bool) -> Result<AppLife
         .install_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
         .await
 }
+
+async fn uninstall_with_approval(
+    runtime: &CoreRuntime<RealHost>,
+    request: AppPlanRequest,
+    approval: &PlanApprovalV1,
+) -> Result<AppLifecycleReport> {
+    runtime
+        .uninstall_apps_approved(request, approval, &mut NullObserver, &mut Interaction)
+        .await
+}
+
+async fn approve_and_recover_app(
+    runtime: &CoreRuntime<impl FileSystemHost + PrivilegedFileSystemHost>,
+    plan: &shine_core::plan::PlanV1,
+) -> AppRecoveryReportV1 {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .recover_app_operation_approved(&approval)
+        .await
+        .unwrap()
+}
+
+async fn assert_recovery_rejected(runtime: &CoreRuntime<RealHost>, approval: &PlanApprovalV1) {
+    assert!(
+        runtime
+            .recover_app_operation_approved(approval)
+            .await
+            .is_err()
+    );
+}
+
+async fn apply_upgrade(
+    runtime: &CoreRuntime<impl FileSystemHost + PrivilegedFileSystemHost + ProcessHost>,
+    req: AppPlanRequest,
+) -> AppUpgradeLifecycleReport {
+    let plan = runtime.plan_apps(req.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime
+        .upgrade_apps_approved(
+            req,
+            &approval,
+            AppApprovedUpgradeOptions::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap()
+}
+
+fn single_secret_effects(report: &AppUpgradeLifecycleReport) -> &[LifecycleEffect] {
+    let mut rows = report
+        .lifecycle
+        .outcomes
+        .iter()
+        .filter(|o| o.diagnostic_codes == ["app_secret_file"]);
+    let row = rows.next().unwrap();
+    assert!(rows.next().is_none());
+    &row.effects
+}
+
 async fn setup() -> (PathBuf, Arc<Fake>) {
     let root = crate::test_support::make_temp_dir("app-secret-lifecycle").await;
     let root = fs::canonicalize(root).unwrap();
@@ -279,6 +347,7 @@ async fn setup() -> (PathBuf, Arc<Fake>) {
             fail_decrypt: AtomicBool::new(false),
             fail_receipt: AtomicBool::new(false),
             fail_cleanup: AtomicBool::new(false),
+            fail_journal_clear: AtomicBool::new(false),
             fail_create: AtomicBool::new(false),
             fail_rollback_access: AtomicBool::new(false),
             fail_applied_journal: AtomicBool::new(false),
@@ -312,20 +381,9 @@ async fn secret_status_requires_observation_and_never_needs_decryption() {
     let observed = bare().with_secret_file_observer(provider.clone());
     let mut all = request(LifecycleOperation::Upgrade);
     all.target = None;
-    let plan = observed.plan_apps(all.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     // An available-only secret declaration has no work or decryption capability
     // requirement in a global upgrade.
-    observed
-        .upgrade_apps_approved(
-            all,
-            &approval,
-            AppApprovedUpgradeOptions::default(),
-            &mut NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+    apply_upgrade(&observed, all).await;
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     let service = shine_core::frontend::FrontendService::new(observed);
     for expected in [
@@ -377,6 +435,15 @@ async fn secret_status_requires_observation_and_never_needs_decryption() {
     fs::remove_dir_all(root).unwrap();
 }
 
+async fn assert_interrupted_install(rt: &CoreRuntime<RealHost>, cause: &str) {
+    let error = install(rt, false).await.unwrap_err();
+    assert!(error.to_string().contains("shine app recover"), "{error:#}");
+    assert!(
+        error.chain().any(|e| e.to_string().contains(cause)),
+        "{error:#}"
+    );
+}
+
 #[tokio::test]
 async fn missing_applied_identity_blocks_creation_and_update_recovery() {
     for update in [false, true] {
@@ -389,13 +456,7 @@ async fn missing_applied_identity_blocks_creation_and_update_recovery() {
             }
             let runtime = runtime(&root, provider.clone(), "new", true);
             provider.fail_applied_journal.store(true, Ordering::SeqCst);
-            assert!(
-                install(&runtime, false)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("injected applied journal failure")
-            );
+            assert_interrupted_install(&runtime, "injected applied journal failure").await;
             let target = root.join("service/secrets/password");
             if replaced {
                 replace_private_file(&target, b"new");
@@ -436,6 +497,11 @@ async fn service_owner_missing_parents_fail_before_decryption_or_writes() {
             .with_secret_file_provider(provider.clone());
         let error = install(&runtime, false).await.unwrap_err();
         assert!(error.to_string().contains(expected_error), "{error:#}");
+        assert_eq!(
+            error.is::<shine_core::runtime::AdminAuthorizationDenied>(),
+            !running_as_admin,
+            "{error:#}"
+        );
     }
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert!(!root.join("service").exists());
@@ -615,18 +681,7 @@ async fn secret_install_update_preserve_uninstall_and_redaction() {
     assert_eq!(secret.status, InspectionFileStatus::UpdateAvail);
     assert!(secret.current_content.is_none() && secret.desired_content.is_none());
     let upgrade = request(LifecycleOperation::Upgrade);
-    let plan = second.plan_apps(upgrade.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    second
-        .upgrade_apps_approved(
-            upgrade,
-            &approval,
-            AppApprovedUpgradeOptions::default(),
-            &mut NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+    apply_upgrade(&second, upgrade).await;
     assert_eq!(fs::read(&target).unwrap(), b"rotated-password");
     #[cfg(unix)]
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
@@ -638,8 +693,7 @@ async fn secret_install_update_preserve_uninstall_and_redaction() {
     let request = request(LifecycleOperation::Uninstall);
     let plan = second.plan_apps(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    second
-        .uninstall_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+    uninstall_with_approval(&second, request, &approval)
         .await
         .unwrap();
     assert!(!target.exists());
@@ -696,8 +750,7 @@ async fn full_app_cleanup_keeps_schema_guard_for_modified_secret() {
         assert!(root.join(".shine/app-manifest.toml").exists());
         assert_eq!(fs::read(&target).unwrap(), b"user edit");
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .uninstall_apps_approved(req.clone(), &approval, &mut NullObserver, &mut Interaction)
+        uninstall_with_approval(&runtime, req.clone(), &approval)
             .await
             .unwrap();
         let guard = root.join(".shine/app-manifest.toml");
@@ -765,8 +818,7 @@ async fn category_uninstall_rechecks_approval_and_keeps_guard_for_sibling_secret
     let guard = root.join(".shine/app-manifest.toml");
     let before = fs::read(&guard).unwrap();
     assert!(
-        runtime
-            .uninstall_apps_approved(req.clone(), &approval, &mut NullObserver, &mut Interaction)
+        uninstall_with_approval(&runtime, req.clone(), &approval)
             .await
             .is_err()
     );
@@ -775,8 +827,7 @@ async fn category_uninstall_rechecks_approval_and_keeps_guard_for_sibling_secret
 
     let plan = runtime.plan_apps(req.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .uninstall_apps_approved(req, &approval, &mut NullObserver, &mut Interaction)
+    uninstall_with_approval(&runtime, req, &approval)
         .await
         .unwrap();
     let manifest: shine_core::install::AppManifest =
@@ -840,13 +891,7 @@ async fn removal_preflight_failure_preserves_the_secret_and_its_receipt() {
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
 
     provider.fail_rollback_access.store(true, Ordering::SeqCst);
-    let error = runtime
-        .uninstall_apps_approved(
-            request.clone(),
-            &approval,
-            &mut NullObserver,
-            &mut Interaction,
-        )
+    let error = uninstall_with_approval(&runtime, request.clone(), &approval)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("rollback access denied"));
@@ -855,8 +900,7 @@ async fn removal_preflight_failure_preserves_the_secret_and_its_receipt() {
     assert_eq!(fs::read(&target).unwrap(), b"password");
 
     provider.fail_rollback_access.store(false, Ordering::SeqCst);
-    runtime
-        .uninstall_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+    uninstall_with_approval(&runtime, request, &approval)
         .await
         .unwrap();
     assert!(!target.exists());
@@ -874,8 +918,7 @@ async fn f18_private_removal_distinguishes_missing_and_empty_receipts() {
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         provider.fail_receipt.store(!committed, Ordering::SeqCst);
         provider.fail_cleanup.store(committed, Ordering::SeqCst);
-        let error = runtime
-            .uninstall_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+        let error = uninstall_with_approval(&runtime, request, &approval)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("injected"), "{error:#}");
@@ -900,12 +943,7 @@ async fn f18_private_removal_distinguishes_missing_and_empty_receipts() {
             }
         );
         assert!(runtime.plan_app_operation_recovery().await.is_err());
-        assert!(
-            runtime
-                .recover_app_operation_approved(&approval)
-                .await
-                .is_err()
-        );
+        assert_recovery_rejected(&runtime, &approval).await;
         assert_eq!(provider.journal().unwrap(), journal);
         assert!(!target.exists() && provider.receipt().is_none());
         assert_eq!(fs::read(&rollback).unwrap(), b"original");
@@ -918,11 +956,7 @@ async fn f18_private_removal_distinguishes_missing_and_empty_receipts() {
             RecoveryCheck::Ready
         );
         let plan = runtime.plan_app_operation_recovery().await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        let report = runtime
-            .recover_app_operation_approved(&approval)
-            .await
-            .unwrap();
+        let report = approve_and_recover_app(&runtime, &plan).await;
         assert_eq!(report.rolled_back_actions.is_empty(), committed);
         assert!(report.private_files);
         assert_eq!(report.summary.rolled_back, usize::from(!committed));
@@ -1055,7 +1089,7 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
         .unwrap();
     let new = runtime(&root, provider.clone(), "new", true);
     provider.fail_receipt.store(true, Ordering::SeqCst);
-    assert!(install(&new, false).await.is_err());
+    assert_interrupted_install(&new, "injected receipt failure").await;
     let plan = new.plan_app_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let receipt = provider.receipt().unwrap();
@@ -1071,7 +1105,7 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
         inspect_recovery(&root, &provider).await.app_private,
         RecoveryCheck::Blocked
     );
-    assert!(new.recover_app_operation_approved(&approval).await.is_err());
+    assert_recovery_rejected(&new, &approval).await;
     provider
         .save_state("app-secret-manifest.json", Some(&receipt))
         .unwrap();
@@ -1087,7 +1121,7 @@ async fn secret_receipt_failure_recovers_the_previous_file() {
         let calls = provider.calls.load(Ordering::SeqCst);
         std::os::unix::fs::symlink(root.join("service/secrets"), &mirror).unwrap();
         assert!(!new.plan_app_operation_recovery().await.unwrap().is_ready());
-        assert!(new.recover_app_operation_approved(&approval).await.is_err());
+        assert_recovery_rejected(&new, &approval).await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
         assert_eq!(provider.journal().unwrap(), evidence);
         assert_eq!(provider.receipt().unwrap(), receipt);
@@ -1211,12 +1245,7 @@ async fn f18_ordinary_recovery_preserves_private_claims() {
             reason: RecoveryIssue::Evidence,
         }
     );
-    assert!(
-        runtime
-            .recover_app_operation_approved(&approval)
-            .await
-            .is_err()
-    );
+    assert_recovery_rejected(&runtime, &approval).await;
     provider
         .save_state("app-secret-manifest.json", Some(&receipt))
         .unwrap();
@@ -1229,23 +1258,14 @@ async fn f18_ordinary_recovery_preserves_private_claims() {
             inspect_recovery(&root, &provider).await.app_files,
             RecoveryCheck::Blocked
         );
-        assert!(
-            runtime
-                .recover_app_operation_approved(&approval)
-                .await
-                .is_err()
-        );
+        assert_recovery_rejected(&runtime, &approval).await;
         fs::remove_file(&parent).unwrap();
         fs::rename(saved, &parent).unwrap();
     }
     assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
     assert_eq!(fs::read(&destination).unwrap(), b"owned");
     let plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_app(&runtime, &plan).await;
     assert!(!ordinary.exists() && !destination.exists());
     assert_eq!(provider.receipt().unwrap(), receipt);
     assert_eq!(fs::read(target).unwrap(), b"owned");
@@ -1321,12 +1341,7 @@ async fn f18_private_and_ordinary_journals_require_separate_reviews() {
     let checks = inspect_recovery(&root, &provider).await;
     assert_eq!(checks.app_private, RecoveryCheck::NoJournal);
     assert_eq!(checks.app_files, RecoveryCheck::Ready);
-    assert!(
-        runtime
-            .recover_app_operation_approved(&approval)
-            .await
-            .is_err()
-    );
+    assert_recovery_rejected(&runtime, &approval).await;
     assert_eq!(fs::read_to_string(&ordinary).unwrap(), bytes);
     assert_eq!(fs::read(&destination).unwrap(), b"owned");
     let plan = runtime.plan_app_operation_recovery().await.unwrap();
@@ -1370,11 +1385,7 @@ async fn private_recovery_preserves_a_damaged_ordinary_journal_for_reinspection(
     assert_eq!(provider.journal(), Some(private));
     assert_eq!(fs::read(&ordinary).unwrap(), damaged);
     assert_eq!(fs::read(&target).unwrap(), b"new");
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_app(&runtime, &plan).await;
     assert!(provider.journal().is_none());
     assert!(!target.try_exists().unwrap());
     let error = runtime.plan_app_operation_recovery().await.unwrap_err();
@@ -1570,12 +1581,7 @@ async fn f18_private_recovery_preserves_an_edit_during_the_final_review() {
     provider
         .edit_after_locked_read
         .store(true, Ordering::SeqCst);
-    assert!(
-        runtime
-            .recover_app_operation_approved(&approval)
-            .await
-            .is_err()
-    );
+    assert_recovery_rejected(&runtime, &approval).await;
     assert_eq!(fs::read(&target).unwrap(), b"edited");
     assert_eq!(provider.journal().unwrap(), journal);
     assert!(
@@ -1649,23 +1655,290 @@ async fn recovery_preserves_replaced_destination() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn upgrade_reinstalls_auxiliaries_when_only_the_secret_receipt_remains() {
-    let (root, provider) = setup().await;
-    let first = runtime(&root, provider.clone(), "old", true);
-    install(&first, false).await.unwrap();
+async fn retain_only_secret(first: &CoreRuntime<RealHost>) -> PathBuf {
+    let root = &first.context().home_dir;
+    install(first, false).await.unwrap();
     let target = root.join("service/secrets/password");
     replace_private_file(&target, b"local edit");
     let req = request(LifecycleOperation::Uninstall);
     let plan = first.plan_apps(req.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    first
-        .uninstall_apps_approved(req, &approval, &mut NullObserver, &mut Interaction)
+    uninstall_with_approval(first, req, &approval)
         .await
         .unwrap();
     assert!(!root.join("service/compose.yml").exists());
     assert_eq!(first.secret_store().unwrap().entries.len(), 1);
     replace_private_file(&target, b"old");
+    target
+}
+
+async fn failed_upgrade(
+    rt: &CoreRuntime<impl FileSystemHost + PrivilegedFileSystemHost + ProcessHost>,
+    req: &AppPlanRequest,
+    approval: &PlanApprovalV1,
+) -> String {
+    let error = rt
+        .upgrade_apps_approved(
+            req.clone(),
+            approval,
+            Default::default(),
+            &mut NullObserver,
+            &mut Interaction,
+        )
+        .await
+        .unwrap_err();
+    format!("{error:#}")
+}
+
+#[tokio::test]
+async fn generator_failure_after_pruning_the_last_secret_reports_reinstallation() {
+    // Redirect the mirror after generation so a valid merge fails at the guarded write.
+    struct Redirect(InMemoryHost, PathBuf);
+    impl ConfigurationCheck for Redirect {
+        fn verify(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async {
+                let operations = self.0.operations();
+                if operations
+                    .iter()
+                    .any(|op| matches!(op, HostOperation::Run { .. }))
+                    && !operations
+                        .iter()
+                        .any(|op| matches!(op, HostOperation::CreateSymlink { .. }))
+                {
+                    self.0
+                        .symlink(&self.1.join("service"), &self.1.join(".shine/overlay"))
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    }
+    let mut req = request(LifecycleOperation::Upgrade);
+    req.target = None;
+    req.prune_stale = true;
+    let failures = [
+        "receipt",
+        "rollback cleanup",
+        "journal clear",
+        "generator",
+        "admin JSON",
+        "admin write",
+    ];
+    for failure in failures {
+        let write = failure == "admin write";
+        let admin = write || failure == "admin JSON";
+        let mut metadata = "dest='~/service'\npost_upgrade={command='reload'}\n[permissions]\nschema_version=1\ncommands=['reload']\nadministrator=true\nenvironment=[{name='ENABLE',sensitivity='plain'}]\n\
+            [[files]]\nsource='compose.yml'\ngenerator={script='gen.sh',when_env='ENABLE',auto=true,env=[{source='ENABLE',sensitivity='plain'}]}\n".to_owned();
+        if admin {
+            metadata.push_str(
+                "requires_admin=true\ninstall_mode='json-merge'\nmanaged_keys=['services']\n",
+            );
+        }
+        let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("app/demo/shine.toml", metadata.into_bytes())
+            .file("app/demo/compose.yml", b"services: {}".to_vec())
+            .file("app/demo/gen.sh", b"#!/bin/sh\nexit 7".to_vec())
+            .build();
+        let (root, provider) = setup().await;
+        let first = runtime(&root, provider.clone(), "old", true);
+        let target = retain_only_secret(&first).await;
+        let mut context = first.context().clone();
+        context.running_as_admin = admin;
+        context.env.insert("ENABLE".into(), "1".into());
+        let host = InMemoryHost::new();
+        let mut next = CoreRuntime::new(host.clone(), context, snapshot)
+            .with_secret_file_provider(provider.clone());
+        if write {
+            next = next.with_configuration_check(Box::new(Redirect(host, root.clone())));
+        }
+        let plan = next.plan_apps(req.clone()).await.unwrap();
+        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        provider
+            .fail_receipt
+            .store(failure == "receipt", Ordering::SeqCst);
+        provider
+            .fail_cleanup
+            .store(failure == "rollback cleanup", Ordering::SeqCst);
+        provider
+            .fail_journal_clear
+            .store(failure == "journal clear", Ordering::SeqCst);
+        next.host().queue_process_output(Ok(ProcessOutput {
+            exit_code: Some(if admin { 0 } else { 7 }),
+            stdout: if write {
+                br#"{"services":{}}"#.to_vec()
+            } else {
+                b"{}".to_vec()
+            },
+            ..Default::default()
+        }));
+        let message = failed_upgrade(&next, &req, &approval).await;
+        let committed = failure != "receipt";
+        let pending = failure != "generator" && !admin;
+        assert_eq!(message.contains("shine app recover"), pending, "{message}");
+        assert!(!target.exists());
+        assert_eq!(provider.journal().is_some(), pending);
+        if pending {
+            assert!(
+                message.contains(&format!("injected {failure} failure")),
+                "{message}"
+            );
+            let recovery = next.plan_app_operation_recovery().await.unwrap();
+            let report = approve_and_recover_app(&next, &recovery).await;
+            assert!(report.private_files);
+            assert_eq!(report.summary.rolled_back, usize::from(!committed));
+        } else if write {
+            assert!(
+                message.contains("writing merged App JSON")
+                    && message.contains("reserved for Shine state"),
+                "{message}"
+            );
+            next.host()
+                .remove_file(&root.join(".shine/overlay"))
+                .await
+                .unwrap();
+        } else if admin {
+            assert!(message.contains("source missing managed key"), "{message}");
+        } else {
+            assert!(
+                message.contains("app 'demo' generator exited with 7"),
+                "{message}"
+            );
+        }
+        if committed {
+            assert!(!target.exists());
+        } else {
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+        }
+        for hint in [
+            "App changes started for app/demo",
+            "post-upgrade hooks did not run",
+            "app/demo still has no installation record",
+            "shine app install <category> --dry-run",
+        ] {
+            assert_eq!(message.contains(hint), committed, "{message}");
+        }
+        assert_eq!(next.secret_store().unwrap().entries.is_empty(), committed);
+        assert!(provider.journal().is_none());
+        assert!(
+            !target
+                .with_file_name("password.shine.secret.rollback")
+                .exists()
+        );
+        let retry = next.plan_apps(req.clone()).await.unwrap();
+        assert!(retry.is_ready());
+        assert_eq!(retry.is_converged_upgrade(), committed);
+        if write {
+            let report = apply_upgrade(&next, req.clone()).await;
+            assert!(report.files.is_empty() && report.updated_categories.is_empty());
+            assert!(
+                next.host()
+                    .metadata(&root.join("service/compose.yml"))
+                    .await
+                    .unwrap_err()
+                    .is_not_found()
+            );
+        }
+        assert_eq!(
+            next.host()
+                .operations()
+                .iter()
+                .filter(|op| matches!(op, HostOperation::Run { .. }))
+                .count(),
+            usize::from(!pending)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recreating_a_missing_secret_keeps_its_matching_receipt_through_cleanup_failure() {
+    use shine_core::lifecycle::LifecycleEffect::{ReceiptWritten, ResourceWritten};
+    let (root, provider) = setup().await;
+    let rt = runtime(&root, provider.clone(), "old", true);
+    install(&rt, false).await.unwrap();
+    let receipt = provider.receipt().unwrap();
+    let target = root.join("service/secrets/password");
+    fs::remove_file(&target).unwrap();
+    provider.fail_receipt.store(true, Ordering::SeqCst);
+    provider.fail_journal_clear.store(true, Ordering::SeqCst);
+    let req = request(LifecycleOperation::Upgrade);
+    let plan = rt.plan_apps(req.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let message = failed_upgrade(&rt, &req, &approval).await;
+    for hint in [
+        "injected journal clear failure",
+        "App changes started for app/demo",
+        "shine app recover",
+    ] {
+        assert!(message.contains(hint), "{message}");
+    }
+    assert!(provider.fail_receipt.load(Ordering::SeqCst));
+    let recovery = rt.plan_app_operation_recovery().await.unwrap();
+    let report = approve_and_recover_app(&rt, &recovery).await;
+    assert!(report.private_files && report.rolled_back_actions.is_empty());
+    assert!(provider.journal().is_none());
+    assert_eq!(provider.receipt().unwrap(), receipt);
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    apply_upgrade(&rt, req.clone()).await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    for (value, expected) in [
+        ("old", &[ResourceWritten][..]),
+        ("rotated", &[ResourceWritten, ReceiptWritten]),
+    ] {
+        fs::remove_file(&target).unwrap();
+        let changed = value != "old";
+        provider.fail_receipt.store(!changed, Ordering::SeqCst);
+        let next = runtime(&root, provider.clone(), value, true);
+        let report = apply_upgrade(&next, req.clone()).await;
+        assert_eq!(single_secret_effects(&report), expected);
+        assert_eq!(provider.receipt().unwrap() != receipt, changed);
+        assert_eq!(fs::read(&target).unwrap(), value.as_bytes());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_json_blocks_upgrade_before_secret_rotation() {
+    let (root, provider) = setup().await;
+    let metadata = secret_metadata(true)
+        + "[[files]]\nsource='settings.json'\ninstall_mode='json-merge'\nmanaged_keys=['services']\n";
+    let configured = |value| runtime_with_metadata(&root, provider.clone(), value, &metadata);
+    install(&configured("old"), false).await.unwrap();
+    let receipt = provider.receipt().unwrap();
+    let next = configured("rotated");
+    let req = request(LifecycleOperation::Upgrade);
+    let plan = next.plan_apps(req.clone()).await.unwrap();
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let json = root.join("service/settings.json");
+    fs::remove_file(&json).unwrap();
+    std::os::unix::fs::symlink("missing", &json).unwrap();
+    let plan = next.plan_apps(req.clone()).await.unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.diagnostic_codes == ["app_json_destination_not_regular"])
+    );
+    assert!(PlanApprovalV1::for_reviewed_plan(&plan).is_err());
+    failed_upgrade(&next, &req, &approval).await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.receipt().unwrap(), receipt);
+    assert_eq!(
+        fs::read(root.join("service/secrets/password")).unwrap(),
+        b"old"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn upgrade_reinstalls_auxiliaries_when_only_the_secret_receipt_remains() {
+    let (root, provider) = setup().await;
+    let first = runtime(&root, provider.clone(), "old", true);
+    let target = retain_only_secret(&first).await;
     let next = runtime(&root, provider.clone(), "rotated", true);
     let inspection = next
         .inspect_apps_with_options(
@@ -1685,17 +1958,7 @@ async fn upgrade_reinstalls_auxiliaries_when_only_the_secret_receipt_remains() {
     );
     for _ in 0..2 {
         let req = request(LifecycleOperation::Upgrade);
-        let plan = next.plan_apps(req.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        next.upgrade_apps_approved(
-            req,
-            &approval,
-            AppApprovedUpgradeOptions::default(),
-            &mut NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+        apply_upgrade(&next, req).await;
         assert_eq!(fs::read(&target).unwrap(), b"rotated");
         assert_eq!(
             fs::read(root.join("service/compose.yml")).unwrap(),
@@ -1746,36 +2009,77 @@ async fn missing_secret_target_still_blocks_an_ordinary_backup() {
 }
 
 #[tokio::test]
-async fn removed_secret_declaration_requires_explicit_prune() {
+async fn filtered_upgrade_prunes_only_selected_file_and_secret_receipts() {
     let (root, provider) = setup().await;
-    let original = runtime(&root, provider.clone(), "password", true);
-    install(&original, false).await.unwrap();
-    let metadata = secret_metadata(true);
-    let (ordinary, _) = metadata.split_once("[[secret_files]]").unwrap();
-    let changed = runtime_with_metadata(&root, provider.clone(), "password", ordinary);
-    for prune in [false, true] {
-        let mut request = request(LifecycleOperation::Upgrade);
-        request.prune_stale = prune;
-        let plan = changed.plan_apps(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        changed
-            .upgrade_apps_approved(
-                request,
-                &approval,
-                AppApprovedUpgradeOptions::default(),
-                &mut NullObserver,
-                &mut Interaction,
-            )
-            .await
-            .unwrap();
-        assert_eq!(root.join("service/secrets/password").exists(), !prune);
-        assert_eq!(
-            changed.secret_store().unwrap().entries.len(),
-            usize::from(!prune)
-        );
-    }
+    let first = runtime(&root, provider.clone(), "original", true);
+    install(&first, false).await.unwrap();
+    // Two retired categories, one with only a secret receipt.
+    let mut store = first.secret_store().unwrap();
+    store.entries[0].category = "private".into();
+    let private = serde_json::to_vec(&store).unwrap();
+    provider
+        .save_state("app-secret-manifest.json", Some(&private))
+        .unwrap();
+    let empty = CoreRuntime::new(
+        RealHost,
+        first.context().clone(),
+        PresetSnapshot::builder(PresetSourceKind::Embedded).build(),
+    );
+    let mut batch = request(LifecycleOperation::Upgrade);
+    batch.target = None;
+    batch.prune_stale = true;
+    let selected = |id: &str| {
+        empty
+            .installed_app_upgrade(&batch, [id.to_owned()])
+            .unwrap()
+    };
+    let public = selected("demo");
+    let secret = selected("private");
+    // No provider is needed for the ordinary category, even with --prune-stale.
+    let observed = empty.with_secret_file_observer(provider.clone());
+    apply_upgrade(&observed, public).await;
+    assert!(!root.join("service/compose.yml").exists());
+    assert_eq!(provider.receipt().unwrap().as_slice(), private);
+    let target = root.join("service/secrets/password");
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    let runtime = observed.with_secret_file_provider(provider.clone());
+    apply_upgrade(&runtime, secret).await;
+    assert!(!target.exists());
+    assert!(runtime.secret_store().unwrap().entries.is_empty());
+    assert!(provider.journal().is_none());
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn removed_secret_declaration_requires_explicit_prune() {
+    use shine_core::lifecycle::LifecycleEffect::{ReceiptRemoved, ResourceRemoved};
+    let metadata = secret_metadata(true);
+    let (ordinary, _) = metadata.split_once("[[secret_files]]").unwrap();
+    for (missing, expected) in [
+        (false, &[ResourceRemoved, ReceiptRemoved][..]),
+        (true, &[ReceiptRemoved]),
+    ] {
+        let (root, provider) = setup().await;
+        let original = runtime(&root, provider.clone(), "password", true);
+        install(&original, false).await.unwrap();
+        let path = root.join("service/secrets/password");
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
+        let changed = runtime_with_metadata(&root, provider.clone(), "password", ordinary);
+        let mut req = request(LifecycleOperation::Upgrade);
+        apply_upgrade(&changed, req.clone()).await;
+        assert_eq!(path.exists(), !missing);
+        assert_eq!(changed.secret_store().unwrap().entries.len(), 1);
+        req.prune_stale = true;
+        let report = apply_upgrade(&changed, req).await;
+        assert_eq!(single_secret_effects(&report), expected);
+        assert!(!path.exists());
+        assert!(changed.secret_store().unwrap().entries.is_empty());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -1796,11 +2100,7 @@ async fn interrupted_permission_repair_protects_rollback_and_restores_original()
     );
     assert_eq!(fs::read(&rollback).unwrap(), b"local-change");
     let plan = runtime.plan_app_operation_recovery().await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .recover_app_operation_approved(&approval)
-        .await
-        .unwrap();
+    approve_and_recover_app(&runtime, &plan).await;
     assert_eq!(fs::read(&target).unwrap(), b"local-change");
     assert_eq!(
         fs::metadata(&target).unwrap().permissions().mode() & 0o777,

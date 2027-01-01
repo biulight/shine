@@ -11,8 +11,8 @@ pub use uninstall::handle_self_uninstall;
 mod update;
 
 pub use binary::handle_self_install;
-pub(crate) use config_upgrade::finish_converged_upgrade;
 pub use config_upgrade::handle_config_upgrade;
+pub(crate) use config_upgrade::{finish_converged_upgrade, validate_upgrade_target};
 pub(crate) use receipt::{InstallLock, lock as lock_installation};
 pub use release::handle_self_upgrade;
 pub(crate) use release::upgrade_paths;

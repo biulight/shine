@@ -409,6 +409,45 @@ fn removal_authority_uses_typed_intent_instead_of_diagnostic_codes() {
     assert!(!app_removal_plan_authorizes(&plan, action, true));
 }
 
+#[tokio::test]
+async fn missing_copy_recreation_needs_distinct_receipts_and_explicit_app_intent() {
+    let rt = runtime();
+    let mut ir = action_ir(&rt, b"new");
+    let recreate = |previous_hash, previous_backup| RollbackSupportV1::RemoveRecreatedIfUnchanged {
+        previous_hash,
+        previous_backup,
+        previous_uses_env: false,
+    };
+    ir.actions[0].rollback = recreate(hash_content(b"new"), None);
+    assert!(ir.validate().is_err());
+    ir.actions[0].rollback = recreate(
+        hash_content(b"old"),
+        Some(rt.context().home_dir.join("other")),
+    );
+    assert!(ir.validate().is_err());
+    ir.actions[0].rollback = recreate(hash_content(b"old"), None);
+    ir.actions[0].target = "sys/demo".into();
+    assert!(ir.validate().is_err());
+    ir.actions[0].target = "app/demo".into();
+    ir.validate().unwrap();
+    save_matching_receipt(&rt, b"old").await;
+    let (mut plan, approval) = approved_update_plan(&rt, &ir);
+    let run = async |plan: &PlanV1, approval: &PlanApprovalV1| {
+        rt.execute_app_managed_file_creation_approved(plan, approval, ir.clone(), b"new")
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(run(&plan, &approval).await.contains("not described"));
+    plan.steps[0].kind = Some(PlanStepKindV1::AppFileRecreation);
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let path = rt.context().home_dir.join(".config/demo/config");
+    rt.host().put_file(&path, b"late edit".to_vec());
+    assert!(run(&plan, &approval).await.contains("absent destination"));
+    assert_eq!(rt.host().read(&path).await.unwrap(), b"late edit");
+    assert!(read_journal(&rt).await.unwrap_err().is_not_found());
+}
+
 async fn save_matching_receipt_with_backup(
     runtime: &CoreRuntime<InMemoryHost>,
     content: &[u8],
@@ -488,16 +527,20 @@ async fn remove_matching_receipt(runtime: &CoreRuntime<InMemoryHost>) {
 async fn managed_file_creation_stays_journaled_until_receipt_commit() {
     let inputs = crate::runtime::tests::ChangingInputs::default();
     let runtime = runtime().with_configuration_check(Box::new(inputs.clone()));
+    let host = runtime.host();
+    let state = &runtime.context().shine_dir;
+    let manifest = state.join("app-manifest.toml");
     let content = b"managed-content";
     let ir = action_ir(&runtime, content);
     let (plan, approval) = approved_install_plan(&runtime, &ir);
+    let action = ir.actions[0].clone();
     let execution = runtime
         .execute_app_managed_file_creation_approved(&plan, &approval, ir, content)
         .await
         .unwrap();
-    let journal_bytes = read_journal(&runtime).await.unwrap();
+    let evidence = read_journal(&runtime).await.unwrap();
     assert!(
-        !String::from_utf8(journal_bytes)
+        !std::str::from_utf8(&evidence)
             .unwrap()
             .contains("managed-content")
     );
@@ -506,30 +549,37 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("matching manifest receipt"));
-    assert!(read_journal(&runtime).await.is_ok());
-    let evidence = read_journal(&runtime).await.unwrap();
-    let mirror = runtime.context().shine_dir.join("overlay");
-    runtime
-        .host()
-        .symlink(&runtime.context().home_dir.join(".config/demo"), &mirror)
-        .await
-        .unwrap();
+    assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
+    let mirror = state.join("overlay");
+    let directory = runtime.context().home_dir.join(".config/demo");
+    host.symlink(&directory, &mirror).await.unwrap();
     assert!(
         runtime
             .persist_app_operation(&AppManifest::default(), &execution)
             .await
             .is_err()
     );
-    assert!(
-        runtime
-            .host()
-            .read(&runtime.context().shine_dir.join("app-manifest.toml"))
-            .await
-            .unwrap_err()
-            .is_not_found()
-    );
+    assert!(host.read(&manifest).await.unwrap_err().is_not_found());
     assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
-    runtime.host().remove_file(&mirror).await.unwrap();
+    host.remove_file(&mirror).await.unwrap();
+    let damaged = b"PRIVATE_CANARY = [bad]";
+    host.put_file(&manifest, damaged.to_vec());
+    for error in [
+        load_app_manifest_for_action(host, state, &action)
+            .await
+            .unwrap_err(),
+        runtime
+            .commit_app_managed_file_operation(&execution)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to parse app manifest (contents omitted)"
+        );
+    }
+    assert_eq!(host.read(&manifest).await.unwrap(), damaged);
+    assert_eq!(read_journal(&runtime).await.unwrap(), evidence);
     // Reacquiring the operation lock to finish the existing journal must still
     // succeed after the original inputs stop authorizing new actions.
     assert!(execution.privileged_operation.is_none());
@@ -541,14 +591,7 @@ async fn managed_file_creation_stays_journaled_until_receipt_commit() {
         .await
         .unwrap();
     assert!(read_journal(&runtime).await.unwrap_err().is_not_found());
-    assert_eq!(
-        runtime
-            .host()
-            .read(&runtime.context().home_dir.join(".config/demo/config"))
-            .await
-            .unwrap(),
-        content
-    );
+    assert_eq!(host.read(&directory.join("config")).await.unwrap(), content);
 }
 
 #[tokio::test]
@@ -834,6 +877,20 @@ async fn execute_backup_creation(
 async fn backup_creation_commits_only_after_receipt_owns_both_paths() {
     let runtime = runtime();
     let (destination, backup, ir) = seed_backup_creation(&runtime);
+
+    let (mut plan, _) = approved_install_plan(&runtime, &ir);
+    plan.operation = PlanOperationV1::Upgrade;
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    assert!(
+        runtime
+            .execute_app_managed_file_creation_approved(&plan, &approval, ir.clone(), MANAGED_BYTES)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime.host().read(&destination).await.unwrap(),
+        ORIGINAL_BYTES
+    );
 
     let execution = execute_backup_creation(&runtime, ir).await.unwrap();
     assert_eq!(execution.backup.as_ref(), Some(&backup));
@@ -1253,17 +1310,10 @@ async fn privileged_update_uses_locked_privileged_move_write_mode_and_cleanup() 
         .await
         .unwrap();
 
-    let operations = runtime.host().operations();
-    assert!(operations.contains(&HostOperation::MovePrivileged {
-        from: destination.clone(),
-        to: rollback.clone(),
-    }));
-    assert!(operations.contains(&HostOperation::WritePrivileged(destination.clone())));
-    assert!(operations.contains(&HostOperation::SetModePrivileged {
-        path: destination,
-        mode: 0o100600,
-    }));
-    assert!(operations.contains(&HostOperation::RemovePrivileged(rollback)));
+    runtime
+        .host()
+        .assert_privileged_update(destination, rollback)
+        .await;
 }
 
 #[tokio::test]

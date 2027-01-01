@@ -141,14 +141,12 @@ impl ManualGeneratorGuidance {
 }
 
 pub fn app_update_operation(file: &AppFileInspection) -> Option<InspectionOperationV1> {
-    if file.file.generator.as_ref().is_some_and(|g| !g.auto) {
-        return file.manual.as_ref()?.operation();
+    if let Some(guide) = &file.manual {
+        return guide.operation();
     }
-    let restore = file.status == FileStatus::Missing
-        && file.secret.is_none()
-        && file.file.generator.is_none()
-        && file.desired_content.is_some()
-        && !file.category_install_blocked;
+    let restore = file.static_restore_available()
+        && (!file.category_install_blocked
+            || file.assessment_diagnostic == Some("app_restore_requires_upgrade"));
     (file.status == FileStatus::UpdateAvail || restore).then_some(InspectionOperationV1::Upgrade)
 }
 
@@ -494,7 +492,15 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                     let effects = match manual {
                         _ if inspection.secret == Some(SecretFileState::Verify) => Vec::new(),
                         Some(guide) if guide.operation().is_none() => Vec::new(),
-                        Some(ManualGeneratorGuidance::ReceiptRelocation { .. }) => {
+                        _ if matches!(
+                            inspection.assessment_diagnostic,
+                            Some(
+                                "app_personal_keys_only"
+                                    | "app_personal_receipt_relocation"
+                                    | "app_matching_receipt_update"
+                            )
+                        ) =>
+                        {
                             vec![LifecycleEffect::ReceiptWritePreviewed]
                         }
                         _ => {
@@ -551,7 +557,8 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                         [],
                     ))
                 }
-                FileStatus::Missing => Some(LifecycleOutcomeV1::new(
+                FileStatus::Partial if app_update_operation(inspection).is_none() => None,
+                FileStatus::Missing | FileStatus::Partial => Some(LifecycleOutcomeV1::new(
                     target,
                     resource,
                     LifecycleStatus::Pending,
@@ -574,11 +581,19 @@ pub fn app_inspection_lifecycle(inspections: &[AppFileInspection]) -> LifecycleR
                         .with_diagnostic_code(
                             inspection
                                 .assessment_diagnostic
-                                .filter(|code| *code == "app_copy_destination_not_regular")
+                                .filter(|code| {
+                                    matches!(
+                                        *code,
+                                        "app_copy_destination_not_regular"
+                                            | "app_json_destination_not_regular"
+                                            | "app_recreation_privilege_changed"
+                                            | "app_strategy_privilege_changed"
+                                    )
+                                })
                                 .unwrap_or("app_destination_occupied"),
                         ),
                 ),
-                FileStatus::NotInstalled | FileStatus::Partial => None,
+                FileStatus::NotInstalled => None,
             };
             if let Some(mut outcome) = outcome {
                 if let Some(secret) = inspection.secret {

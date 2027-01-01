@@ -1038,18 +1038,9 @@ fn file_group_previews_escape_paths_without_changing_io_or_streams() {
 fn file_groups_verification_and_decryption_failures_preserve_plaintext() {
     let f = Fixture::new();
     let out = f
-        .command()
+        .seal_command()
         .env("PROBE_FAIL_DECRYPT", "1")
-        .args([
-            "env",
-            "secret",
-            "seal",
-            "--file-group",
-            "signing",
-            "--file-group",
-            "account",
-            "--remove-plaintext",
-        ])
+        .arg("--remove-plaintext")
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("must-not-leak-plaintext"));
@@ -1545,46 +1536,6 @@ fn file_groups_recheck_snapshots_and_reject_oversized_or_non_ciphertext_inputs()
 }
 
 #[test]
-fn file_groups_cli_rejects_conflicting_or_unscoped_flags() {
-    let f = Fixture::new();
-    for args in [
-        vec![
-            "env",
-            "secret",
-            "seal",
-            "source.toml",
-            "--file-group",
-            "signing",
-        ],
-        vec!["env", "secret", "seal", "--remove-plaintext"],
-        vec!["env", "secret", "seal", "--dry-run"],
-        vec![
-            "env",
-            "run",
-            "--file-group",
-            "signing",
-            "--no-workspace",
-            "--",
-            "true",
-        ],
-        vec![
-            "env",
-            "run",
-            "--file-group",
-            "signing",
-            "--secret-broker",
-            "--",
-            "true",
-        ],
-        vec!["env", "run", "--dry-run", "--", "true"],
-    ] {
-        assert!(!f.command().args(args).output().unwrap().status.success());
-    }
-    good(f.seal(&["--remove-plaintext", "--dry-run"]));
-    assert!(f.root.join(".signing/key").exists());
-}
-
-#[test]
 fn file_group_options_never_reach_ordinary_run_or_seal() {
     let f = Fixture::new();
     let log = f.root.join("invoked");
@@ -1592,53 +1543,42 @@ fn file_group_options_never_reach_ordinary_run_or_seal() {
     let contents = b"version=1\n[plain]\nUX='plain'\n";
     fs::write(&file, contents).unwrap();
     let permissions = file.metadata().unwrap().permissions();
-    let check = |args: &[&str]| {
-        let out = f
-            .command()
+    let invoke = |args: &str| {
+        f.command()
             .env("PROBE_BACKEND_LOG", &log)
-            .args(args)
+            .args(args.split_whitespace())
             .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
-        assert!(!log.exists());
+            .unwrap()
+    };
+    let check = |args: &str| {
+        let out = invoke(args);
+        assert_eq!(out.status.code(), Some(2), "{args}: {out:?}");
+        assert!(!log.exists(), "{args}");
     };
     for flags in [
+        "--file-group signing --no-workspace",
+        "--file-group signing --secret-broker",
+        "--dry-run",
         "--no-workspace --dry-run",
         "--dry-run --no-workspace --with UX",
         "--with UX --dry-run",
         "--secret-broker --dry-run",
         "--dry-run --secret-broker --no-workspace",
     ] {
-        let mut args = vec!["env", "run"];
-        args.extend(flags.split_whitespace());
-        args.extend(["--", "age", "--version"]);
-        check(&args);
+        check(&format!("env run {flags} -- age --version"));
     }
+    check("env secret seal plain.toml --file-group signing");
     for flags in ["--dry-run", "--mode test", "--remove-plaintext"] {
-        for tail in [format!("plain.toml {flags}"), format!("{flags} plain.toml")] {
-            let mut args = vec!["env", "secret", "seal"];
-            args.extend(tail.split_whitespace());
-            check(&args);
-        }
+        check(&format!("env secret seal {flags}"));
+        check(&format!("env secret seal plain.toml {flags}"));
+        check(&format!("env secret seal {flags} plain.toml"));
     }
     assert_eq!(fs::read(&file).unwrap(), contents);
     assert_eq!(file.metadata().unwrap().permissions(), permissions);
     assert!(!f.root.join(".shine-seal.lock").exists());
-    good(
-        f.command()
-            .env("PROBE_BACKEND_LOG", &log)
-            .args([
-                "env",
-                "run",
-                "--no-workspace",
-                "--",
-                "age",
-                "--version",
-                "--dry-run",
-            ])
-            .output()
-            .unwrap(),
-    );
+    good(f.seal(&["--remove-plaintext", "--dry-run"]));
+    assert!(f.root.join(".signing/key").exists());
+    good(invoke("env run --no-workspace -- age --version --dry-run"));
     assert!(log.exists());
 }
 
@@ -1676,18 +1616,9 @@ fn file_groups_roll_back_partial_materialization_and_keep_failed_child_status() 
 fn file_groups_recheck_targets_before_plaintext_deletion() {
     let f = Fixture::new();
     let output = f
-        .command()
+        .seal_command()
         .env("PROBE_MUTATE", ".signing/key")
-        .args([
-            "env",
-            "secret",
-            "seal",
-            "--file-group",
-            "signing",
-            "--file-group",
-            "account",
-            "--remove-plaintext",
-        ])
+        .arg("--remove-plaintext")
         .output()
         .unwrap();
     error(output, "file changed");
@@ -2081,6 +2012,11 @@ impl Fixture {
         .unwrap();
     }
 
+    #[track_caller]
+    fn probe_log(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join(name)).unwrap()
+    }
+
     fn policy_command(&self, args: &[&str]) -> Command {
         let home = self.root.join("home");
         fs::write(self.root.join("gpg-calls"), "").unwrap();
@@ -2181,10 +2117,7 @@ fn f09_cache_tracks_only_effective_ordered_recipients_and_backend() {
     .unwrap();
     f.cache_run();
     assert_eq!(fs::read_to_string(&recipients).unwrap(), "gpg owner\n");
-    assert_eq!(
-        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-        "decrypt\n"
-    );
+    assert_eq!(f.probe_log("gpg-calls"), "decrypt\n");
     for policy in [
         "gpg_recipients=['one','two']",
         "gpg_recipients=['two','one']",
@@ -2199,7 +2132,7 @@ fn f09_cache_tracks_only_effective_ordered_recipients_and_backend() {
         "gpg owner\ngpg one,two\ngpg two,one\nage age1owner\n"
     );
     assert_eq!(
-        fs::read_to_string(f.root.join("age-calls")).unwrap(),
+        f.probe_log("age-calls"),
         "decrypt\ndecrypt\ndecrypt\ndecrypt\nencrypt\nreadback\n"
     );
     #[cfg(unix)]
@@ -2226,18 +2159,12 @@ fn f09_cache_failed_decrypt_does_not_retry_sources_or_launch() {
             .env("PROBE_FAIL_DECRYPT", "1")
             .output()
             .unwrap();
-        assert_eq!(
-            fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-            "decrypt\n"
-        );
+        assert_eq!(f.probe_log("gpg-calls"), "decrypt\n");
         assert!(
             !out.status.success() && !child.exists() && out.stdout.is_empty(),
             "{out:?}"
         );
-        assert_eq!(
-            fs::read_to_string(f.root.join("age-calls")).unwrap(),
-            "decrypt\n"
-        );
+        assert_eq!(f.probe_log("age-calls"), "decrypt\n");
         let diagnostic = String::from_utf8(out.stderr).unwrap();
         assert!(
             diagnostic.contains("decrypting environment cache")
@@ -2252,10 +2179,7 @@ fn f09_cache_failed_decrypt_does_not_retry_sources_or_launch() {
         f.cache_run();
         assert_eq!(fs::read(saved).unwrap(), before);
         assert!(cache.is_file());
-        assert_eq!(
-            fs::read_to_string(f.root.join("age-calls")).unwrap(),
-            "decrypt\ndecrypt\n"
-        );
+        assert_eq!(f.probe_log("age-calls"), "decrypt\ndecrypt\n");
     }
 }
 
@@ -2335,10 +2259,7 @@ fn f09_cache_phone_failure_escapes_captured_error_and_path() {
         "{out:?}"
     );
     assert_eq!(fs::read(&cache).unwrap(), before);
-    assert_eq!(
-        fs::read_to_string(f.root.join("age-calls")).unwrap(),
-        "decrypt\nencrypt\nreadback\n"
-    );
+    assert_eq!(f.probe_log("age-calls"), "decrypt\nencrypt\nreadback\n");
     let diagnostic = String::from_utf8(out.stderr).unwrap();
     let path = cache
         .canonicalize()
@@ -2441,10 +2362,7 @@ fn f09_cache_hybrid_empty_gpg_output_preserves_old_cache() {
     let cache = f.cache_file("-hybrid-local-gpg");
     let before = fs::read(&cache).unwrap();
     f.cache_run();
-    assert_eq!(
-        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-        "decrypt\n"
-    );
+    assert_eq!(f.probe_log("gpg-calls"), "decrypt\n");
     let ws = f.root.join("custom.toml");
     fs::write(&ws, fs::read_to_string(&ws).unwrap() + "\n# miss\n").unwrap();
     let out = f
@@ -2457,7 +2375,7 @@ fn f09_cache_hybrid_empty_gpg_output_preserves_old_cache() {
         "{out:?}"
     );
     assert_eq!(
-        fs::read_to_string(f.root.join("recipients")).unwrap(),
+        f.probe_log("recipients"),
         format!("gpg {CACHE_GPG}!\n").repeat(2)
     );
     assert!(
@@ -2484,18 +2402,12 @@ fn f09_cache_rejects_relabelled_ciphertext_and_skips_removed_policy() {
     let out = f.cache_command().output().unwrap();
     assert!(out.stdout.is_empty());
     error(out, "integrity validation");
-    assert_eq!(
-        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-        "decrypt\n"
-    );
+    assert_eq!(f.probe_log("gpg-calls"), "decrypt\n");
     fs::write(&owner, "").unwrap();
     fs::write(f.root.join("state/config.toml"), "schema_version=3\n").unwrap();
     f.cache_run();
-    assert_eq!(fs::read_to_string(f.root.join("gpg-calls")).unwrap(), "");
-    assert_eq!(
-        fs::read_to_string(f.root.join("age-calls")).unwrap(),
-        "decrypt\ndecrypt\ndecrypt\n"
-    );
+    assert_eq!(f.probe_log("gpg-calls"), "");
+    assert_eq!(f.probe_log("age-calls"), "decrypt\ndecrypt\ndecrypt\n");
     assert_eq!(fs::read_to_string(cache).unwrap(), before);
 }
 
@@ -2526,7 +2438,7 @@ fn f09_cache_hybrid_age_requires_workspace_recipients() {
             assert!(!recipients.exists());
         }
         assert_eq!(
-            fs::read_to_string(f.root.join("age-calls")).unwrap(),
+            f.probe_log("age-calls"),
             if present {
                 "unwrap\nencrypt\nreadback\n"
             } else {
@@ -2554,10 +2466,7 @@ fn f09_cache_mirror_skips_encryption_for_both_formats() {
                 && String::from_utf8_lossy(&out.stderr).contains("read-only"),
             "{out:?}"
         );
-        assert_eq!(
-            fs::read_to_string(f.root.join("age-calls")).unwrap(),
-            "decrypt\n"
-        );
+        assert_eq!(f.probe_log("age-calls"), "decrypt\n");
         assert!(!f.root.join("recipients").exists());
         assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
     }
@@ -2657,7 +2566,7 @@ fn seal_policy_races(group: bool) {
             [0, 255, 10, 13, 128]
         );
         assert_eq!(
-            fs::read_to_string(f.root.join("recipients")).unwrap(),
+            f.probe_log("recipients"),
             if change == "user" {
                 "gpg user\n"
             } else {
@@ -2788,10 +2697,7 @@ fn f09_seal_rechecks_hybrid_preference_and_reports_partial_progress() {
         error(out, "1 completed");
         assert!(fs::read_to_string(first).unwrap().contains("[payload]"));
         assert_eq!(fs::read_to_string(last).unwrap(), original);
-        assert_eq!(
-            fs::read_to_string(f.root.join("age-calls")).unwrap(),
-            "unwrap\n"
-        );
+        assert_eq!(f.probe_log("age-calls"), "unwrap\n");
     }
 }
 
@@ -2950,10 +2856,7 @@ fn f09_file_group_removal_rechecks_policy_after_verification() {
         fs::read(f.root.join(".signing/key")).unwrap(),
         [0, 255, 10, 13, 128]
     );
-    assert_eq!(
-        fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-        "decrypt\n"
-    );
+    assert_eq!(f.probe_log("gpg-calls"), "decrypt\n");
 }
 
 #[test]
@@ -3027,10 +2930,7 @@ fn f09_workspace_writes_inherit_only_the_selected_project_or_user() {
                 let hit = f.cache_command().output().unwrap();
                 assert_eq!(hit.stdout, b"workspace\n", "{hit:?}");
                 good(hit);
-                let calls = (
-                    fs::read_to_string(&age).unwrap(),
-                    fs::read_to_string(f.root.join("gpg-calls")).unwrap(),
-                );
+                let calls = (fs::read_to_string(&age).unwrap(), f.probe_log("gpg-calls"));
                 let expected_calls = if expected.starts_with("age ") {
                     ("readback\n", "")
                 } else {
@@ -3040,7 +2940,7 @@ fn f09_workspace_writes_inherit_only_the_selected_project_or_user() {
             }
             good(output);
             assert_eq!(
-                fs::read_to_string(f.root.join("recipients")).unwrap(),
+                f.probe_log("recipients"),
                 format!("{expected}\n"),
                 "{args:?}"
             );
@@ -3071,10 +2971,7 @@ fn f09_workspace_ignores_unneeded_caller_but_requires_valid_owner() {
                 assert!(!f.root.join("called").exists());
             } else {
                 good(out);
-                assert_eq!(
-                    fs::read_to_string(f.root.join("recipients")).unwrap(),
-                    "gpg owner\n"
-                );
+                assert_eq!(f.probe_log("recipients"), "gpg owner\n");
             }
         }
     }
@@ -3106,10 +3003,7 @@ fn f09_standalone_seal_uses_source_parent_without_workspace_preferences() {
             .output()
             .unwrap(),
     );
-    assert_eq!(
-        fs::read_to_string(f.root.join("recipients")).unwrap(),
-        "gpg owner\n"
-    );
+    assert_eq!(f.probe_log("recipients"), "gpg owner\n");
 }
 
 #[test]
@@ -3130,10 +3024,7 @@ fn f14_workspace_without_with_keeps_gpg_independent_of_caller_identities() {
     );
     f.write_alias_payload(&data);
     f.cache_run();
-    assert_eq!(
-        fs::read_to_string(f.root.join("recipients")).unwrap(),
-        "gpg owner\n"
-    );
+    assert_eq!(f.probe_log("recipients"), "gpg owner\n");
 }
 
 #[test]
@@ -3312,10 +3203,7 @@ fn f09_file_group_with_uses_user_preference_and_caller_value() {
     good(out);
     // The GPG file decrypt must precede the explicit mapping's age unwrap.
     assert_eq!(fs::read_to_string(order).unwrap(), "decrypt\nunwrap\n");
-    assert_eq!(
-        fs::read_to_string(f.root.join("recipients")).unwrap(),
-        "gpg user\n"
-    );
+    assert_eq!(f.probe_log("recipients"), "gpg user\n");
 }
 
 #[test]

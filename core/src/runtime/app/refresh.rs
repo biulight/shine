@@ -14,7 +14,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             .first()
             .cloned()
             .with_context(|| format!("app preset category not found: {}", request.category))?;
-        let mut manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
+        let mut manifest = self.inspect_app_manifest().await?;
         let candidates = select_refresh_files(&category, request.file.as_deref())?;
         let selected = self.select_installed_refresh_files(
             &category,
@@ -41,11 +41,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
 
         let mut report =
             AppLifecycleReport::new(LifecycleOperation::Update, false, vec![category.clone()]);
-        let mut changed = BTreeSet::new();
+        let mut saved = manifest.clone();
+        let mut wrote_file = false;
         for selected in selected {
             let source = selected.file.source_rel.clone();
             let result = self
-                .refresh_app_file(&request, &selected, &mut manifest, observer)
+                .refresh_app_file(&request, &selected, &mut manifest, &mut saved, observer)
                 .await;
             let SelectedRefreshFile {
                 file,
@@ -54,10 +55,11 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             } = selected;
             let receipt_only = matches!(result, Ok(RefreshChange::ReceiptUpdated));
             let file_outcome = match result {
-                Ok(RefreshChange::Installed | RefreshChange::ReceiptUpdated) => {
-                    changed.insert(request.category.clone());
+                Ok(RefreshChange::Installed) => {
+                    wrote_file = true;
                     AppFileOutcome::Installed
                 }
+                Ok(RefreshChange::ReceiptUpdated) => AppFileOutcome::Installed,
                 Ok(RefreshChange::Unchanged) => AppFileOutcome::Unchanged,
                 Ok(RefreshChange::UserModified) => AppFileOutcome::UserModified,
                 Err(error) => AppFileOutcome::Failed(format!("{error:#}")),
@@ -72,6 +74,14 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                     ]
                 }
                 LifecycleStatus::Preserved => vec![LifecycleEffect::UserResourcePreserved],
+                LifecycleStatus::Failed
+                    if !entry.uses_env
+                        && saved
+                            .find_by_source(&entry.source)
+                            .is_some_and(|e| e.uses_env) =>
+                {
+                    vec![LifecycleEffect::ReceiptWritten]
+                }
                 _ => Vec::new(),
             };
             let mut outcome = LifecycleOutcomeV1::new(
@@ -92,18 +102,24 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                     transforms: file.transforms,
                     backup: entry.backup,
                     uninstall_strategy: None,
-                    restart_hint: file.restart_hint,
+                    restart_hint: if receipt_only {
+                        None
+                    } else {
+                        file.restart_hint
+                    },
                 }
                 .finish(file_outcome),
             );
         }
-        if !changed.is_empty() {
-            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
+        if manifest.entries != saved.entries {
+            manifest.save(&self.io(), &self.context.shine_dir).await?;
+        }
+        if wrote_file {
             let hooks = self
                 .run_app_hooks(
                     AppHookRequest {
                         categories: vec![category],
-                        changed,
+                        changed: BTreeSet::from([request.category]),
                         phase: AppHookPhase::PostUpgrade,
                         show_success: true,
                     },
@@ -120,6 +136,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         request: &AppRefreshRequest,
         selected: &SelectedRefreshFile,
         manifest: &mut AppManifest,
+        saved: &mut AppManifest,
         observer: &mut impl RuntimeObserver,
     ) -> Result<RefreshChange> {
         let SelectedRefreshFile {
@@ -159,16 +176,39 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         let content =
             crate::install::transforms::apply(&file.transforms, &bytes, &self.context.env)?;
         let desired_hash = desired_app_hash(file, &content)?;
-        let current_hash = self.installed_app_hash(entry).await?;
-        let strategy_changed = file.install_strategy != entry.install_strategy;
-        if !strategy_changed
-            && current_hash == Some(entry.content_hash)
-            && desired_hash == entry.content_hash
-        {
+        let current = self.installed_app_bytes(destination).await?;
+        let current_hash = match &current {
+            Some(bytes) => installed_strategy_hash(&entry.install_strategy, bytes)?,
+            None => None,
+        };
+        let same_value =
+            file.install_strategy == entry.install_strategy && desired_hash == entry.content_hash;
+        if same_value && current_hash == Some(entry.content_hash) {
+            if !entry.uses_env {
+                manifest.matching_entry_mut(entry)?.uses_env = true;
+                return Ok(RefreshChange::ReceiptUpdated);
+            }
             return Ok(RefreshChange::Unchanged);
         }
         if current_hash.is_some_and(|hash| hash != entry.content_hash) && !request.force {
             return Ok(RefreshChange::UserModified);
+        }
+        // Only the first same-value repair must publish provenance before
+        // writing. Never flush other pending refresh results with this marker.
+        let mark_first =
+            same_value && !entry.uses_env && entry.requires_admin == file.requires_admin;
+        if mark_first {
+            let mut fresh = self.inspect_app_manifest().await?;
+            if fresh.entries != saved.entries {
+                bail!("App installation records changed. Review the operation again.");
+            }
+            fresh.matching_entry_mut(entry)?.uses_env = true;
+            fresh.save(&self.io(), &self.context.shine_dir).await?;
+            *saved = fresh;
+            manifest.matching_entry_mut(entry)?.uses_env = true;
+            if self.installed_app_bytes(destination).await? != current {
+                bail!("App destination changed after Plan approval");
+            }
         }
         let outcome = self
             .install_app_content(
@@ -183,23 +223,21 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         let (hash, change) = match outcome {
             InstallOutcome::Installed { hash }
             | InstallOutcome::BackedUpAndInstalled { hash, .. } => (hash, RefreshChange::Installed),
-            InstallOutcome::AlreadyManaged
-                if strategy_changed || desired_hash != entry.content_hash =>
-            {
+            InstallOutcome::AlreadyManaged if !same_value => {
                 (desired_hash, RefreshChange::ReceiptUpdated)
             }
             InstallOutcome::AlreadyManaged => return Ok(RefreshChange::Unchanged),
             InstallOutcome::DryRun => unreachable!("refresh is never dry-run"),
         };
-        manifest.upsert(AppEntry {
-            source: entry.source.clone(),
-            destination: destination.clone(),
-            backup: entry.backup.clone(),
-            content_hash: hash,
-            install_strategy: file.install_strategy.clone(),
-            uses_env: true,
-            requires_admin: file.requires_admin,
-        });
+        if !mark_first {
+            manifest.upsert(AppEntry {
+                content_hash: hash,
+                install_strategy: file.install_strategy.clone(),
+                uses_env: true,
+                requires_admin: file.requires_admin,
+                ..entry.clone()
+            });
+        }
         Ok(change)
     }
 }

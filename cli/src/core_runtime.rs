@@ -290,8 +290,16 @@ async fn capture_source(
             roots,
         })
     };
+    let files = capture_files(presets_dir, external, overlay, missing);
+    capture_verified(sources, files).await
+}
+
+async fn capture_verified<F: Future<Output = Result<CodeSources>>>(
+    sources: impl Fn() -> F,
+    files: impl Future<Output = Result<PresetSnapshot>>,
+) -> Result<(PresetSnapshot, CodeSources)> {
     let before = sources().await?;
-    let snapshot = capture_files(presets_dir, external, overlay, missing).await?;
+    let snapshot = files.await?;
     anyhow::ensure!(
         before == sources().await?,
         "preset source changed while capturing presets"
@@ -652,6 +660,30 @@ fn proxy_env(
 mod tests {
     use super::*;
     use shine_core::runtime::{PlanningInputVersions, SysBootstrapPlanRequest};
+
+    #[tokio::test]
+    async fn capture_rejects_a_managed_source_switch_even_with_identical_files() {
+        use shine_core::plan::SnapshotDigestV1;
+
+        let managed = |id: &str| OverlaySource::Managed(SnapshotDigestV1::builder(id).finish());
+        for changed in [managed("second"), OverlaySource::Unverified] {
+            let overlay = std::cell::Cell::new(managed("first"));
+            let sources = || async {
+                Ok(CodeSources {
+                    overlay: overlay.get(),
+                    roots: Default::default(),
+                })
+            };
+            let files = async {
+                overlay.set(changed);
+                Ok(PresetSnapshot::builder(PresetSourceKind::External).build())
+            };
+            let result = capture_verified(sources, files).await;
+            assert!(
+                matches!(result, Err(e) if e.to_string() == "preset source changed while capturing presets")
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

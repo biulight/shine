@@ -272,6 +272,26 @@ impl<H: FileSystemHost> FileSystemHost for GuardedIo<'_, H> {
     file_mutation!(symlink(target: &'a Path, link: &'a Path) => [link]);
 }
 
+impl<H: FileSystemHost + PrivilegedFileSystemHost> GuardedIo<'_, H> {
+    pub(super) async fn create_app_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        requires_admin: bool,
+        unix_mode: Option<u32>,
+    ) -> anyhow::Result<()> {
+        self.check(&[path], Mutation::File(self.home)).await?;
+        match self.host.metadata(path).await {
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(error.into_anyhow("checking App destination")),
+            Ok(_) => anyhow::bail!("App recreation requires an absent destination"),
+        }
+        self.host
+            .create_app_file_in_state(self.state, path, bytes, requires_admin, unix_mode)
+            .await
+    }
+}
+
 impl<H: FileSystemHost + PrivilegedFileSystemHost> PrivilegedFileSystemHost for GuardedIo<'_, H> {
     fn acquire_privileged_operation<'a>(
         &'a self,
@@ -392,6 +412,17 @@ mod tests {
             assert!(result.is_err() && !path.exists(), "{name}");
         }
         assert_eq!(std::fs::read(&receipt).unwrap(), b"owned");
+        let file = root.join("app/missing");
+        let create =
+            |bytes| RealHost.create_app_file_in_state(&root, &file, bytes, false, Some(0o600));
+        create(b"first").await.unwrap();
+        assert!(create(b"late").await.is_err());
+        #[cfg(unix)]
+        assert_eq!(
+            RealHost.metadata(&file).await.unwrap().unix_mode.unwrap() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"first");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -423,6 +454,7 @@ mod tests {
             assert!(io.rename(&backup, &path).await.is_err());
             assert!(io.remove_file(&path).await.is_err());
             assert!(io.write_privileged(&path, b"bad").await.is_err());
+            assert!(io.create_app_file(&path, b"bad", true, None).await.is_err());
             assert_eq!(host.operations().len(), count);
         }
         assert_eq!(host.read(&backup).await.unwrap(), b"keep");
@@ -511,6 +543,11 @@ mod tests {
                 .success()
         );
         assert!(reviewed.write(b"bad", true, false).await.is_err());
+        assert!(
+            io.create_app_file(&destination, b"bad", false, None)
+                .await
+                .is_err()
+        );
         assert!(
             io.write_atomic(&alias.join("missing/new"), b"bad")
                 .await

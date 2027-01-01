@@ -322,6 +322,17 @@ pub trait PrivilegedFileSystemHost {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         self.write_privileged(path, bytes)
     }
+    /// Publish all bytes or none, never replacing an intervening directory entry.
+    fn create_app_file_in_state<'a>(
+        &'a self,
+        _state: &'a Path,
+        _path: &'a Path,
+        _bytes: &'a [u8],
+        _requires_admin: bool,
+        _unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("host does not support exclusive App publication") })
+    }
     fn set_mode_privileged<'a>(
         &'a self,
         path: &'a Path,
@@ -383,6 +394,14 @@ pub struct ProcessOutputChunk {
 }
 
 pub trait ProcessHost {
+    /// Execute a captured App script, distinct from an arbitrary command hook.
+    fn run_app_script<'a>(
+        &'a self,
+        request: ProcessRequest,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProcessOutput>> + Send + 'a>> {
+        self.run(request)
+    }
+
     /// Forward captured output through a bounded channel while retaining normal supervision.
     /// Hosts without streaming support deliver their captured output at completion.
     fn run_with_output<'a>(
@@ -538,6 +557,18 @@ pub struct NullObserver;
 impl RuntimeObserver for NullObserver {
     fn emit(&mut self, _event: RuntimeEvent) {}
 }
+
+/// An explicit refusal from [`RuntimeInteraction::authorize_admin`].
+#[derive(Debug)]
+pub struct AdminAuthorizationDenied;
+
+impl std::fmt::Display for AdminAuthorizationDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("administrator permission was not granted")
+    }
+}
+
+impl std::error::Error for AdminAuthorizationDenied {}
 
 pub trait RuntimeInteraction {
     fn confirm(&mut self, code: &'static str, default: bool) -> anyhow::Result<bool>;
@@ -968,11 +999,18 @@ impl FileSystemHost for RealHost {
 }
 
 impl ProcessHost for RealHost {
+    fn run_app_script<'a>(
+        &'a self,
+        request: ProcessRequest,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProcessOutput>> + Send + 'a>> {
+        self.run_process(request, None, true)
+    }
+
     fn run<'a>(
         &'a self,
         request: ProcessRequest,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProcessOutput>> + Send + 'a>> {
-        self.run_process(request, None)
+        self.run_process(request, None, false)
     }
 
     fn run_with_output<'a>(
@@ -980,7 +1018,7 @@ impl ProcessHost for RealHost {
         request: ProcessRequest,
         output: tokio::sync::mpsc::Sender<ProcessOutputChunk>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProcessOutput>> + Send + 'a>> {
-        self.run_process(request, Some(output))
+        self.run_process(request, Some(output), false)
     }
 }
 
@@ -1003,6 +1041,7 @@ impl RealHost {
         &'a self,
         request: ProcessRequest,
         output: Option<tokio::sync::mpsc::Sender<ProcessOutputChunk>>,
+        app_script: bool,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<ProcessOutput>> + Send + 'a>> {
         Box::pin(async move {
             anyhow::ensure!(
@@ -1057,10 +1096,9 @@ impl RealHost {
                     command.as_std_mut().process_group(0);
                 }
             }
-            command.kill_on_drop(true);
-            let mut child = command.spawn()?;
-            let mut scope =
-                super::process_scope::ProcessScope::new(bounded.then(|| child.id()).flatten());
+            let (mut child, mut scope) =
+                super::process_scope::ProcessScope::spawn(&mut command, bounded, app_script)
+                    .await?;
             if request.inherit_stdin
                 && request.stdin.is_empty()
                 && let Err(error) = scope.inherit_terminal()
@@ -1136,7 +1174,7 @@ impl RealHost {
             };
 
             if status.success() {
-                scope.finish();
+                scope.finish(bounded)?;
             } else {
                 // A signal or failed installer must not leave background work
                 // running after the foreground command has returned.
@@ -1246,7 +1284,7 @@ impl PrivilegedFileSystemHost for RealHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(privileged_write(None, path, bytes))
+        Box::pin(privileged_write(None, path, bytes, 0o644))
     }
 
     fn write_privileged_in_state<'a>(
@@ -1255,7 +1293,69 @@ impl PrivilegedFileSystemHost for RealHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(privileged_write(Some(state), path, bytes))
+        Box::pin(privileged_write(Some(state), path, bytes, 0o644))
+    }
+
+    fn create_app_file_in_state<'a>(
+        &'a self,
+        state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        requires_admin: bool,
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = crate::persist::OutputPath::external(state, path)?;
+            if !requires_admin || !Self::needs_unix_elevation() {
+                if unix_mode.is_some() {
+                    return crate::persist::publish_rendered(output, bytes, unix_mode, false).await;
+                }
+                return output.write(bytes.to_vec(), false, false).await;
+            }
+            // POSIX link(1) rejects even a directory or dangling symlink at
+            // the destination. Stage beside it so the link is on one volume.
+            let name = format!(".shine-write-{}", uuid::Uuid::new_v4());
+            let staged = output.sibling(name.as_ref())?;
+            privileged_write(
+                Some(state),
+                &staged.resolved,
+                bytes,
+                unix_mode.unwrap_or(0o644),
+            )
+            .await?;
+            let file = std::fs::File::open(&staged.resolved)?;
+            let linked = async {
+                file.sync_all()?;
+                staged.verify()?;
+                output.verify()?;
+                super::operation_lock::verify_held_file(
+                    &staged.resolved,
+                    &file,
+                    "App staging file",
+                )?;
+                let status = tokio::process::Command::new("sudo")
+                    .args(["-n", "link"])
+                    .arg(&staged.resolved)
+                    .arg(&output.resolved)
+                    .status()
+                    .await?;
+                anyhow::ensure!(status.success(), "failed to create privileged App file");
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            staged.verify()?;
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&staged.resolved)?.is_file()
+                    && same_file::Handle::from_file(file)?
+                        == same_file::Handle::from_path(&staged.resolved)?,
+                "App staging file changed"
+            );
+            privileged_remove(&staged.resolved).await?;
+            linked?;
+            std::fs::File::open(output.resolved.parent().expect("validated output parent"))?
+                .sync_all()?;
+            Ok(())
+        })
     }
 
     fn set_mode_privileged<'a>(
@@ -1368,7 +1468,7 @@ async fn change_split_dns(
     if remove {
         privileged_remove(&request.resource).await?;
     } else {
-        privileged_write(state, &request.resource, &request.content).await?;
+        privileged_write(state, &request.resource, &request.content, 0o644).await?;
     }
     if request.os_id == "ubuntu" {
         restart_systemd_resolved()
@@ -1613,7 +1713,12 @@ async fn elevated_powershell(state: Option<&Path>, script: &str) -> anyhow::Resu
     Ok(())
 }
 
-async fn privileged_write(state: Option<&Path>, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+async fn privileged_write(
+    state: Option<&Path>,
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> anyhow::Result<()> {
     let output = state
         .map(|root| crate::persist::OutputPath::external(root, path))
         .transpose()?;
@@ -1652,7 +1757,9 @@ async fn privileged_write(state: Option<&Path>, path: &Path, content: &[u8]) -> 
     temp.verify()?;
     verify()?;
     let install = tokio::process::Command::new("sudo")
-        .args(["-n", "install", "-m", "0644", "--"])
+        .args(["-n", "install", "-m"])
+        .arg(format!("{:04o}", mode & 0o7777))
+        .arg("--")
         .arg(&temp.path)
         .arg(path)
         .status()

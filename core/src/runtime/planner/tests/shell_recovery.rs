@@ -9,10 +9,53 @@ async fn shell_manifest(runtime: &CoreRuntime<InMemoryHost>) -> ShellManifest {
         .unwrap()
 }
 
+async fn has_demo_receipt(runtime: &CoreRuntime<InMemoryHost>) -> bool {
+    shell_manifest(runtime)
+        .await
+        .find("shell/demo/demo")
+        .is_some()
+}
+
 fn fail_next_shell_manifest_write(runtime: &CoreRuntime<InMemoryHost>) {
     runtime
         .host()
         .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
+}
+
+async fn approve_and_install_shell(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: ShellPlanRequest,
+    plan: &PlanV1,
+) {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .install_shells_approved(request, &approval)
+        .await
+        .unwrap();
+}
+
+async fn approve_and_upgrade_shell(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: ShellPlanRequest,
+    plan: &PlanV1,
+) {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .upgrade_shells_approved(request, &approval)
+        .await
+        .unwrap();
+}
+
+async fn approve_and_uninstall_shell(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: ShellPlanRequest,
+    plan: &PlanV1,
+) -> ShellUninstallReport {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .uninstall_shells_approved(request, &approval)
+        .await
+        .unwrap()
 }
 
 async fn install_with_failing_receipt(
@@ -62,13 +105,8 @@ async fn approve_and_recover_shell(
 
 async fn install_demo_with_receipt(runtime: &CoreRuntime<InMemoryHost>) -> ShellManifestEntry {
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(runtime, install, &plan).await;
     shell_manifest(runtime)
         .await
         .find("shell/demo/demo")
@@ -352,22 +390,13 @@ async fn mixed_shell_actions_keep_journal_order_and_recover_each_interrupted_pre
         assert!(shell_manifest(&runtime).await.entries.is_empty());
 
         let retry = runtime.plan_shells(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&retry).unwrap();
-        runtime
-            .install_shells_approved(request, &approval)
-            .await
-            .unwrap();
+        approve_and_install_shell(&runtime, request, &retry).await;
         assert_eq!(
             runtime.host().read(&rendered).await.unwrap(),
             b"#!/bin/sh\necho paired-payload\n"
         );
         assert!(runtime.host().metadata(&journal_path).await.is_err());
-        assert!(
-            shell_manifest(&runtime)
-                .await
-                .find("shell/demo/demo")
-                .is_some()
-        );
+        assert!(has_demo_receipt(&runtime).await);
     }
 }
 
@@ -466,11 +495,7 @@ async fn cache_replacement_recovers_partial_writes_with_mixed_previous_files() {
         );
         assert!(host.metadata(&paths[1]).await.is_err());
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .install_shells_approved(request, &approval)
-            .await
-            .unwrap();
+        approve_and_install_shell(&runtime, request, &plan).await;
         for file in files {
             assert_eq!(
                 crate::install::hash_content(&host.read(&file.destination).await.unwrap()),
@@ -512,10 +537,7 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
         let mut install = shell_install_request();
         install.target = Some("demo".into());
         let plan = runtime.plan_shells(install.clone()).await.unwrap();
-        runtime
-            .install_shells_approved(install, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_install_shell(&runtime, install, &plan).await;
         let host = runtime.host();
         let cache = runtime.context().presets_dir.join("shell/demo");
         let paths = [cache.join("one.sh"), cache.join("two.sh")];
@@ -627,11 +649,7 @@ async fn cache_removal_recovers_partial_rename_and_preserves_changed_files() {
         }
         assert_eq!(host.read(&manifest_path).await.unwrap(), manifest);
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .uninstall_shells_approved(request, &approval)
-            .await
-            .unwrap();
+        approve_and_uninstall_shell(&runtime, request, &plan).await;
         for file in files {
             assert!(host.metadata(&file.destination).await.is_err());
             assert!(host.metadata(&file.rollback).await.is_err());
@@ -692,12 +710,7 @@ async fn embedded_shell_cache_receipt_failure_removes_created_files_on_recovery(
     )
     .await;
     assert!(runtime.host().metadata(&source).await.is_err());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_none()
-    );
+    assert!(!has_demo_receipt(&runtime).await);
 }
 
 #[tokio::test]
@@ -834,12 +847,7 @@ async fn rendered_shell_receipt_failure_removes_created_output_on_recovery() {
     assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_rendered_file");
     approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&rendered).await.is_err());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_none()
-    );
+    assert!(!has_demo_receipt(&runtime).await);
 }
 
 #[tokio::test]
@@ -904,22 +912,12 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
     let config = runtime.context().shell_config_paths[0].clone();
     runtime.host().put_file(&config, b"before\n".to_vec());
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
     let original_manifest = shell_manifest(&runtime).await;
     let targeted = shell_uninstall_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(targeted.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .uninstall_shells_approved(targeted, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(targeted.clone()).await.unwrap();
+    approve_and_uninstall_shell(&runtime, targeted, &plan).await;
     let manifest_path = runtime.context().shine_dir.join("shell-manifest.toml");
     let empty_manifest = runtime.host().read(&manifest_path).await.unwrap();
     assert!(shell_manifest(&runtime).await.entries.is_empty());
@@ -1060,13 +1058,8 @@ async fn profile_only_removal_recovery_requires_empty_manifest_and_exact_identit
         runtime.host().read(&manifest_path).await.unwrap(),
         empty_manifest
     );
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(remove.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .uninstall_shells_approved(remove, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(remove.clone()).await.unwrap();
+    approve_and_uninstall_shell(&runtime, remove, &plan).await;
     assert!(runtime.host().read(&profile).await.is_err());
 }
 
@@ -1078,13 +1071,8 @@ async fn shell_uninstall_recovers_complete_staged_startup_file() {
         .host()
         .put_file(&path, b"alias personal=true\n".to_vec());
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
     let mut before = runtime.host().read(&path).await.unwrap();
     before.extend_from_slice(b"\n# personal tail\r\n");
     runtime
@@ -1149,13 +1137,8 @@ async fn interrupted_shell_profile_removal() -> (CoreRuntime<InMemoryHost>, Path
     let config = runtime.context().shell_config_paths[0].clone();
     runtime.host().put_file(&config, b"before\n".to_vec());
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
     assert!(
         String::from_utf8(runtime.host().read(&config).await.unwrap())
             .unwrap()
@@ -1198,7 +1181,7 @@ async fn check_save_during_shell_profile_restore(backup: bool) {
     let plan = rt.plan_shell_operation_recovery().await.unwrap();
     host.save_after_write(&config, edited, b"later save");
     let result = rt
-        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .recover_shell_operation_approved(&approval_for(&plan))
         .await;
     assert_eq!(host.read(edited).await.unwrap(), b"later save");
     assert_eq!(
@@ -1219,12 +1202,7 @@ async fn f18_shell_first_loader_rollback_restores_absence_only_for_exact_output(
         assert!(host.metadata(path).await.unwrap_err().is_not_found());
         let install = shell_install_request();
         let plan = rt.plan_shells(install.clone()).await.unwrap();
-        install_with_failing_receipt(
-            &rt,
-            install,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await;
+        install_with_failing_receipt(&rt, install, &approval_for(&plan)).await;
         let mut bytes = host.read(path).await.unwrap();
         assert!(bytes.starts_with(b"\n"));
         if edited {
@@ -1274,7 +1252,7 @@ async fn shell_profile_recovery_preserves_unrelated_post_interruption_edits() {
     let rollback = crate::action::managed_file_rollback_path(&config);
     runtime.host().fail_remove_after(&rollback, 0);
     let error = runtime
-        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .recover_shell_operation_approved(&approval_for(&recovery))
         .await
         .unwrap_err();
     assert!(
@@ -1342,13 +1320,7 @@ async fn stage43_same_receipt_repair_needs_positive_commit_evidence() {
         let runtime = external_demo_runtime(b"#!/bin/sh\n");
         let install = shell_install_request();
         let plan = runtime.plan_shells(install.clone()).await.unwrap();
-        runtime
-            .install_shells_approved(
-                install.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
-            .await
-            .unwrap();
+        approve_and_install_shell(&runtime, install.clone(), &plan).await;
         let manifest = shell_manifest(&runtime).await;
         let host = runtime.host();
         let launcher = runtime.context().bin_dir.join("demo");
@@ -1370,10 +1342,7 @@ async fn stage43_same_receipt_repair_needs_positive_commit_evidence() {
         }
         assert!(
             runtime
-                .upgrade_shells_approved(
-                    request,
-                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
-                )
+                .upgrade_shells_approved(request, &approval_for(&plan))
                 .await
                 .is_err()
         );
@@ -1455,13 +1424,7 @@ async fn stage43_interrupted_migration_restores_unrecorded_link_and_allows_retry
         let rollback = managed_file_rollback_path(&launcher);
         assert_eq!(host.read_link(&launcher).await.unwrap(), new);
         assert_eq!(host.read_link(&rollback).await.unwrap(), old);
-        assert_eq!(
-            shell_manifest(&runtime)
-                .await
-                .find("shell/demo/demo")
-                .is_some(),
-            fail_at_marker
-        );
+        assert_eq!(has_demo_receipt(&runtime).await, fail_at_marker);
         host.remove_file(&launcher).await.unwrap();
         host.put_file(&launcher, b"foreign".to_vec());
         assert!(
@@ -1478,20 +1441,12 @@ async fn stage43_interrupted_migration_restores_unrecorded_link_and_allows_retry
         assert_plan_diagnostic(&recovery, "shell_recovery_restore_previous_launcher");
         approve_and_recover_shell(&runtime, &recovery).await;
         assert_eq!(host.read_link(&launcher).await.unwrap(), old);
-        assert!(
-            shell_manifest(&runtime)
-                .await
-                .find("shell/demo/demo")
-                .is_none()
-        );
+        assert!(!has_demo_receipt(&runtime).await);
         for path in [&new, &rollback, &journal] {
             assert!(host.metadata(path).await.is_err());
         }
         let retry = runtime.plan_shells(request.clone()).await.unwrap();
-        runtime
-            .upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&retry).unwrap())
-            .await
-            .unwrap();
+        approve_and_upgrade_shell(&runtime, request, &retry).await;
         assert_eq!(host.read_link(&launcher).await.unwrap(), new);
         assert!(host.metadata(&rollback).await.is_err());
     }
@@ -1525,12 +1480,7 @@ async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launc
     );
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&journal).await.is_ok());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_some()
-    );
+    assert!(has_demo_receipt(&runtime).await);
 
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready());
@@ -1540,12 +1490,7 @@ async fn external_shell_snapshot_marker_failure_restores_receipts_tree_and_launc
     assert!(runtime.host().metadata(&destination).await.is_err());
     assert!(runtime.host().metadata(&launcher).await.is_err());
     assert!(runtime.host().metadata(&journal).await.is_err());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_none()
-    );
+    assert!(!has_demo_receipt(&runtime).await);
 }
 
 #[tokio::test]
@@ -1564,9 +1509,7 @@ async fn f18_shell_overlapping_removals_review_the_same_manifest() {
         ..shell_install_request()
     };
     let plan = rt.plan_shells(install.clone()).await.unwrap();
-    rt.install_shells_approved(install, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_install_shell(&rt, install, &plan).await;
     let before = shell_manifest(&rt).await;
     assert_eq!(before.entries.len(), 2);
     let remove = ShellPlanRequest {
@@ -1578,7 +1521,7 @@ async fn f18_shell_overlapping_removals_review_the_same_manifest() {
     // Prepared, two launchers, one rendered file and one shared snapshot.
     host.fail_write_after(&journal, 5);
     assert!(
-        rt.uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        rt.uninstall_shells_approved(remove, &approval_for(&plan))
             .await
             .is_err()
     );
@@ -1645,13 +1588,8 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
     let script = b"#!/bin/sh\necho external\n";
     let runtime = external_demo_runtime(script);
     let install = shell_install_request();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&runtime.plan_shells(install.clone()).await.unwrap())
-            .unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
 
     let request = shell_uninstall_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
@@ -1699,12 +1637,7 @@ async fn external_shell_snapshot_uninstall_receipt_failure_restores_tree_and_rec
         script
     );
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_some()
-    );
+    assert!(has_demo_receipt(&runtime).await);
 }
 
 #[cfg(unix)]
@@ -1782,7 +1715,7 @@ async fn f18_shell_snapshot_retry_omits_already_removed_stage_permission() {
     let first = rt.plan_shell_operation_recovery().await.unwrap();
     assert_file_permissions(&rt, &first, &[(FilesystemAccessV1::Remove, &stage)]);
     host.fail_rename_after(&rollback, &destination, 0);
-    rt.recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&first).unwrap())
+    rt.recover_shell_operation_approved(&approval_for(&first))
         .await
         .unwrap_err();
     assert!(host.metadata(&stage).await.unwrap_err().is_not_found());
@@ -1913,12 +1846,7 @@ pub(super) async fn interrupted_shell_install() -> CoreRuntime<InMemoryHost> {
     let runtime = runtime(shell_launcher_snapshot());
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
-    install_with_failing_receipt(
-        &runtime,
-        request,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    install_with_failing_receipt(&runtime, request, &approval_for(&plan)).await;
     runtime
 }
 
@@ -2090,12 +2018,7 @@ async fn f18_migration_observes_launcher_and_rollback_from_one_shell_journal() {
     let (runtime, launcher) = launcher_update_fixture().await;
     let install = shell_install_request();
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
-    install_with_failing_receipt(
-        &runtime,
-        install,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    install_with_failing_receipt(&runtime, install, &approval_for(&plan)).await;
     let journal = runtime
         .host()
         .read(&shell_journal_path(&runtime))
@@ -2117,19 +2040,14 @@ async fn f18_shell_save_between_recovery_moves_preserves_launcher() {
     let install = shell_install_request();
     let previous = launcher_state(&runtime, &launcher).await;
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
-    install_with_failing_receipt(
-        &runtime,
-        install,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    install_with_failing_receipt(&runtime, install, &approval_for(&plan)).await;
     let host = runtime.host();
     let journal = shell_journal_path(&runtime);
     let evidence = host.read(&journal).await.unwrap();
     let plan = runtime.plan_shell_operation_recovery().await.unwrap();
     host.save_after_remove(&launcher, &launcher, b"new save");
     runtime
-        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .recover_shell_operation_approved(&approval_for(&plan))
         .await
         .unwrap_err();
     assert_eq!(host.read(&launcher).await.unwrap(), b"new save");
@@ -2222,7 +2140,7 @@ async fn f18_shell_committed_launcher_requires_replacement_after_cleanup() {
     let journal = shell_journal_path(&rt);
     host.fail_remove_after(&journal, 0);
     assert!(
-        rt.install_shells_approved(install, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        rt.install_shells_approved(install, &approval_for(&plan))
             .await
             .is_err()
     );
@@ -2298,12 +2216,7 @@ async fn f18_shell_duplicate_receipts_block_only_affected_targets() {
     let root = &rt.context().shine_dir;
     let request = shell_uninstall_request();
     let plan = rt.plan_shells(request.clone()).await.unwrap();
-    uninstall_with_failing_receipt(
-        &rt,
-        request,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    uninstall_with_failing_receipt(&rt, request, &approval_for(&plan)).await;
     let mut manifest = shell_manifest(&rt).await;
     let mut duplicate = manifest.find("shell/demo/demo").unwrap().clone();
     duplicate.content_hash = duplicate.content_hash.wrapping_add(1);
@@ -2362,12 +2275,7 @@ async fn legacy_shell_launcher_manifest_failure_restores_without_creating_a_rece
     approve_and_recover_shell(&runtime, &recovery).await;
     assert!(runtime.host().metadata(&launcher).await.is_ok());
     assert!(runtime.host().metadata(&rollback).await.is_err());
-    assert!(
-        shell_manifest(&runtime)
-            .await
-            .find("shell/demo/demo")
-            .is_none()
-    );
+    assert!(!has_demo_receipt(&runtime).await);
 }
 
 #[tokio::test]
@@ -2551,11 +2459,7 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
     let mut install = shell_install_request();
     install.target = Some("demo".into());
     let plan = runtime.plan_shells(install.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .install_shells_approved(install, &approval)
-        .await
-        .unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
 
     let shine_dir = &runtime.context().shine_dir;
     let manifest_path = shine_dir.join("shell-manifest.toml");
@@ -2597,11 +2501,7 @@ async fn partial_shell_removal_recovery_retains_sibling_receipt_cache_and_profil
     assert_eq!(runtime.host().read(&profile).await.unwrap(), profile_before);
 
     let plan = runtime.plan_shells(remove.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let report = runtime
-        .uninstall_shells_approved(remove, &approval)
-        .await
-        .unwrap();
+    let report = approve_and_uninstall_shell(&runtime, remove, &plan).await;
     assert!(!report.links.removed.is_empty());
     let manifest = ShellManifest::load(runtime.host(), shine_dir)
         .await
@@ -2665,12 +2565,7 @@ async fn pending_shell_cache_reserves_both_paths_and_rechecks_recovery() {
     let runtime = runtime(shell_launcher_snapshot());
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
-    install_with_failing_receipt(
-        &runtime,
-        request,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    install_with_failing_receipt(&runtime, request, &approval_for(&plan)).await;
     let path = runtime.context().presets_dir.join("shell/demo/demo.sh");
     let rollback = crate::action::managed_file_rollback_path(&path);
     let foreign = runtime.foreign_claims_for_app().await.unwrap();
@@ -2752,12 +2647,7 @@ async fn rendered_recovery_rechecks_rollback_link_after_review() {
     let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\n"));
     let request = shell_install_request();
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
-    install_with_failing_receipt(
-        &runtime,
-        request,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    install_with_failing_receipt(&runtime, request, &approval_for(&plan)).await;
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();
     let dest = runtime
@@ -2868,11 +2758,7 @@ async fn current_shell_output_does_not_need_a_rollback_path() {
     let mut request = shell_install_request();
     request.operation = LifecycleOperation::Upgrade;
     let plan = runtime.plan_shells(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .upgrade_shells_approved(request.clone(), &approval)
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&runtime, request.clone(), &plan).await;
     runtime
         .host()
         .put_file(&entry.rendered_path, b"changed".to_vec());
@@ -2881,6 +2767,59 @@ async fn current_shell_output_does_not_need_a_rollback_path() {
         runtime.host().read(&entry.rendered_path).await.unwrap(),
         b"changed"
     );
+}
+
+#[tokio::test]
+async fn shell_commands_share_snapshot_inputs_but_not_authorization() {
+    use crate::trust::TrustGrantV1;
+    use std::sync::Arc;
+
+    let mut rt = changed_shell_tree("demo", false).await;
+    let category = rt.shell_categories(Some("demo")).unwrap().remove(0);
+    let [a, b] = category.files.as_slice() else {
+        panic!("expected two commands in demo");
+    };
+    let first = rt.desired_shell_manifest_entry(&category, a).unwrap();
+    let inventory = rt.shell_snapshot_inventory("demo").unwrap();
+    let second = rt.desired_shell_manifest_entry(&category, b).unwrap();
+    assert_eq!(first.snapshot_digest, Some(inventory.digest));
+    assert_eq!(second.snapshot_digest, first.snapshot_digest);
+    assert!(Arc::ptr_eq(
+        &inventory,
+        &rt.shell_snapshot_inventory("demo").unwrap()
+    ));
+
+    let requirement = |runtime: &CoreRuntime<InMemoryHost>| {
+        runtime
+            .shell_external_code_requirements(&category, a)
+            .unwrap()
+            .remove(0)
+    };
+    let original = requirement(&rt);
+    rt.context_mut_for_test().trust_grants =
+        vec![TrustGrantV1::for_development_requirement(&original).unwrap()];
+    assert!(rt.shell_command_trusted(&category, a).unwrap());
+    assert!(!rt.shell_command_trusted(&category, b).unwrap());
+
+    let edited = rt
+        .presets()
+        .with_file_edits([("shell/demo/config.data", Some(&b"new"[..]))])
+        .unwrap();
+    let fresh = CoreRuntime::new(rt.host().clone(), rt.context().clone(), edited);
+    assert_ne!(original.code_digest, requirement(&fresh).code_digest);
+    assert!(fresh.shell_command_trusted(&category, a).unwrap());
+    assert_eq!(fresh.presets().shell_digest_builds(), 1);
+    assert_ne!(
+        inventory.digest,
+        fresh.shell_snapshot_digest("demo").unwrap()
+    );
+
+    let moved = rt.context().home_dir.join("moved");
+    rt.context_mut_for_test().development_roots =
+        Some([(PresetSourceKind::External, moved)].into());
+    assert_eq!(original.code_digest, requirement(&rt).code_digest);
+    assert!(!rt.shell_command_trusted(&category, a).unwrap());
+    assert_eq!(rt.presets().shell_digest_builds(), 1);
 }
 
 #[tokio::test]
@@ -2979,10 +2918,7 @@ async fn historical_shell_snapshot_needs_inventory_proof_before_whole_tree_actio
         let request = shell_uninstall_request();
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         assert_plan_diagnostic(&plan, "shell_snapshot_unverified");
-        runtime
-            .uninstall_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_uninstall_shell(&runtime, request, &plan).await;
         assert_eq!(runtime.host().read(&path).await.unwrap(), before);
         assert!(shell_manifest(&runtime).await.entries.is_empty());
     }
@@ -3107,10 +3043,7 @@ async fn f15_snapshot_inventory_cannot_override_a_conflicting_command_receipt() 
         let request = shell_uninstall_request();
         let plan = runtime.plan_shells(request.clone()).await.unwrap();
         assert_plan_diagnostic(&plan, "shell_snapshot_unverified");
-        runtime
-            .uninstall_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_uninstall_shell(&runtime, request, &plan).await;
         assert_eq!(
             runtime.host().read(&entry.source_path).await.unwrap(),
             b"#!/bin/sh\n"
@@ -3151,10 +3084,7 @@ async fn stage3_snapshot_helper_update_retains_proof_after_the_selected_command_
             ..shell_install_request()
         };
         let plan = original.plan_shells(request.clone()).await.unwrap();
-        original
-            .install_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_install_shell(&original, request, &plan).await;
         let initial = shell_manifest(&original).await;
         let mut updated = CoreRuntime::new(
             original.host().clone(),
@@ -3187,10 +3117,7 @@ async fn stage3_snapshot_helper_update_retains_proof_after_the_selected_command_
             .fail_write_after(&journal, 2 + usize::from(render_change));
         assert!(
             updated
-                .upgrade_shells_approved(
-                    request.clone(),
-                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
-                )
+                .upgrade_shells_approved(request.clone(), &approval_for(&plan))
                 .await
                 .is_err()
         );
@@ -3218,19 +3145,13 @@ async fn stage3_snapshot_helper_update_retains_proof_after_the_selected_command_
             b"first"
         );
         let plan = updated.plan_shells(request.clone()).await.unwrap();
-        updated
-            .upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_upgrade_shell(&updated, request, &plan).await;
         let request = ShellPlanRequest {
             target: Some("demo/a".into()),
             ..shell_uninstall_request()
         };
         let plan = updated.plan_shells(request.clone()).await.unwrap();
-        updated
-            .uninstall_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_uninstall_shell(&updated, request, &plan).await;
         let remaining = shell_manifest(&updated).await;
         let mut expected = initial.find("shell/demo/b").unwrap().clone();
         expected.snapshot_digest = Some(updated.shell_snapshot_digest("demo").unwrap());
@@ -3238,10 +3159,7 @@ async fn stage3_snapshot_helper_update_retains_proof_after_the_selected_command_
         let plan = updated.plan_shells(request.clone()).await.unwrap();
         assert!(plan.is_ready(), "{plan:?}");
         assert_eq!(remaining.find("shell/demo/b"), Some(&expected));
-        updated
-            .upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_upgrade_shell(&updated, request, &plan).await;
     }
 }
 
@@ -3287,10 +3205,7 @@ async fn changed_shell_tree(target: &str, change_b: bool) -> CoreRuntime<InMemor
         ..shell_install_request()
     };
     let plan = original.plan_shells(request.clone()).await.unwrap();
-    original
-        .install_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_install_shell(&original, request, &plan).await;
     let updated = CoreRuntime::new(
         original.host().clone(),
         original.context().clone(),
@@ -3391,9 +3306,7 @@ async fn stage36_changed_sibling_source_requires_category_review() {
     let category = request("demo");
     let plan = rt.plan_shells(category.clone()).await.unwrap();
     assert!(plan.is_ready(), "{:?}", plan.steps);
-    rt.upgrade_shells_approved(category, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&rt, category, &plan).await;
     let after = shell_manifest(&rt).await;
     let b = after.find("shell/demo/b").unwrap();
     assert_eq!(b.content_hash, crate::install::hash_content(b"changed"));
@@ -3406,14 +3319,10 @@ async fn stage36_changed_sibling_source_requires_category_review() {
         ..shell_uninstall_request()
     };
     let plan = rt.plan_shells(remove.clone()).await.unwrap();
-    rt.uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, remove, &plan).await;
     let upgrade = request("demo/b");
     let plan = rt.plan_shells(upgrade.clone()).await.unwrap();
-    rt.upgrade_shells_approved(upgrade, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&rt, upgrade, &plan).await;
 }
 
 #[tokio::test]
@@ -3553,7 +3462,7 @@ async fn stage36_rendered_publication_is_private_and_recoverable() {
             let plan = rt.plan_shells(req.clone()).await.unwrap();
             assert!(plan.is_ready(), "{:?}", plan.steps);
             let error = rt
-                .install_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+                .install_shells_approved(req, &approval_for(&plan))
                 .await
                 .err()
                 .expect("injected interruption");
@@ -3571,11 +3480,9 @@ async fn stage36_rendered_publication_is_private_and_recoverable() {
                 "{message}, visible={mode:o}, {:?}",
                 recovery.steps
             );
-            rt.recover_shell_operation_approved(
-                &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap(),
-            )
-            .await
-            .unwrap();
+            rt.recover_shell_operation_approved(&approval_for(&recovery))
+                .await
+                .unwrap();
             if replace {
                 assert_eq!(fs::read(&rendered).unwrap(), b"previous");
                 assert_eq!(
@@ -3668,12 +3575,7 @@ async fn stage37_shared_helper_requires_each_selected_consumer() {
             "{:?}",
             plan.filesystem_review
         );
-        rt.upgrade_shells_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+        approve_and_upgrade_shell(&rt, request.clone(), &plan).await;
         rt.context_mut_for_test().trust_grants.clear();
         let converged = rt.plan_shells(request).await.unwrap();
         assert!(converged.is_converged_upgrade(), "{converged:?}");
@@ -3787,20 +3689,14 @@ async fn stage37_interrupted_category_upgrade_requires_receipt_review() {
     rt.context_mut_for_test().trust_grants.clear();
     assert!(!rt.plan_shells(request.clone()).await.unwrap().is_ready());
     trust_current_external_shell(&mut rt);
-    rt.upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&retry).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&rt, request, &retry).await;
     let remove = shared_request("demo/a", LifecycleOperation::Uninstall);
     let plan = rt.plan_shells(remove.clone()).await.unwrap();
-    rt.uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, remove, &plan).await;
     let b = shared_request("demo/b", LifecycleOperation::Upgrade);
     let plan = rt.plan_shells(b.clone()).await.unwrap();
     assert!(plan.is_converged_upgrade(), "{:?}", plan.steps);
-    rt.upgrade_shells_approved(b, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&rt, b, &plan).await;
 }
 
 #[tokio::test]
@@ -3847,10 +3743,7 @@ async fn stage37_development_grants_follow_the_same_source_but_approval_binds_by
         .shine_dir
         .join("installed/shell/demo/config.data");
     assert_eq!(fresh.host().read(&helper).await.unwrap(), [0]);
-    fresh
-        .upgrade_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&reviewed).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&fresh, req, &reviewed).await;
     assert_eq!(fresh.host().read(&helper).await.unwrap(), b"more edits");
 }
 
@@ -3938,9 +3831,7 @@ async fn stage38_legacy_consumer_survives_update_and_removal() {
     let request = shared_request("demo/a", LifecycleOperation::Upgrade);
     let plan = rt.plan_shells(request.clone()).await.unwrap();
     assert!(plan.is_ready(), "{:?}", plan.steps);
-    rt.upgrade_shells_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_upgrade_shell(&rt, request, &plan).await;
     assert_eq!(
         rt.host().read(&root.join("config.data")).await.unwrap(),
         [1]
@@ -3950,10 +3841,7 @@ async fn stage38_legacy_consumer_survives_update_and_removal() {
     let remove = shared_request("demo/a", LifecycleOperation::Uninstall);
     let plan = rt.plan_shells(remove.clone()).await.unwrap();
     assert_plan_diagnostic(&plan, "shell_snapshot_in_use");
-    let report = rt
-        .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    let report = approve_and_uninstall_shell(&rt, remove, &plan).await;
     assert!(report.lifecycle.outcomes.iter().all(|outcome| {
         !outcome
             .effects
@@ -4086,9 +3974,7 @@ async fn stage38_unrelated_names_do_not_claim_the_snapshot() {
     assert_eq!(plan.code_boundaries.len(), 1);
     let req = shared_request("demo/a", LifecycleOperation::Uninstall);
     let plan = rt.plan_shells(req.clone()).await.unwrap();
-    rt.uninstall_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, req, &plan).await;
     assert!(
         rt.host()
             .metadata(&rt.context().shine_dir.join("installed/shell/demo"))
@@ -4113,9 +3999,7 @@ async fn stage38_conflicting_windows_companion_protects_the_tree() {
     assert!(!plan.is_ready());
     let req = shared_request("demo/a", LifecycleOperation::Uninstall);
     let plan = rt.plan_shells(req.clone()).await.unwrap();
-    rt.uninstall_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, req, &plan).await;
     assert!(
         rt.host()
             .metadata(&rt.context().shine_dir.join("installed/shell/demo/b.sh"))
@@ -4146,9 +4030,7 @@ async fn stage38_relative_snapshot_link_and_external_link_are_distinct() {
     assert!(plan.is_ready());
     let req = shared_request("demo", LifecycleOperation::Uninstall);
     let plan = rt.plan_shells(req.clone()).await.unwrap();
-    rt.uninstall_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, req, &plan).await;
     assert_eq!(rt.host().read_link(&link).await.unwrap(), outside);
     assert!(
         rt.host()
@@ -4204,21 +4086,14 @@ async fn stage38_explicit_category_removal_releases_both_verified_consumers() {
     assert_plan_diagnostic(&plan, "shell_legacy_launcher_remove_transaction");
     let b = legacy_b(&rt).await;
     let initial = shell_manifest(&rt).await;
-    uninstall_with_failing_receipt(
-        &rt,
-        req.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await;
+    uninstall_with_failing_receipt(&rt, req.clone(), &approval_for(&plan)).await;
     let recovery = rt.plan_shell_operation_recovery().await.unwrap();
     assert!(recovery.is_ready(), "{:?}", recovery.steps);
     approve_and_recover_shell(&rt, &recovery).await;
     assert_eq!(legacy_b(&rt).await, b);
     assert_eq!(shell_manifest(&rt).await, initial);
     let plan = rt.plan_shells(req.clone()).await.unwrap();
-    rt.uninstall_shells_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_uninstall_shell(&rt, req, &plan).await;
     for part in b {
         assert!(rt.host().metadata(part.destination()).await.is_err());
     }

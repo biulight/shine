@@ -42,11 +42,16 @@ pub async fn install_bytes_with_host<H: FileSystemHost>(
     let hash = hash_content(content);
     if path_exists(host, destination).await? {
         if is_managed {
-            let existing = host.read(destination).await.unwrap_or_default();
+            let existing = host
+                .read(destination)
+                .await
+                .map_err(|e| host_context(e, "failed to read managed destination"))?;
             if !force && hash_content(&existing) == hash {
                 return Ok(InstallOutcome::AlreadyManaged);
             }
-            host.write(destination, content)
+            host.check_file_links(destination)
+                .map_err(|e| host_context(e, "checking managed file links"))?;
+            host.replace_profile_like(destination, content, destination)
                 .await
                 .map_err(|error| host_context(error, "failed to overwrite"))?;
             return Ok(InstallOutcome::Installed { hash });

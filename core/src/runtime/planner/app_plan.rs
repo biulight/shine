@@ -4,7 +4,125 @@ use super::*;
 use crate::runtime::app::cache::CacheClaims;
 use crate::runtime::file_claims::AppPathClaims;
 
+impl AppPlanRequest {
+    pub(in crate::runtime) fn selects_category(&self, name: &str) -> bool {
+        self.target.as_deref().is_none_or(|target| target == name)
+            && self
+                .input_versions
+                .app_upgrade
+                .as_ref()
+                .is_none_or(|scope| scope.categories.contains(name))
+    }
+
+    pub(super) fn selects_entry(&self, entry: &AppEntry) -> bool {
+        app_source_parts(&entry.source).map_or(
+            self.target.is_none() && self.input_versions.app_upgrade.is_none(),
+            |(name, _)| self.selects_category(name),
+        )
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    /// Classify once from the full observation. A filtered request still needs its own
+    /// fresh review and approval, and can never authorize an omitted owner.
+    pub async fn preview_app_upgrade(
+        &self,
+        request: &AppPlanRequest,
+    ) -> Result<(PlanV1, Option<AppPlanRequest>, Vec<String>)> {
+        anyhow::ensure!(
+            request.operation == LifecycleOperation::Upgrade,
+            "expected an App upgrade"
+        );
+        let PreparedAppPlan {
+            plan,
+            installed_categories,
+            deferred,
+            ..
+        } = self.review_app_plan(request.clone()).await?;
+        // Only selection may defer an unsupported admin transfer. The full Plan
+        // stays blocked and the remaining categories require a fresh Plan.
+        if !plan.requirements_satisfied()
+            || plan.steps.iter().any(|step| {
+                step.action == PlanActionV1::Blocked
+                    && step.diagnostic_codes != [app_file_plan::ADMIN_JSON_HANDOFF]
+            })
+            || !plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+        {
+            return Ok((plan, Some(request.clone()), Vec::new()));
+        }
+        if let Some(id) = &request.target {
+            return Ok((plan, None, vec![id.clone()]));
+        }
+        let deferred = deferred.filter(|ids| !ids.is_empty() && ids.is_subset(&installed_categories))
+            .context("Cannot determine installed App categories for --skip-admin. Check the App manifest.")?;
+        let selected = if installed_categories == deferred {
+            None
+        } else {
+            Some(self.installed_app_upgrade(
+                request,
+                installed_categories.difference(&deferred).cloned(),
+            )?)
+        };
+        Ok((plan, selected, deferred.into_iter().collect()))
+    }
+
+    /// Review the unprivileged part of an installed batch as one App upgrade.
+    pub fn installed_app_upgrade(
+        &self,
+        batch: &AppPlanRequest,
+        categories: impl IntoIterator<Item = String>,
+    ) -> Result<AppPlanRequest> {
+        let categories: BTreeSet<_> = categories.into_iter().collect();
+        anyhow::ensure!(
+            batch.operation == LifecycleOperation::Upgrade
+                && batch.target.is_none()
+                && batch.input_versions.app_upgrade.is_none()
+                && !categories.is_empty()
+                && categories
+                    .iter()
+                    .all(|c| crate::install::manifest::valid_receipt_segment(c)),
+            "expected installed categories in an untargeted App upgrade"
+        );
+        let mut request = batch.clone();
+        request.input_versions.app_upgrade = Some(AppUpgradeSelection {
+            categories,
+            preset: self.presets().lifecycle_digest_v1()?,
+            platform: self.context().platform,
+        });
+        Ok(request)
+    }
+
+    /// Resolve declarations from the same snapshot and scope used to review this request.
+    pub fn app_plan_categories(&self, request: &AppPlanRequest) -> Result<Vec<AppCategory>> {
+        if let Some(scope) = &request.input_versions.app_upgrade {
+            anyhow::ensure!(
+                request.operation == LifecycleOperation::Upgrade
+                    && request.target.is_none()
+                    && scope.preset == self.presets().lifecycle_digest_v1()?
+                    && scope.platform == self.context().platform,
+                "App source changed during upgrade selection. Review the upgrade again."
+            );
+            return scope
+                .categories
+                .iter()
+                .filter_map(|id| self.parse_app_category(id).transpose())
+                .collect();
+        }
+        if request.operation == LifecycleOperation::Uninstall {
+            return Ok(Vec::new());
+        }
+        let categories = self.app_categories(request.target.as_deref())?;
+        if let Some(id) = &request.target
+            && categories.is_empty()
+        {
+            bail!("app preset category not found: {id}");
+        }
+        Ok(categories)
+    }
+
     async fn app_file_conflict(
         &self,
         request: &AppPlanRequest,
@@ -73,7 +191,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .manifest
             .entries
             .iter()
-            .filter(|e| e.in_category(request.target.as_deref()))
+            .filter(|e| request.selects_entry(e))
         {
             let (category, resource) =
                 app_source_parts(&entry.source).unwrap_or(("unknown", "file"));
@@ -91,7 +209,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .secrets
             .entries
             .iter()
-            .filter(|e| request.target.as_ref().is_none_or(|t| t == &e.category))
+            .filter(|e| request.selects_category(&e.category))
         {
             if let Some(step) = conflict(
                 &entry.category,
@@ -185,9 +303,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub async fn plan_apps(&self, request: AppPlanRequest) -> Result<PlanV1> {
-        let initial = self.plan_apps_prepared(request.clone()).await?;
-        if self.prepare_code_analysis(&initial.code_analysis).await? {
-            self.plan_apps_prepared(request).await
+        Ok(self.review_app_plan(request).await?.plan)
+    }
+
+    async fn review_app_plan(&self, request: AppPlanRequest) -> Result<PreparedAppPlan> {
+        let initial = self.plan_apps_with_scope(request.clone()).await?;
+        if self
+            .prepare_code_analysis(&initial.plan.code_analysis)
+            .await?
+        {
+            self.plan_apps_with_scope(request).await
         } else {
             Ok(initial)
         }
@@ -232,18 +357,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<PreparedAppPlan> {
         validate_app_request(&request)?;
 
-        let mut categories = if request.operation == LifecycleOperation::Uninstall {
-            Vec::new()
-        } else {
-            let categories = self.app_categories(request.target.as_deref())?;
-            if request.target.is_some() && categories.is_empty() {
-                bail!(
-                    "app preset category not found: {}",
-                    request.target.as_deref().unwrap_or_default()
-                );
-            }
-            categories
-        };
+        let mut categories = self.app_plan_categories(&request)?;
         let mut state = StateCapture::new("app", request.operation)?;
         capture_request_mode(
             &mut state,
@@ -254,32 +368,25 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         )?;
         capture_context(&mut state, self.context())?;
         let interrupted_operation = self.capture_app_journals(&mut state).await?;
-        let (manifest, manifest_bytes) =
-            load_app_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, manifest_bytes) = self.planned_app_manifest().await?;
+        // Even a filtered batch shares the whole receipt file. Only explicit
+        // single-target requests ignore unrelated entries.
+        let entries: Vec<_> = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.in_category(request.target.as_deref()))
+            .collect();
         capture_manifest_selection(
             &mut state,
             "manifest:app",
             manifest_bytes.is_some(),
             manifest.schema_version,
-            &manifest
-                .entries
-                .iter()
-                .filter(|entry| {
-                    request.target.as_ref().is_none_or(|target| {
-                        app_source_parts(&entry.source)
-                            .is_some_and(|(category, _)| category == target)
-                    })
-                })
-                .collect::<Vec<_>>(),
+            &entries,
         )?;
         let mut permissions = PermissionAccumulator::default();
         let mut steps = Vec::new();
 
-        for entry in manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.in_category(request.target.as_deref()))
-        {
+        for entry in entries {
             let removal_conflict = (request.operation == LifecycleOperation::Uninstall)
                 .then(|| entry.removal_conflict())
                 .flatten();
@@ -301,9 +408,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 
         let secrets = self.observed_secret_store().await?;
         let mut installed_categories = manifest.installed_categories(&secrets);
-        if let Some(target) = &request.target {
-            installed_categories.retain(|name| name == target);
+        if let Some(scope) = &request.input_versions.app_upgrade {
+            anyhow::ensure!(
+                scope.categories.is_subset(&installed_categories)
+                    && manifest
+                        .entries
+                        .iter()
+                        .all(|entry| entry.inventory_category().is_some()),
+                "App installation records changed. Review the upgrade again."
+            );
+            state.bytes(
+                "app-upgrade-selection",
+                Some(&serde_json::to_vec(&scope.categories)?),
+            )?;
         }
+        installed_categories.retain(|name| request.selects_category(name));
         if request.operation == LifecycleOperation::Upgrade {
             categories.retain(|category| installed_categories.contains(&category.name));
         }
@@ -325,6 +444,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(PreparedAppPlan {
                 plan: finish_plan(self, request.operation, state, permissions, steps).await?,
                 installed_categories,
+                deferred: None,
+                reviewed_targets: Default::default(),
             });
         }
         let remaining_secrets = self
@@ -347,6 +468,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             return Ok(PreparedAppPlan {
                 plan: finish_plan(self, request.operation, state, permissions, steps).await?,
                 installed_categories,
+                deferred: None,
+                reviewed_targets: Default::default(),
             });
         }
 
@@ -420,7 +543,30 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 bail!("selected JSON setting is not available for adoption in this plan");
             }
         }
+        let deferred = (permissions.app_admin.is_empty()
+            || manifest
+                .entries
+                .iter()
+                .all(|entry| entry.inventory_category().is_some()))
+        .then(|| std::mem::take(&mut permissions.app_admin));
+        let reviewed_targets = if matches!(
+            request.operation,
+            LifecycleOperation::Install | LifecycleOperation::Upgrade
+        ) {
+            state
+                .seen
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix("resource:")
+                        .map(|source| (source.to_owned(), value.clone()))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Ok(PreparedAppPlan {
+            reviewed_targets,
+            deferred,
             plan: finish_plan(self, request.operation, state, permissions, steps).await?,
             installed_categories,
         })

@@ -1,18 +1,38 @@
 //! Cancellation and terminal ownership for an isolated process group.
 
+#[cfg(windows)]
+pub(super) mod windows;
+
 pub(super) struct ProcessScope {
+    #[cfg(unix)]
     group: Option<u32>,
     #[cfg(unix)]
     terminal: Option<TerminalForeground>,
+    #[cfg(windows)]
+    job: Option<windows::WindowsJob>,
 }
 
 impl ProcessScope {
-    pub(super) fn new(group: Option<u32>) -> Self {
-        Self {
-            group,
+    pub(super) async fn spawn(
+        command: &mut tokio::process::Command,
+        _bounded: bool,
+        _app_script: bool,
+    ) -> anyhow::Result<(tokio::process::Child, Self)> {
+        #[cfg(windows)]
+        if _app_script {
+            let (job, child) = windows::WindowsJob::spawn(command, 0, Some(32)).await?;
+            return Ok((child, Self { job: Some(job) }));
+        }
+        let child = command.kill_on_drop(true).spawn()?;
+        let scope = Self {
+            #[cfg(unix)]
+            group: if _bounded { child.id() } else { None },
             #[cfg(unix)]
             terminal: None,
-        }
+            #[cfg(windows)]
+            job: None,
+        };
+        Ok((child, scope))
     }
 
     pub(super) fn inherit_terminal(&mut self) -> std::io::Result<()> {
@@ -23,11 +43,23 @@ impl ProcessScope {
         Ok(())
     }
 
-    pub(super) fn finish(&mut self) {
-        self.group = None;
+    pub(super) fn finish(&mut self, _bounded: bool) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        self.group.take();
+        // Successful hooks/artifacts may launch background work. Generators
+        // only produce bytes and must always release their entire tree.
+        #[cfg(windows)]
+        if let Some(job) = self.job.take()
+            && !_bounded
+        {
+            job.set_limits(&Default::default())?;
+        }
+        Ok(())
     }
 
     pub(super) fn stop(&mut self) {
+        #[cfg(windows)]
+        self.job.take();
         #[cfg(unix)]
         if let Some(group) = self.group.take() {
             // Retain the group identity even after wait() reaps the direct child.

@@ -7,9 +7,11 @@ pub(super) async fn load_app_manifest_for_action(
     shine_dir: &Path,
     action: &crate::action::DeclarativeActionV1,
 ) -> Result<AppManifest> {
-    let (manifest, _) = load_app_manifest_receipts(host, shine_dir).await?;
+    let (manifest, _) = load_app_manifest_receipts(host, shine_dir)
+        .await
+        .map_err(crate::runtime::inspection::manifest_diagnostic("app"))?;
     let mut claims = crate::runtime::file_claims::AppPathClaims::recorded(&manifest);
-    let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
+    let paths = app_action_paths(action);
     crate::runtime::file_claims::ReservedPaths::new(host, shine_dir)
         .await?
         .exclude(host, &paths)
@@ -35,130 +37,171 @@ pub(super) async fn load_app_manifest_receipts(
     Ok((manifest, bytes))
 }
 
+pub(super) fn is_app_recreation(action: &crate::action::DeclarativeActionV1) -> bool {
+    matches!(
+        action.rollback,
+        RollbackSupportV1::RemoveRecreatedIfUnchanged { .. }
+    ) || (matches!(
+        action.rollback,
+        RollbackSupportV1::RestoreAppStrategy { .. }
+    ) && matches!(action.kind, ActionKindV1::CreateManagedFile { .. }))
+        || matches!(
+            action.kind,
+            ActionKindV1::MergeManagedJson {
+                original_hash: None,
+                previous_receipt_hash: Some(_),
+                ..
+            }
+        )
+}
+
+fn action_receipt<'a>(
+    manifest: &'a AppManifest,
+    action: &crate::action::DeclarativeActionV1,
+) -> Option<&'a crate::install::AppEntry> {
+    let entry = manifest.find_by_source(&action_source_identity(action))?;
+    if (is_app_recreation(action)
+        || matches!(
+            action.rollback,
+            RollbackSupportV1::RestoreAppStrategy { .. }
+        ))
+        && manifest.has_multiple_receipts(&entry.destination)
+    {
+        return None;
+    }
+    manifest.receipt_conflict(entry).is_none().then_some(entry)
+}
+
 pub(super) fn matching_app_receipt(
     manifest: &AppManifest,
     action: &crate::action::DeclarativeActionV1,
 ) -> bool {
-    manifest
-        .find_by_source(&action_source_identity(action))
-        .filter(|entry| manifest.receipt_conflict(entry).is_none())
-        .is_some_and(|entry| match &action.kind {
-            ActionKindV1::CreateManagedFile {
-                destination,
-                desired_hash,
-                requires_admin,
-            } => {
-                entry.destination == *destination
-                    && entry.content_hash == *desired_hash
-                    && entry.backup.is_none()
-                    && entry.install_strategy == AppInstallStrategy::Copy
-                    && entry.requires_admin == *requires_admin
-            }
-            ActionKindV1::CreateManagedFileWithBackup {
-                destination,
-                backup,
-                desired_hash,
-                requires_admin,
-                ..
-            } => {
-                entry.destination == *destination
-                    && entry.content_hash == *desired_hash
-                    && entry.backup.as_ref() == Some(backup)
-                    && entry.install_strategy == AppInstallStrategy::Copy
-                    && entry.requires_admin == *requires_admin
-            }
-            ActionKindV1::UpdateManagedFile {
-                destination,
-                previous_backup,
-                desired_hash,
-                requires_admin,
-                ..
-            } => {
-                entry.destination == *destination
-                    && entry.content_hash == *desired_hash
-                    && entry.backup == *previous_backup
-                    && entry.install_strategy == AppInstallStrategy::Copy
-                    && entry.requires_admin == *requires_admin
-            }
-            ActionKindV1::RelocateManagedFile {
-                desired_destination,
-                desired_hash,
-                desired_uses_env,
-                desired_requires_admin,
-                ..
-            } => {
-                entry.destination == *desired_destination
-                    && entry.content_hash == *desired_hash
-                    && entry.backup.is_none()
-                    && entry.install_strategy == AppInstallStrategy::Copy
-                    && entry.uses_env == *desired_uses_env
-                    && entry.requires_admin == *desired_requires_admin
-            }
-            ActionKindV1::RelocateManagedJson {
-                personal_keys,
-                desired_destination,
-                desired_managed_hash,
-                desired_managed_keys,
-                desired_uses_env,
-                ..
-            } => {
-                entry.destination == *desired_destination
-                    && entry.content_hash == *desired_managed_hash
-                    && entry.backup.is_none()
-                    && entry.install_strategy
-                        == AppInstallStrategy::JsonMerge {
-                            managed_keys: desired_managed_keys.clone(),
-                            personal_keys: personal_keys.clone(),
-                        }
-                    && entry.uses_env == *desired_uses_env
-                    && !entry.requires_admin
-            }
-            ActionKindV1::MergeManagedJson {
-                personal_keys,
-                destination,
-                desired_managed_hash,
-                managed_keys,
-                ..
-            } => {
-                entry.destination == *destination
-                    && entry.content_hash == *desired_managed_hash
-                    && entry.backup.is_none()
-                    && entry.install_strategy
-                        == AppInstallStrategy::JsonMerge {
-                            managed_keys: managed_keys.clone(),
-                            personal_keys: personal_keys.clone(),
-                        }
-                    && !entry.requires_admin
-            }
-            ActionKindV1::RemoveManagedFile { .. } => false,
-            ActionKindV1::RemoveManagedFileWithBackup { .. } => false,
-            ActionKindV1::ForceRemoveManagedFile { .. } => false,
-            ActionKindV1::RemoveManagedJson { .. } => false,
-            ActionKindV1::CreateShellLauncher { .. } => false,
-            ActionKindV1::UpdateShellLauncher { .. }
-            | ActionKindV1::MigrateLegacyShellLauncher { .. } => false,
-            ActionKindV1::RemoveShellLauncher { .. } => false,
-            ActionKindV1::RemoveLegacyShellLauncher { .. } => false,
-            ActionKindV1::ReplaceShellSnapshot { .. } => false,
-            ActionKindV1::ReplaceShellCache { .. } => false,
-            ActionKindV1::RemoveShellCache { .. } => false,
-            ActionKindV1::RemoveShellSnapshot { .. } => false,
-            ActionKindV1::ReconcileShellProfile { .. } => false,
-            ActionKindV1::ReconcileSysSplitDns { .. } => false,
-            ActionKindV1::ReconcileSysProfileBlocks { .. } => false,
-            ActionKindV1::ReplaceShellRenderedFile { .. } => false,
-            ActionKindV1::RemoveShellRenderedFile { .. } => false,
-            ActionKindV1::OpaqueExecution { .. } => false,
-        })
+    if let RollbackSupportV1::RestoreAppStrategy { desired, .. } = &action.rollback {
+        return action_receipt(manifest, action) == Some(desired.as_ref());
+    }
+    action_receipt(manifest, action).is_some_and(|entry| match &action.kind {
+        ActionKindV1::CreateManagedFile {
+            destination,
+            desired_hash,
+            requires_admin,
+        } => {
+            entry.destination == *destination
+                && entry.content_hash == *desired_hash
+                && match &action.rollback {
+                    RollbackSupportV1::RemoveRecreatedIfUnchanged {
+                        previous_backup, ..
+                    } => entry.backup == *previous_backup,
+                    _ => entry.backup.is_none(),
+                }
+                && entry.install_strategy == AppInstallStrategy::Copy
+                && entry.requires_admin == *requires_admin
+        }
+        ActionKindV1::CreateManagedFileWithBackup {
+            destination,
+            backup,
+            desired_hash,
+            requires_admin,
+            ..
+        } => {
+            entry.destination == *destination
+                && entry.content_hash == *desired_hash
+                && entry.backup.as_ref() == Some(backup)
+                && entry.install_strategy == AppInstallStrategy::Copy
+                && entry.requires_admin == *requires_admin
+        }
+        ActionKindV1::UpdateManagedFile {
+            destination,
+            previous_backup,
+            desired_hash,
+            requires_admin,
+            ..
+        } => {
+            entry.destination == *destination
+                && entry.content_hash == *desired_hash
+                && entry.backup == *previous_backup
+                && entry.install_strategy == AppInstallStrategy::Copy
+                && entry.requires_admin == *requires_admin
+        }
+        ActionKindV1::RelocateManagedFile {
+            desired_destination,
+            desired_hash,
+            desired_uses_env,
+            desired_requires_admin,
+            ..
+        } => {
+            entry.destination == *desired_destination
+                && entry.content_hash == *desired_hash
+                && entry.backup.is_none()
+                && entry.install_strategy == AppInstallStrategy::Copy
+                && entry.uses_env == *desired_uses_env
+                && entry.requires_admin == *desired_requires_admin
+        }
+        ActionKindV1::RelocateManagedJson {
+            personal_keys,
+            desired_destination,
+            desired_managed_hash,
+            desired_managed_keys,
+            desired_uses_env,
+            ..
+        } => {
+            entry.destination == *desired_destination
+                && entry.content_hash == *desired_managed_hash
+                && entry.backup.is_none()
+                && entry.install_strategy
+                    == AppInstallStrategy::JsonMerge {
+                        managed_keys: desired_managed_keys.clone(),
+                        personal_keys: personal_keys.clone(),
+                    }
+                && entry.uses_env == *desired_uses_env
+                && !entry.requires_admin
+        }
+        ActionKindV1::MergeManagedJson {
+            personal_keys,
+            destination,
+            desired_managed_hash,
+            managed_keys,
+            ..
+        } => {
+            entry.destination == *destination
+                && entry.content_hash == *desired_managed_hash
+                && entry.backup.is_none()
+                && entry.install_strategy
+                    == AppInstallStrategy::JsonMerge {
+                        managed_keys: managed_keys.clone(),
+                        personal_keys: personal_keys.clone(),
+                    }
+                && !entry.requires_admin
+        }
+        ActionKindV1::RemoveManagedFile { .. } => false,
+        ActionKindV1::RemoveManagedFileWithBackup { .. } => false,
+        ActionKindV1::ForceRemoveManagedFile { .. } => false,
+        ActionKindV1::RemoveManagedJson { .. } => false,
+        ActionKindV1::CreateShellLauncher { .. } => false,
+        ActionKindV1::UpdateShellLauncher { .. }
+        | ActionKindV1::MigrateLegacyShellLauncher { .. } => false,
+        ActionKindV1::RemoveShellLauncher { .. } => false,
+        ActionKindV1::RemoveLegacyShellLauncher { .. } => false,
+        ActionKindV1::ReplaceShellSnapshot { .. } => false,
+        ActionKindV1::ReplaceShellCache { .. } => false,
+        ActionKindV1::RemoveShellCache { .. } => false,
+        ActionKindV1::RemoveShellSnapshot { .. } => false,
+        ActionKindV1::ReconcileShellProfile { .. } => false,
+        ActionKindV1::ReconcileSysSplitDns { .. } => false,
+        ActionKindV1::ReconcileSysProfileBlocks { .. } => false,
+        ActionKindV1::ReplaceShellRenderedFile { .. } => false,
+        ActionKindV1::RemoveShellRenderedFile { .. } => false,
+        ActionKindV1::OpaqueExecution { .. } => false,
+    })
 }
 
 pub(super) fn matching_previous_app_receipt(
     manifest: &AppManifest,
     action: &crate::action::DeclarativeActionV1,
 ) -> bool {
-    let receipt = manifest
-        .find_by_source(&action_source_identity(action))
-        .filter(|entry| manifest.receipt_conflict(entry).is_none());
+    let receipt = action_receipt(manifest, action);
+    if let RollbackSupportV1::RestoreAppStrategy { previous, .. } = &action.rollback {
+        return receipt == Some(previous.as_ref());
+    }
 
     if let ActionKindV1::RelocateManagedFile {
         previous_destination,
@@ -247,19 +290,49 @@ pub(super) fn matching_previous_app_receipt(
     }
     let (destination, previous_backup, original_hash, uses_env, requires_admin) = match &action.kind
     {
+        ActionKindV1::CreateManagedFile {
+            destination,
+            requires_admin,
+            ..
+        } => {
+            let RollbackSupportV1::RemoveRecreatedIfUnchanged {
+                previous_hash,
+                previous_backup,
+                previous_uses_env,
+            } = &action.rollback
+            else {
+                return false;
+            };
+            (
+                destination,
+                previous_backup.as_ref(),
+                previous_hash,
+                Some(*previous_uses_env),
+                *requires_admin,
+            )
+        }
         ActionKindV1::UpdateManagedFile {
             destination,
             previous_backup,
             original_hash,
             requires_admin,
             ..
-        } => (
-            destination,
-            previous_backup.as_ref(),
-            original_hash,
-            None,
-            *requires_admin,
-        ),
+        } => {
+            let (hash, uses_env) = match &action.rollback {
+                RollbackSupportV1::RestoreEditedCopy {
+                    previous_hash,
+                    previous_uses_env,
+                } => (previous_hash, Some(*previous_uses_env)),
+                _ => (original_hash, None),
+            };
+            (
+                destination,
+                previous_backup.as_ref(),
+                hash,
+                uses_env,
+                *requires_admin,
+            )
+        }
         ActionKindV1::RemoveManagedFile {
             destination,
             original_hash,
@@ -301,11 +374,6 @@ pub(super) fn matching_previous_app_receipt(
             Some(*uses_env),
             *requires_admin,
         ),
-        ActionKindV1::MergeManagedJson { .. }
-        | ActionKindV1::RelocateManagedJson { .. }
-        | ActionKindV1::RemoveManagedJson { .. } => {
-            return false;
-        }
         _ => return false,
     };
     receipt.is_some_and(|entry| {
@@ -513,28 +581,14 @@ pub(super) fn conflicting_app_receipt(
     }
     if matches!(
         action.kind,
-        ActionKindV1::UpdateManagedFile { .. } | ActionKindV1::MergeManagedJson { .. }
-    ) {
-        if !matching_previous_app_receipt(manifest, action) {
-            if !matches!(
-                action.kind,
-                ActionKindV1::MergeManagedJson {
-                    previous_receipt_hash: None,
-                    ..
-                }
-            ) {
-                return true;
+        ActionKindV1::UpdateManagedFile { .. }
+            | ActionKindV1::MergeManagedJson {
+                previous_receipt_hash: Some(_),
+                ..
             }
-            let source = action_source_identity(action);
-            let destination = match &action.kind {
-                ActionKindV1::MergeManagedJson { destination, .. } => destination,
-                _ => unreachable!(),
-            };
-            if manifest.find_by_source(&source).is_some() || manifest.claims_path(destination) {
-                return true;
-            }
-        }
-        return false;
+    ) || is_app_recreation(action)
+    {
+        return !matching_previous_app_receipt(manifest, action);
     }
     let source = action_source_identity(action);
     if manifest.find_by_source(&source).is_some() {
@@ -608,11 +662,40 @@ pub(super) fn app_removal_plan_authorizes(
     })
 }
 
+impl crate::action::DeclarativeActionV1 {
+    // Generated source paths can include controls on Unix. Keep journal identities
+    // single-line, and distinguish their encoding from literal percent escapes.
+    pub(in crate::runtime) fn bind_generated_identity(&mut self, fingerprint: &str) -> String {
+        if self.resource.chars().any(char::is_control) {
+            self.resource =
+                url::form_urlencoded::byte_serialize(self.resource.as_bytes()).collect();
+            self.action_id = format!("encoded-app:{}/{}", self.target, self.resource);
+            return format!("app-generated:{fingerprint}:{}", self.action_id);
+        }
+        format!(
+            "app-generated:{fingerprint}:{}/{}",
+            self.target, self.resource
+        )
+    }
+
+    pub(super) fn app_resource(&self) -> std::borrow::Cow<'_, str> {
+        if self.action_id.starts_with("encoded-app:")
+            && let Some((source, _)) = url::form_urlencoded::parse(self.resource.as_bytes()).next()
+            && source.chars().any(char::is_control)
+            && url::form_urlencoded::byte_serialize(source.as_bytes()).collect::<String>()
+                == self.resource
+        {
+            return source;
+        }
+        self.resource.as_str().into()
+    }
+}
+
 pub(super) fn action_source_identity(action: &crate::action::DeclarativeActionV1) -> String {
     format!(
         "{}/{}",
         action.target.trim_end_matches('/'),
-        action.resource.trim_start_matches('/')
+        action.app_resource().trim_start_matches('/')
     )
 }
 
@@ -620,6 +703,32 @@ pub(super) fn action_source_identity(action: &crate::action::DeclarativeActionV1
 mod manifest_reader_tests {
     use super::*;
     use crate::runtime::{HostOperation, InMemoryHost};
+
+    #[test]
+    fn generated_journal_keeps_literal_and_encoded_resources_distinct() {
+        let source = "file\n+\t% 中文";
+        let mut action = crate::action::DeclarativeActionV1::create_managed_file(
+            "create",
+            "app/demo",
+            source,
+            std::env::temp_dir().join("config"),
+            1,
+            false,
+        );
+        let id = action.bind_generated_identity("plan");
+        ActionIrV1::new(id, vec![action.clone()])
+            .validate()
+            .unwrap();
+        assert_eq!(
+            action_source_identity(&action),
+            format!("app/demo/{source}")
+        );
+        action.action_id = "create".into();
+        assert_eq!(
+            action_source_identity(&action),
+            format!("app/demo/{}", action.resource)
+        );
+    }
 
     #[tokio::test]
     async fn app_receipt_reader_compatibility() {

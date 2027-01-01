@@ -357,7 +357,6 @@ pub async fn exec(
     legacy_target: Option<&Path>,
     command: &str,
     args: &[OsString],
-    warn: fn(&Config),
 ) -> Result<()> {
     let mut child = verified_launch(
         config,
@@ -365,11 +364,7 @@ pub async fn exec(
         command,
         cfg!(windows),
         Config::load_global_runtime_for_dry_run(),
-        async |config| {
-            config.apply_project(None).await?;
-            warn(config);
-            Ok(())
-        },
+        async |config| config.apply_project(None).await,
         |mut program| {
             program
                 .args(args)
@@ -2554,21 +2549,14 @@ mod tests {
                 "sh".into(),
                 output.clone().into_os_string(),
             ],
-            |_| {},
         )
         .await
         .unwrap_err();
         assert!(!output.exists());
         assert!(
-            exec(
-                &config,
-                Some(&dir.join("missing")),
-                "project-command",
-                &[],
-                |_| {}
-            )
-            .await
-            .is_err()
+            exec(&config, Some(&dir.join("missing")), "project-command", &[])
+                .await
+                .is_err()
         );
         drop(_guard);
         tokio::fs::remove_dir_all(dir).await.unwrap();

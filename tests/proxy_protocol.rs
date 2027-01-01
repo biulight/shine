@@ -13,6 +13,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "support/output.rs"]
+mod output;
+use output::{assert_failed_with, assert_stderr_contains};
+
 const CURRENT: &str = env!("CARGO_BIN_EXE_shine");
 const ID: &str = "7cd318e3-5b25-411b-a534-8184e580a5ce";
 
@@ -26,46 +30,18 @@ fn f17_proxy_migration_rebind_and_repair_require_the_reviewed_executable() {
     let cfg = state.join("config.toml");
     let record = state.join("proxy-manifest.toml");
     let read = || [&cfg, &record, &f.wrapper()].map(|p| fs::read(p).unwrap());
-    let proxy = |args: &[&str]| {
-        let mut c = f.command(Path::new(CURRENT), false);
-        c.arg("--config-dir")
-            .arg(&state)
-            .args(["env", "proxy"])
-            .args(args);
-        c
-    };
-    let install = [
-        "install",
-        "demo",
-        "--with",
-        "TOKEN=CHILD",
-        "--source",
-        "project",
-    ];
     let initial = read();
     for target in [
         None,
         Some(PathBuf::from("demo")),
         Some(f.0.join("tools/other")),
     ] {
-        let mut c = proxy(&install);
-        if let Some(path) = target {
-            c.arg("--expect-target").arg(path);
-        }
-        let out = c.output().unwrap();
-        assert!(
-            !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("--expect-target"),
-            "{out:?}"
-        );
+        let out = f.install_project(target);
+        assert_failed_with(&out, "--expect-target");
         assert_eq!(read(), initial);
     }
     let authorize = || {
-        let out = proxy(&install)
-            .arg("--expect-target")
-            .arg(f.0.join("tools/demo"))
-            .output()
-            .unwrap();
+        let out = f.install_project(Some(f.0.join("tools/demo")));
         assert!(out.status.success(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("project"));
     };
@@ -93,13 +69,13 @@ fn f17_proxy_migration_rebind_and_repair_require_the_reviewed_executable() {
     assert_eq!(old, same_file::Handle::from_path(f.wrapper()).unwrap());
     fs::write(&record, receipt).unwrap();
     let blocked = || {
-        let out = proxy(&["list"]).output().unwrap();
+        let out = f.current_proxy(&["list"]).output().unwrap();
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("blocked"),
             "{out:?}"
         );
         assert!(
-            !proxy(&["__launch", "--", "demo"])
+            !f.current_proxy(&["__launch", "--", "demo"])
                 .output()
                 .unwrap()
                 .status
@@ -107,11 +83,8 @@ fn f17_proxy_migration_rebind_and_repair_require_the_reviewed_executable() {
         );
         let before = [&cfg, &record].map(|p| fs::read(p).unwrap());
         for action in ["enable", "disable"] {
-            let out = proxy(&[action, "demo"]).output().unwrap();
-            assert!(
-                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("rebind"),
-                "{out:?}"
-            );
+            let out = f.current_proxy(&[action, "demo"]).output().unwrap();
+            assert_failed_with(&out, "rebind");
             assert_eq!([&cfg, &record].map(|p| fs::read(p).unwrap()), before);
         }
         assert!(!f.0.join("home/log").exists());
@@ -122,18 +95,14 @@ fn f17_proxy_migration_rebind_and_repair_require_the_reviewed_executable() {
     blocked();
     authorize();
     assert!(
-        proxy(&["enable", "demo"])
+        f.current_proxy(&["enable", "demo"])
             .output()
             .unwrap()
             .status
             .success()
     );
     let out = f.command(&f.wrapper(), false).output().unwrap();
-    assert!(
-        !out.status.success()
-            && String::from_utf8_lossy(&out.stderr).contains("requires all values in the project"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "requires all values in the project");
     assert!(!f.0.join("home/log").exists());
     fs::write(
         f.0.join("project/shine.config.toml"),
@@ -144,7 +113,7 @@ fn f17_proxy_migration_rebind_and_repair_require_the_reviewed_executable() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(f.log(), "demo business\n");
     assert!(
-        proxy(&["uninstall", "demo"])
+        f.current_proxy(&["uninstall", "demo"])
             .output()
             .unwrap()
             .status
@@ -240,6 +209,30 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
         cmd
     }
 
+    fn current_proxy(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(Path::new(CURRENT), false);
+        cmd.arg("--config-dir")
+            .arg(self.state())
+            .args(["env", "proxy"])
+            .args(args);
+        cmd
+    }
+
+    fn install_project(&self, target: Option<PathBuf>) -> std::process::Output {
+        let mut command = self.current_proxy(&[
+            "install",
+            "demo",
+            "--with",
+            "TOKEN=CHILD",
+            "--source",
+            "project",
+        ]);
+        if let Some(path) = target {
+            command.arg("--expect-target").arg(path);
+        }
+        command.output().unwrap()
+    }
+
     fn wrapper(&self) -> PathBuf {
         self.state().join("bin/demo")
     }
@@ -326,6 +319,13 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
         f
     }
 
+    fn migrate_project(&self, options: &[&str]) -> String {
+        let out = self.migrate(Path::new(CURRENT), true, options);
+        assert!(out.status.success(), "{out:?}");
+        assert!(self.log().is_empty());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     fn migrate(&self, binary: &Path, inside: bool, options: &[&str]) -> std::process::Output {
         if inside {
             // The local project stops discovery even when TMPDIR is inside another project.
@@ -351,8 +351,7 @@ if [ "$PROBE" = signal ]; then kill -TERM $$; fi"#,
 
 #[test]
 fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
-    let current = Path::new(CURRENT);
-    let f = Fixture::for_migration(current);
+    let f = Fixture::for_migration(Path::new(CURRENT));
     let project = f.0.join("project/shine.config.toml");
     let user = f.state().join("config.toml");
     let convert = "--convert-project-disables";
@@ -379,12 +378,9 @@ fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
         let snapshot = || inputs.each_ref().map(|p| fs::read(p).unwrap());
         let before = snapshot();
         let run = |options: &[&str]| {
-            let result = f.migrate(current, true, options);
-            assert!(result.status.success(), "{result:?}");
-            let message = String::from_utf8(result.stdout).unwrap();
+            let message = f.migrate_project(options);
             assert!(!message.contains("PRIVATE"));
             assert_eq!(snapshot(), before);
-            assert!(f.log().is_empty());
             message
         };
         for args in [&["--dry-run"][..], &[], &[convert, "--dry-run"]] {
@@ -420,8 +416,7 @@ fn f18_project_disables_require_explicit_conversion_and_complete_binding() {
 
 #[test]
 fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
-    let current = Path::new(CURRENT);
-    let f = Fixture::for_migration(current);
+    let f = Fixture::for_migration(Path::new(CURRENT));
     let project = f.0.join("project/shine.config.toml");
     for bound in [true, false] {
         f.image(bound, bound, "old-map");
@@ -432,9 +427,7 @@ fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
         ] {
             fs::write(&project, &text).unwrap();
             for options in [&["--dry-run"][..], &["--convert-project-disables"]] {
-                let out = f.migrate(current, true, options);
-                assert!(out.status.success(), "{out:?}");
-                let message = String::from_utf8(out.stdout).unwrap();
+                let message = f.migrate_project(options);
                 assert!(
                     message.contains(&format!("proxy demo: {issue}")),
                     "{message}"
@@ -442,7 +435,6 @@ fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
                 assert_eq!(message.contains("explicitly rebind"), !bound, "{message}");
                 assert!(!message.contains("OTHER=CHILD"));
                 assert_eq!(fs::read_to_string(&project).unwrap(), text);
-                assert!(f.log().is_empty());
             }
         }
     }
@@ -450,8 +442,7 @@ fn f18_project_conflicts_do_not_hide_user_rebinding_diagnostics() {
 
 #[test]
 fn f18_ambiguous_or_unrecognized_project_rules_remain_verbatim() {
-    let current = Path::new(CURRENT);
-    let f = Fixture::for_migration(current);
+    let f = Fixture::for_migration(Path::new(CURRENT));
     f.image(true, true, "old-off");
     let path = f.0.join("project/shine.config.toml");
     let disabled = "{command='demo',with=[],enabled=false}";
@@ -465,22 +456,18 @@ fn f18_ambiguous_or_unrecognized_project_rules_remain_verbatim() {
         format!("env_proxy=[{disabled}] # keep attached note\n"),
     ] {
         fs::write(&path, &old).unwrap();
-        let out = f.migrate(current, true, &["--convert-project-disables"]);
-        assert!(out.status.success(), "{out:?}");
-        let message = String::from_utf8(out.stdout).unwrap();
+        let message = f.migrate_project(&["--convert-project-disables"]);
         assert!(
             message.contains("proxy demo") && !message.contains("PRIVATE"),
             "{message}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), old);
-        assert!(f.log().is_empty());
     }
 }
 
 #[test]
 fn f18_incomplete_installation_preserves_project_disables() {
-    let current = Path::new(CURRENT);
-    let f = Fixture::for_migration(current);
+    let f = Fixture::for_migration(Path::new(CURRENT));
     let project = f.0.join("project/shine.config.toml");
     let manifest = f.state().join("proxy-manifest.toml");
     for case in ["pending", "missing wrapper", "missing target"] {
@@ -500,15 +487,12 @@ fn f18_incomplete_installation_preserves_project_disables() {
             &["--convert-project-disables", "--dry-run"][..],
             &["--convert-project-disables"],
         ] {
-            let out = f.migrate(current, true, options);
-            assert!(out.status.success(), "{out:?}");
-            let message = String::from_utf8(out.stdout).unwrap();
+            let message = f.migrate_project(options);
             assert!(
                 message.contains("proxy demo: legacy disable retained"),
                 "{message}"
             );
             assert_eq!(fs::read(&project).unwrap(), before);
-            assert!(f.log().is_empty());
         }
     }
 }
@@ -532,11 +516,7 @@ fn f18_old_cli_reads_restored_configuration_without_launching_proxies() {
             let out = f.migrate(&old, inside, &["--dry-run"]);
             assert_eq!(out.status.success(), compatible, "{out:?}");
             if !compatible {
-                assert!(
-                    String::from_utf8_lossy(&out.stderr)
-                        .contains("Failed to parse global config file"),
-                    "{out:?}"
-                );
+                assert_stderr_contains(&out, "Failed to parse global config file");
             }
             assert!(f.log().is_empty());
         }
@@ -568,18 +548,7 @@ fn f01_proxy_selects_an_executable_for_the_current_user_and_rechecks_access() {
     script(&first, "exit 42");
     let deny = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o645)).unwrap();
     deny(&first);
-    let install = || {
-        let mut cmd = f.command(Path::new(CURRENT), false);
-        cmd.arg("--config-dir").arg(f.state()).args([
-            "env",
-            "proxy",
-            "install",
-            "demo",
-            "--with",
-            "TOKEN=CHILD",
-        ]);
-        cmd
-    };
+    let install = || f.current_proxy(&["install", "demo", "--with", "TOKEN=CHILD"]);
     let unavailable = install().env("PATH", &shadow).output().unwrap();
     assert!(!unavailable.status.success(), "{unavailable:?}");
     for file in ["config.toml", "proxy-manifest.toml", "bin/demo"] {
@@ -625,14 +594,7 @@ fn f12_proxy_list_reports_unbound_legacy_launchers_even_when_disabled() {
     );
     fs::write(f.state().join("shine.env.toml"), "invalid=[").unwrap();
     let proxy = |args: &[&str]| {
-        let out = f
-            .command(Path::new(CURRENT), false)
-            .arg("--config-dir")
-            .arg(f.state())
-            .args(["env", "proxy"])
-            .args(args)
-            .output()
-            .unwrap();
+        let out = f.current_proxy(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -691,12 +653,7 @@ fn f03_proxy_legacy_refusal_never_invokes_a_bound_git_wrapper() {
     let user = fs::read_to_string(&config).unwrap();
     fs::write(&config, format!("presets_overlay_git='fixture'\n{user}")).unwrap();
     let install = f
-        .command(Path::new(CURRENT), false)
-        .arg("--config-dir")
-        .arg(&state)
-        .args([
-            "env",
-            "proxy",
+        .current_proxy(&[
             "install",
             "git",
             "--with",
@@ -726,10 +683,7 @@ fn f03_proxy_legacy_refusal_never_invokes_a_bound_git_wrapper() {
             .unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
         assert_eq!(f.log(), "", "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(expected),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, expected);
     };
     reject("no joint authorization");
     let manifest = state.join("proxy-manifest.toml");
@@ -739,10 +693,7 @@ fn f03_proxy_legacy_refusal_never_invokes_a_bound_git_wrapper() {
     // logging tool first so a stray Git lookup is still observable.
     let out = f.command(&f.wrapper(), false).output().unwrap();
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("missing proxy manifest"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "missing proxy manifest");
     assert_eq!(f.log(), "");
     fs::write(manifest, receipt).unwrap();
     fs::remove_file(tools.join("demo")).unwrap();
@@ -806,14 +757,7 @@ esac"#,
     user.push_str("[env]\nGPG_SECRET='YQ=='\nAGE_SECRET='age:YQ=='\n");
     fs::write(state.join("config.toml"), user).unwrap();
     let proxy = |args: &[&str]| {
-        let out = f
-            .command(Path::new(CURRENT), false)
-            .arg("--config-dir")
-            .arg(&state)
-            .args(["env", "proxy"])
-            .args(args)
-            .output()
-            .unwrap();
+        let out = f.current_proxy(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     };
     proxy(&["install", name, "--with", &format!("{source}=CHILD")]);
@@ -850,10 +794,7 @@ esac"#,
     let blocked = run(true, false).await;
     assert!(!blocked.status.success(), "{blocked:?}");
     assert_eq!(f.log().lines().collect::<Vec<_>>(), cycle, "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stderr).contains("recursive proxy"),
-        "{blocked:?}"
-    );
+    assert_stderr_contains(&blocked, "recursive proxy");
     let path = state.join("config.toml");
     let user = fs::read_to_string(&path).unwrap();
     if name == "age" || source == "GPG" {
@@ -980,23 +921,17 @@ fn matrix(binary: &Path, old: bool) {
             let label =
                 format!("old_cli={old} new_launcher={new_launcher} new_rule={new_rule} {case}");
             // 2.14.2 ignores the new project list, source field and manifest.
-            let expected = if old && !new_launcher && !new_rule {
-                match case {
-                    "user-off" | "old-off" | "disabled-mismatch" => "demo \n",
-                    "old-map" => "demo legacy\n",
-                    _ => "gpg\ndemo decrypted\n",
+            let expected = match (old, new_launcher, new_rule, case) {
+                (true, false, false, "user-off" | "old-off" | "disabled-mismatch") => "demo \n",
+                (true, false, false, "old-map") => "demo legacy\n",
+                (true, false, false, _) | (false, true, true, "outside") => "gpg\ndemo decrypted\n",
+                (false, true, true, "inside") => "demo project\n",
+                (false, launcher, rule, "user-off" | "project-off" | "old-off")
+                    if launcher == rule =>
+                {
+                    "demo \n"
                 }
-            } else if !old && new_launcher && new_rule && case == "outside" {
-                "gpg\ndemo decrypted\n"
-            } else if !old && new_launcher && new_rule && case == "inside" {
-                "demo project\n"
-            } else if !old
-                && new_launcher == new_rule
-                && matches!(case, "user-off" | "project-off" | "old-off")
-            {
-                "demo \n"
-            } else {
-                ""
+                _ => "",
             };
             let log = f.log();
             eprintln!("{label}: exit={:?} calls={log:?}", out.status.code());
@@ -1014,20 +949,15 @@ fn matrix(binary: &Path, old: bool) {
                     Some(if old && new_launcher { 2 } else { 1 }),
                     "{label}: {reason}"
                 );
-                if old && new_launcher {
-                    assert!(reason.contains("__launch"), "{label}: {reason}");
-                } else if old {
-                    assert!(
-                        reason.contains("Failed to parse global config file"),
-                        "{label}: {reason}"
-                    );
-                } else if new_launcher && new_rule && case == "strict" {
-                    assert!(
-                        reason.contains("requires all values in the project"),
-                        "{label}: {reason}"
-                    );
-                } else if case == "mixed" {
-                    assert!(reason.contains("rebind"), "{label}: {reason}");
+                let diagnostic = match (old, new_launcher, new_rule, case) {
+                    (true, true, ..) => Some("__launch"),
+                    (true, false, ..) => Some("Failed to parse global config file"),
+                    (false, true, true, "strict") => Some("requires all values in the project"),
+                    (false, _, _, "mixed") => Some("rebind"),
+                    _ => None,
+                };
+                if let Some(expected) = diagnostic {
+                    assert!(reason.contains(expected), "{label}: {reason}");
                 }
             } else {
                 assert_eq!(
@@ -1064,12 +994,7 @@ fn f10_proxy_launch_selects_one_scope_and_delivers_only_the_declared_aliases() {
     .unwrap();
     let install = |source| {
         let out = f
-            .command(Path::new(CURRENT), false)
-            .arg("--config-dir")
-            .arg(&state)
-            .args([
-                "env",
-                "proxy",
+            .current_proxy(&[
                 "install",
                 "demo",
                 "--with",
@@ -1186,24 +1111,7 @@ fn f12_proxy_downgrade_matrix() {
         f.state().join("config.toml"),
     ];
     let old = files.each_ref().map(|p| fs::read(p).unwrap());
-    let out = f
-        .command(Path::new(CURRENT), false)
-        .arg("--config-dir")
-        .arg(f.state())
-        .args([
-            "env",
-            "proxy",
-            "install",
-            "demo",
-            "--with",
-            "TOKEN=CHILD",
-            "--source",
-            "project",
-            "--expect-target",
-        ])
-        .arg(f.0.join("tools/demo"))
-        .output()
-        .unwrap();
+    let out = f.install_project(Some(f.0.join("tools/demo")));
     assert!(out.status.success(), "{out:?}");
     for i in 0..=2 {
         let out = f.command(&f.wrapper(), false).output().unwrap();
@@ -1282,39 +1190,17 @@ fn f12_proxy_new_entry_requires_explicit_runtime_separator_and_exact_launchers()
     f.image(true, true, "outside");
     let runtime = f.state();
     let root = runtime.to_str().unwrap();
-    for argv in [
-        vec!["env", "proxy", "__launch", "--", "demo"],
-        vec![
-            "--config-dir",
-            "../state ' %PATH%! 中文",
-            "env",
-            "proxy",
-            "__launch",
-            "--",
-            "demo",
-        ],
-        vec!["--config-dir", root, "env", "proxy", "__launch", "demo"],
-        vec![
-            "--config-dir",
-            root,
-            "env",
-            "proxy",
-            "__launch",
-            "--target",
-            "other",
-            "--",
-            "demo",
-        ],
-        vec![
-            "--config-dir",
-            root,
-            "env",
-            "proxy",
-            "__launch",
-            "--",
-            "other",
-        ],
+    let absolute = &["--config-dir", root][..];
+    let launch = &["env", "proxy", "__launch"];
+    let valid = &["--", "demo"][..];
+    for (config, tail) in [
+        (&[][..], valid),
+        (&["--config-dir", "../state ' %PATH%! 中文"], valid),
+        (absolute, &["demo"]),
+        (absolute, &["--target", "other", "--", "demo"]),
+        (absolute, &["--", "other"]),
     ] {
+        let argv = [config, launch, tail].concat();
         let out = f
             .command(Path::new(CURRENT), false)
             .env("SHINE_CONFIG_DIR", &runtime)
@@ -1341,34 +1227,42 @@ fn f12_proxy_new_entry_requires_explicit_runtime_separator_and_exact_launchers()
             fs::remove_file(f.wrapper()).unwrap();
         }
         let out = f
-            .command(Path::new(CURRENT), false)
-            .args([
-                "--config-dir",
-                root,
-                "env",
-                "proxy",
-                "__launch",
-                "--",
-                "demo",
-            ])
+            .current_proxy(&["__launch", "--", "demo"])
             .output()
             .unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("launcher set"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "launcher set");
     }
     assert_eq!(f.log(), "");
 }
 
 #[test]
 fn f12_proxy_bound_streams_and_literal_arguments() {
+    for schema in [2, 3] {
+        for retired in ["", "allow_app_hooks", "allow_sys_code"] {
+            check_bound_streams(schema, retired);
+        }
+    }
+}
+
+fn check_bound_streams(schema: u32, retired: &str) {
     let f = Fixture::new(Path::new(CURRENT));
     for (mode, log) in [
         ("user-off", "demo \ndemo \n"),
         ("outside", "gpg\ndemo decrypted\ngpg\ndemo decrypted\n"),
     ] {
-        f.image(true, true, mode);
+        f.image_at_schema(schema, true, true, mode);
+        if !retired.is_empty() {
+            let path = f.state().join("config.toml");
+            let original = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{retired}=true\n{original}")).unwrap();
+            let list = f.current_proxy(&["list"]).output().unwrap();
+            assert!(list.status.success(), "{list:?}");
+            assert_stderr_contains(&list, "retired and ignored");
+            assert_eq!(
+                String::from_utf8_lossy(&list.stderr).contains("Runtime config schema is behind"),
+                schema == 2
+            );
+        }
         let mut child = f
             .command(&f.wrapper(), false)
             .env("PROBE", "status")

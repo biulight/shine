@@ -54,7 +54,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 conflicting_app_receipt(&manifest, action)
                     || (restored_json && matching_app_receipt(&manifest, action))
             };
-            let paths = crate::runtime::file_claims::app_action_paths(&action.kind);
+            let paths = app_action_paths(action);
             if receipt_conflict
                 || private.overlaps(self.host(), &paths).await?
                 || claims.conflict(self.host(), &paths).await?.is_some()

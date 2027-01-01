@@ -54,11 +54,7 @@ fn run(f: &Fixture, binary: &Path, root: &Path, args: &[&str], code: i32) -> Str
         .args(args)
         .output()
         .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let text = super::combined_output(&output);
     assert_eq!(output.status.code(), Some(code), "{args:?}: {text}");
     assert_eq!(
         fs::read_to_string(f.0.join("shine.config.toml")).unwrap(),

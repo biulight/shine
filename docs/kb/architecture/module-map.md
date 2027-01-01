@@ -45,7 +45,7 @@ Update this file when modules move, split, merge, or take on a different respons
 | `tests/architecture.rs` | Workspace source checks across the CLI and Core crate boundaries |
 | `core/src/runtime/tests/harness.rs`, `core/tests/runtime_boundary.rs` | Captured-input and virtual-state harnesses exercise production Frontend App/Shell inspection and assert read-only Host operations |
 | `core/src/runtime/tests/refactoring_contracts.rs` | Cross-module App static/generator receipt preservation and Shell read-only interruption/recovery/retry contracts |
-| `core/src/runtime/process_scope.rs` | Isolated-process cancellation guard and scoped Unix foreground-terminal handoff |
+| `core/src/runtime/process_scope.rs`, `process_scope/windows.rs` | Unix process groups and terminal handoff, Windows suspended launch and Job cleanup for App scripts and CLI file groups |
 | `core/src/runtime/review_path.rs` | Shared root-aware path identity encoding for planners and App/Shell/Sys action executors |
 | `core/src/runtime/path_text.rs` | Preset snapshot key formatting, category-relative source path normalization, author-home path detection and Windows verbatim-prefix removal |
 | `core/src/runtime/planner.rs` | Pure Plan request types and shared observation/permission accumulators; domain methods live in `planner/` |

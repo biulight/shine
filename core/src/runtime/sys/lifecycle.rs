@@ -43,7 +43,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
         approval: Option<&crate::plan::PlanApprovalV1>,
         files: &ReviewedSysFiles,
     ) -> Result<SysManagedReport> {
-        let manifest = load_manifest_with_host(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         let selection = self
             .select_managed_sys(
                 request.operation,

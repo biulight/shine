@@ -736,7 +736,17 @@ impl SysRunManifest {
         host: &impl crate::runtime::FileSystemObservationHost,
         shine_dir: &Path,
     ) -> Result<Self> {
-        load_manifest_with_host(host, shine_dir).await
+        Ok(load_manifest_snapshot(host, shine_dir).await?.0)
+    }
+
+    /// Read receipts for a user-facing operation, omitting malformed TOML from diagnostics.
+    pub async fn inspect(
+        host: &impl crate::runtime::FileSystemObservationHost,
+        shine_dir: &Path,
+    ) -> Result<Self> {
+        Self::load(host, shine_dir)
+            .await
+            .map_err(super::inspection::manifest_diagnostic("sys"))
     }
 
     pub async fn save(&self, host: &impl FileSystemHost, shine_dir: &Path) -> Result<()> {
@@ -768,13 +778,6 @@ fn split_dns_action_state(receipt: &SplitDnsReceipt) -> Result<SysSplitDnsStateV
         resource: PathBuf::from(&receipt.resource),
         content_hash,
     })
-}
-
-pub(crate) async fn load_manifest_with_host(
-    host: &impl crate::runtime::FileSystemObservationHost,
-    shine_dir: &Path,
-) -> Result<SysRunManifest> {
-    Ok(load_manifest_snapshot(host, shine_dir).await?.0)
 }
 
 pub(super) async fn load_manifest_snapshot(

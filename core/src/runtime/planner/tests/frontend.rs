@@ -1,4 +1,5 @@
 //! Frontend regressions.
+use super::sys::managed_request;
 use super::*;
 use crate::frontend::CapabilityKindV1;
 
@@ -36,43 +37,72 @@ pub(super) async fn interrupted_app_install() -> CoreRuntime<InMemoryHost> {
     runtime
 }
 
+fn assert_manifest_error(domain: &str, error: anyhow::Error) {
+    assert_eq!(
+        format!("{error:#}"),
+        format!("failed to parse {domain} manifest (contents omitted)")
+    );
+    assert!(!format!("{error:?}").contains("PRIVATE_CANARY"), "{domain}");
+}
+
 #[tokio::test]
-async fn f18_recovery_manifest_errors_omit_source_lines() {
+async fn f18_recovery_and_upgrade_manifest_errors_omit_source_lines() {
     use crate::frontend::{FrontendService, ReviewRequest};
     let (sys, _) = super::sys::interrupted_split_dns_install().await;
-    for (runtime, request, manifest) in [
+    for (runtime, request, domain) in [
         (
             interrupted_app_install().await,
             ReviewRequest::AppRecovery,
-            "app-manifest.toml",
+            "app",
         ),
         (
             interrupted_app_install().await,
             ReviewRequest::AppRecovery,
-            "sys-manifest.toml",
+            "sys",
         ),
         (
             super::shell_recovery::interrupted_shell_install().await,
             ReviewRequest::ShellRecovery,
-            "shell-manifest.toml",
+            "shell",
         ),
-        (sys, ReviewRequest::SysRecovery, "sys-manifest.toml"),
+        (sys, ReviewRequest::SysRecovery, "sys"),
+        (
+            runtime(static_copy_app_snapshot(b"managed")),
+            ReviewRequest::Sys(managed_request(LifecycleOperation::Upgrade, "test", None)),
+            "sys",
+        ),
+        (
+            runtime(static_copy_app_snapshot(b"managed")),
+            ReviewRequest::App(app_request(LifecycleOperation::Upgrade, None)),
+            "app",
+        ),
+        (
+            runtime(shell_launcher_snapshot()),
+            ReviewRequest::Shell(ShellPlanRequest {
+                operation: LifecycleOperation::Upgrade,
+                target: None,
+                ..shell_install_request()
+            }),
+            "shell",
+        ),
     ] {
-        let path = runtime.context().shine_dir.join(manifest);
+        let path = runtime
+            .context()
+            .shine_dir
+            .join(format!("{domain}-manifest.toml"));
         let service = FrontendService::new(runtime);
         assert!(service.review(&request).await.unwrap().plan.is_ready());
         let damaged = b"PRIVATE_CANARY = [bad]";
         service.runtime().host().put_file(&path, damaged.to_vec());
         let error = service.review(&request).await.unwrap_err().into_source();
-        assert!(
-            error
-                .to_string()
-                .contains(&manifest.replace("-manifest.toml", " manifest"))
-        );
-        assert!(
-            !format!("{error:?}").contains("PRIVATE_CANARY"),
-            "{manifest}"
-        );
+        assert_manifest_error(domain, error);
+        if matches!(request, ReviewRequest::Shell(_)) {
+            let runtime = service.runtime();
+            let error = ShellManifest::load(runtime.host(), &runtime.context().shine_dir)
+                .await
+                .unwrap_err();
+            assert_manifest_error(domain, error);
+        }
         assert_eq!(service.runtime().host().read(&path).await.unwrap(), damaged);
     }
 }
@@ -129,13 +159,7 @@ async fn frontend_app_operation_state_preserves_post_interruption_user_changes()
 #[tokio::test]
 async fn frontend_sys_operation_state_reports_committed_cleanup_and_blocks_changed_resource() {
     let (runtime, _, _) = super::sys::installed_managed_file_without_preset();
-    let request = SysManagedPlanRequest {
-        skip_admin: false,
-        operation: LifecycleOperation::Uninstall,
-        os_id: "test".into(),
-        target: Some("managed".into()),
-        input_versions: PlanningInputVersions::default(),
-    };
+    let request = managed_request(LifecycleOperation::Uninstall, "test", Some("managed"));
     let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     runtime.host().fail_remove_after(
@@ -364,38 +388,68 @@ install = { kind = 'package', provider = 'homebrew', package = 'recorded' }
 
 #[tokio::test]
 async fn frontend_observation_only_inspection_retains_safe_manifest_errors() {
-    use crate::frontend::FrontendService;
+    use crate::frontend::{CapabilityKindV1::*, FrontendService, InventoryRequest};
     let (reader, host) = observation_runtime(static_copy_app_snapshot(b"managed"));
     let rich = FrontendService::new(CoreRuntime::new(
         host.clone(),
         reader.context().clone(),
         reader.presets().clone(),
     ));
-    for file in [
-        "app-manifest.toml",
-        "shell-manifest.toml",
-        "sys-manifest.toml",
-    ] {
-        host.put_file(
-            reader.context().shine_dir.join(file),
-            b"schema_version = 999\n".to_vec(),
-        );
+    let manifests = [("app", App), ("shell", Shell), ("sys", Sys)];
+    let path = |domain: &str| {
+        rich.runtime()
+            .context()
+            .shine_dir
+            .join(format!("{domain}-manifest.toml"))
+    };
+    for (domain, _) in manifests {
+        host.put_file(path(domain), b"schema_version = 999\n".to_vec());
     }
     let restricted = FrontendService::new(reader);
     let since = host.operations().len();
     let view = restricted.read_only();
-    assert_eq!(
-        rich.inspect_apps(vec![]).await.err().unwrap().diagnostic(),
-        &view.inspect_apps(vec![]).await.unwrap_err()
-    );
-    assert_eq!(
-        rich.inspect_shells().await.err().unwrap().diagnostic(),
-        &view.inspect_shells().await.unwrap_err()
-    );
-    assert_eq!(
-        rich.inspect_sys("test").await.err().unwrap().diagnostic(),
-        &view.inspect_sys("test").await.unwrap_err()
-    );
+    for (error, diagnostic) in [
+        (
+            rich.inspect_apps(vec![]).await.err().unwrap(),
+            view.inspect_apps(vec![]).await.unwrap_err(),
+        ),
+        (
+            rich.inspect_shells().await.err().unwrap(),
+            view.inspect_shells().await.unwrap_err(),
+        ),
+        (
+            rich.inspect_sys("test").await.err().unwrap(),
+            view.inspect_sys("test").await.unwrap_err(),
+        ),
+    ] {
+        assert_eq!(error.diagnostic(), &diagnostic);
+        let source = error.into_source();
+        assert!(
+            source.to_string().contains("manifest schema version 999"),
+            "{source:#}"
+        );
+    }
+    for (domain, kind) in manifests {
+        let query = InventoryRequest::for_kind(kind)
+            .with_sys_os_id("test")
+            .installed_only();
+        host.fail_next_read(&path(domain));
+        let io = rich.inventory(query.clone()).await.unwrap_err();
+        assert!(io.into_source().is::<std::io::Error>());
+        host.put_file(path(domain), b"PRIVATE_CANARY = [bad]".to_vec());
+        assert_manifest_error(
+            domain,
+            rich.inventory(query).await.unwrap_err().into_source(),
+        );
+    }
+    for (domain, error) in [
+        ("app", rich.inspect_apps(vec![]).await.err()),
+        ("app", rich.missing_app_sources().await.err()),
+        ("shell", rich.inspect_shells().await.err()),
+        ("sys", rich.inspect_sys("test").await.err()),
+    ] {
+        assert_manifest_error(domain, error.unwrap().into_source());
+    }
     assert!(
         host.operations()[since..]
             .iter()

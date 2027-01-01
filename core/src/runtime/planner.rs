@@ -75,10 +75,20 @@ impl std::fmt::Debug for OpaqueSecretVersion {
     }
 }
 
-/// Opaque secret identities supplied by a frontend for inputs used by a Plan.
+/// Input identities supplied for planning, including opaque secret versions.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlanningInputVersions {
     secret_versions: BTreeMap<String, OpaqueSecretVersion>,
+    app_upgrade: Option<AppUpgradeSelection>,
+}
+
+// Classification is valid only for this source snapshot and platform. Keep
+// the selection private so explicit targets cannot opt into retired sources.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AppUpgradeSelection {
+    categories: BTreeSet<String>,
+    preset: SnapshotDigestV1,
+    platform: super::RuntimePlatform,
 }
 
 impl PlanningInputVersions {
@@ -223,6 +233,7 @@ impl StateCapture {
 #[derive(Default)]
 struct PermissionAccumulator {
     required: Vec<PermissionV1>,
+    app_admin: BTreeSet<String>,
     filesystem_review: BTreeMap<(FilesystemPurposeV1, String), PermissionSetV1>,
     declared: Vec<PermissionV1>,
     author: Vec<PermissionV1>,
@@ -230,6 +241,14 @@ struct PermissionAccumulator {
 }
 
 impl PermissionAccumulator {
+    // Attribute actual requirements, including those contributed by an old receipt.
+    // Declarations alone do not make a category privileged.
+    fn record_app_admin(&mut self, category: &str, start: usize) {
+        if self.required[start..].contains(&PermissionV1::Administrator) {
+            self.app_admin.insert(category.to_owned());
+        }
+    }
+
     fn implicit(&mut self, permission: PermissionV1) {
         let target = match &permission {
             PermissionV1::Filesystem { path, .. } => path.clone(),
@@ -380,6 +399,9 @@ struct ShellPlanning {
 pub(super) struct PreparedAppPlan {
     pub(super) plan: PlanV1,
     pub(super) installed_categories: BTreeSet<String>,
+    deferred: Option<BTreeSet<String>>,
+    // Recheck destinations against the approved observation after generators run.
+    pub(super) reviewed_targets: BTreeMap<String, Vec<u8>>,
 }
 
 struct AppPlanSources<'a> {

@@ -47,11 +47,15 @@ generator = { script = 'gen.sh', env = [{ source = 'ENABLE', sensitivity = 'plai
 }
 
 async fn seed_installed(runtime: &CoreRuntime<InMemoryHost>) -> PathBuf {
-    let destination = runtime.context().home_dir.join(".config/demo/config");
+    seed_file(runtime, "config").await
+}
+
+async fn seed_file(runtime: &CoreRuntime<InMemoryHost>, name: &str) -> PathBuf {
+    let destination = runtime.context().home_dir.join(".config/demo").join(name);
     runtime.host().put_file(&destination, b"last-good".to_vec());
     AppManifest {
         entries: vec![AppEntry {
-            source: "app/demo/config".into(),
+            source: format!("app/demo/{name}"),
             destination: destination.clone(),
             backup: None,
             content_hash: hash_content(b"last-good"),
@@ -78,9 +82,10 @@ fn failed_generator() -> ProcessOutput {
 #[tokio::test]
 async fn inspection_preserves_generator_states_content_and_execution_boundaries() {
     // Exercise assessment producers through the existing inspection DTO.
-    for (kind, enabled, run, output, status, diagnostic, desired) in [
+    for (kind, installed, enabled, run, output, status, diagnostic, desired) in [
         (
             PresetSourceKind::Embedded,
+            "config",
             true,
             false,
             None,
@@ -90,6 +95,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
         (
             PresetSourceKind::External,
+            "config",
             true,
             true,
             None,
@@ -99,6 +105,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
         (
             PresetSourceKind::Overlay,
+            "config",
             true,
             true,
             None,
@@ -108,6 +115,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
         (
             PresetSourceKind::Embedded,
+            "config",
             true,
             true,
             Some(failed_generator()),
@@ -117,6 +125,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
         (
             PresetSourceKind::Embedded,
+            "config",
             true,
             true,
             Some(ProcessOutput {
@@ -130,6 +139,18 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
         (
             PresetSourceKind::Embedded,
+            "config",
+            false,
+            true,
+            None,
+            InspectionFileStatus::GeneratorNotEvaluated,
+            Some("app_generator_trigger_missing"),
+            None,
+        ),
+        // An installed sibling still permits a new file's transformed fallback.
+        (
+            PresetSourceKind::Embedded,
+            "other",
             false,
             true,
             None,
@@ -139,7 +160,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         ),
     ] {
         let runtime = generated_runtime(kind, enabled);
-        let destination = seed_installed(&runtime).await;
+        let destination = seed_file(&runtime, installed).await;
         let manifest_path = runtime.context().shine_dir.join("app-manifest.toml");
         let manifest = runtime.host().read(&manifest_path).await.unwrap();
         let runs = usize::from(output.is_some());
@@ -169,8 +190,16 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
         assert_eq!(inspection.desired_content.as_deref(), desired);
         assert_eq!(
             inspection.current_content.as_deref(),
-            Some(b"last-good".as_slice())
+            (installed == "config").then_some(b"last-good".as_slice())
         );
+        if !enabled {
+            assert!(
+                runtime.host().operations()[since..]
+                    .iter()
+                    .all(|op| matches!(op, HostOperation::Read(_)))
+            );
+            assert_eq!(inspection.changes.is_empty(), installed == "config");
+        }
         assert_eq!(
             inspection.assessment_error.is_some(),
             matches!(
@@ -432,11 +461,9 @@ async fn assessment_policies_keep_preview_fallback_and_manual_generator_executio
         ),
     ] {
         if runs > 0 {
-            runtime.host().queue_process_output(Ok(ProcessOutput {
-                exit_code: Some(0),
-                stdout: b"generated @@VALUE@@".to_vec(),
-                ..Default::default()
-            }));
+            runtime
+                .host()
+                .queue_successful_output(b"generated @@VALUE@@");
         }
         let before = runtime.host().operations().len();
         let rows = runtime
@@ -546,11 +573,9 @@ async fn evaluated_inspection_assesses_selected_files_once_before_installed_read
     let manifest_path = runtime.context().shine_dir.join("app-manifest.toml");
     let receipt = runtime.host().read(&manifest_path).await.unwrap();
     runtime.host().queue_process_output(Ok(failed_generator()));
-    runtime.host().queue_process_output(Ok(ProcessOutput {
-        exit_code: Some(0),
-        stdout: b"generated @@VALUE@@".to_vec(),
-        ..Default::default()
-    }));
+    runtime
+        .host()
+        .queue_successful_output(b"generated @@VALUE@@");
     let before = runtime.host().operations().len();
     let rows = runtime
         .inspect_apps_with_options(

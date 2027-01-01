@@ -5,7 +5,7 @@ use crate::frontend::{
 };
 use crate::runtime::{
     HostOperation, InMemoryHost, InspectionChange, InspectionFileStatus, PresetSnapshot,
-    PresetSourceKind, ProcessOutput, RuntimeContext, RuntimePlatform,
+    PresetSourceKind, RuntimeContext, RuntimePlatform,
 };
 
 fn runtime(destination: &str, files: &str, sources: &[(&str, &[u8])]) -> CoreRuntime<InMemoryHost> {
@@ -248,6 +248,24 @@ async fn app_entry_status_reports_missing_when_destination_absent() {
             LifecycleEffect::ReceiptWritePreviewed
         ]
     );
+    // A formerly elevated file is also ineligible for restoration without its original privilege.
+    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    manifest.entries[0].requires_admin = true;
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    let blocked = inspect(&runtime).await;
+    assert!(blocked.files[0].category_install_blocked);
+    assert!(blocked.report.items[0].operations.is_empty());
+    let conflict = dest_file_outcome(&blocked);
+    assert!(conflict.effects.is_empty());
+    assert_eq!(
+        conflict.diagnostic_codes,
+        ["app_recreation_privilege_changed"]
+    );
 }
 
 #[tokio::test]
@@ -399,11 +417,9 @@ async fn manual_generator_destination_move_preserves_installed_snapshot() {
 }
 
 async fn evaluate_manual(runtime: &CoreRuntime<InMemoryHost>) -> AppInspection {
-    runtime.host().queue_process_output(Ok(ProcessOutput {
-        exit_code: Some(0),
-        stdout: br#"{"managed":2,"other":3}"#.to_vec(),
-        ..Default::default()
-    }));
+    runtime
+        .host()
+        .queue_successful_output(br#"{"managed":2,"other":3}"#);
     service(runtime)
         .inspect_apps_with_options(
             AppInspectionOptions {
@@ -528,8 +544,17 @@ async fn manual_refresh_respects_strategy_conflicts_before_json_review() {
 
 #[tokio::test]
 async fn manual_personal_only_json_has_no_content_to_refresh_or_move() {
-    for directory in ["new", "old"] {
-        let mut runtime = manual_json_runtime("install_mode='json-merge'\nmanaged_keys=['other']");
+    let merge = "install_mode='json-merge'\nmanaged_keys=['other']";
+    for (directory, manual) in [("new", true), ("old", true), ("old", false)] {
+        let mut runtime = if manual {
+            manual_json_runtime(merge)
+        } else {
+            runtime(
+                "~/new",
+                &format!("[[files]]\nsource='dest.txt'\n{merge}"),
+                &[("dest.txt", b"{}")],
+            )
+        };
         runtime.context_mut_for_test().env.clear();
         let dest = runtime.context().home_dir.join(directory).join("dest.txt");
         seed(
@@ -546,7 +571,14 @@ async fn manual_personal_only_json_has_no_content_to_refresh_or_move() {
         .await;
         for result in [inspect(&runtime).await, evaluate_manual(&runtime).await] {
             let file = &result.files[0];
-            assert_eq!(file.assessment_diagnostic, Some("app_personal_keys_only"));
+            assert_eq!(
+                file.assessment_diagnostic,
+                Some(if manual {
+                    "app_personal_keys_only"
+                } else {
+                    "app_personal_receipt_relocation"
+                })
+            );
             let outcome = dest_file_outcome(&result);
             if directory == "old" {
                 assert_eq!(
@@ -560,6 +592,76 @@ async fn manual_personal_only_json_has_no_content_to_refresh_or_move() {
                 assert!(outcome.effects.is_empty());
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn narrowing_json_keys_previews_a_write_only_if_values_change() {
+    let current = br#"{"managed":1,"retired":2}"#;
+    let keys = vec!["managed".into(), "retired".into()];
+    for (value, write) in [(1, false), (3, true)] {
+        let rt = runtime(
+            "~/dest",
+            "[[files]]\nsource='dest.txt'\ninstall_mode='json-merge'\nmanaged_keys=['managed']\n",
+            &[("dest.txt", format!(r#"{{"managed":{value}}}"#).as_bytes())],
+        );
+        seed(
+            &rt,
+            "dest.txt",
+            &rt.context().home_dir.join("dest/dest.txt"),
+            AppInstallStrategy::JsonMerge {
+                managed_keys: keys.clone(),
+                personal_keys: Default::default(),
+            },
+            crate::runtime::managed_json::managed_json_hash(current, &keys).unwrap(),
+            Some(current),
+        )
+        .await;
+        let inspection = inspect(&rt).await;
+        let effects = &dest_file_outcome(&inspection).effects;
+        assert_eq!(
+            effects.contains(&LifecycleEffect::ResourceWritePreviewed),
+            write
+        );
+        assert!(effects.contains(&LifecycleEffect::ReceiptWritePreviewed));
+    }
+}
+
+#[tokio::test]
+async fn missing_json_retirement_previews_only_the_receipt_even_with_an_enabled_generator() {
+    for auto in [true, false] {
+        let rt = runtime(
+            "~/new",
+            &format!(
+                "[[files]]\nsource='dest.txt'\ninstall_mode='json-merge'\nmanaged_keys=['other']\ngenerator={{script='gen.sh',when_env='ENABLE',auto={auto},env=[{{source='ENABLE',sensitivity='plain'}}]}}"
+            ),
+            &[("dest.txt", b"{}"), ("gen.sh", b"exit 1")],
+        );
+        seed(
+            &rt,
+            "dest.txt",
+            &rt.context().home_dir.join("new/dest.txt"),
+            AppInstallStrategy::JsonMerge {
+                managed_keys: vec!["managed".into()],
+                personal_keys: BTreeSet::from(["other".into()]),
+            },
+            hash_content(b"{}"),
+            None,
+        )
+        .await;
+        for result in [inspect(&rt).await, evaluate_manual(&rt).await] {
+            assert!(result.files[0].category_install_blocked);
+            assert!(result.files[0].manual.is_none());
+            assert_eq!(
+                result.report.items[0].operations,
+                [InspectionOperationV1::Upgrade]
+            );
+            assert_eq!(
+                dest_file_outcome(&result).effects,
+                [LifecycleEffect::ReceiptWritePreviewed]
+            );
+        }
+        assert!(rt.host().process_requests().is_empty());
     }
 }
 
@@ -818,8 +920,34 @@ async fn json_inspection_tracks_managed_keys_without_claiming_unrelated_values()
         let inspection = inspect(&runtime).await;
         assert_eq!(inspection.files[0].status, status);
         assert_eq!(
+            app_update_operation(&inspection.files[0]),
+            (status == InspectionFileStatus::Partial).then_some(InspectionOperationV1::Upgrade)
+        );
+        if status == InspectionFileStatus::Partial {
+            assert_eq!(
+                inspection
+                    .lifecycle
+                    .outcomes
+                    .iter()
+                    .find(|r| r.resource.as_deref() == Some("settings.json"))
+                    .unwrap()
+                    .status,
+                LifecycleStatus::Pending
+            );
+        }
+        assert_eq!(
             inspection.files[0].current_content.as_deref(),
             Some(current)
         );
+        if status == InspectionFileStatus::Partial {
+            runtime.host().put_file(&destination, b"bad JSON".to_vec());
+            let err = runtime.inspect_apps_read_only(&[]).await.unwrap_err();
+            let detail = format!("{err:#}");
+            assert!(
+                detail.contains("destination must be a JSON object")
+                    && !detail.contains("app recover"),
+                "{detail}"
+            );
+        }
     }
 }

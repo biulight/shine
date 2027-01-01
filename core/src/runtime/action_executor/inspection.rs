@@ -9,7 +9,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .await?
                 .into_iter()
                 .flat_map(|(journal, _)| journal.action_ir.actions.into_iter())
-                .flat_map(|action| crate::runtime::file_claims::app_action_paths(&action.kind))
+                .flat_map(|action| app_action_paths(&action))
                 .map(crate::runtime::file_claims::AppClaim::into_path)
                 .collect(),
         )

@@ -209,7 +209,7 @@ bugs. Check this list before changing the modules named in each entry.
   installed receipt. Switching to copy lists the retired personal choices and whole-file uninstall effect;
   retiring saved choices requires human confirmation. A missing personal-only file stays absent until
   the reviewed strategy has keys to install, including after relocation. Moving only personal choices
-  updates the receipt without rewriting either path or requiring template inputs. If the old
+  updates the receipt without rewriting either path, requiring template inputs or scheduling a reload. If the old
   location also has managed keys, remove those keys and preserve its personal content. The new
   location still needs no template inputs or file. Inspection resolves occupied personal keys before rendering a static template. Relocation diffs use the old receipt at the source and the reviewed keys at the new location. A copy receipt with a backup must restore
   it before switching to JSON merge.
@@ -299,8 +299,9 @@ bugs. Check this list before changing the modules named in each entry.
   `app-artifact-apply/remove`, and `sys-profile-enable/disable`; they must not be described as
   lifecycle Plans or `LifecycleResultV1` operations.
 - **CLI upgrade handoffs preserve domain and approval ownership.** Reviewed request/approval pairs
-  stay private to lifecycle planning. Aggregate upgrade validates exactly one Shell, App and managed
-  Sys Upgrade request in the established order before any runtime preparation; every preparation
+  stay private to lifecycle planning. Aggregate upgrade validates one Shell, one App and one managed
+  Sys Upgrade request in order before runtime preparation. Only `--skip-admin` may omit the App
+  request when no App categories remain. Every preparation
   succeeds before any domain executes. Prepared handoffs are consumed, not cloned or reconstructed
   by adapters. These internal types do not authorize mutation: existing Core locks, fresh Plan and
   exact permission checks still run at apply time (ADR 0123). The domain with the first protected
@@ -490,7 +491,9 @@ bugs. Check this list before changing the modules named in each entry.
 
 - **App execution consumes captured bytes, never mutable source paths.** Generator, script hook,
   artifact and teardown entrypoints use a fresh private category copy per invocation. Relative helpers
-  and the source/overlay path variables refer only to effective captured bytes.
+  and the source/overlay path variables refer only to effective captured bytes. Install and upgrade
+  recheck the reviewed configuration after a triggered generator batch and before publishing files,
+  even when acquiring the write lock required no wait.
   Without a captured overlay, explicitly inject an empty
   `SHINE_APP_OVERLAY_DIR` to override both inherited and caller-injected paths. Cleanup removes only
   that invocation's tree, including on spawn failure; persistent output uses the state/cache
@@ -520,6 +523,9 @@ bugs. Check this list before changing the modules named in each entry.
   inherited output pipes to close. When inherited stdin is the foreground controlling terminal, execution
   lends it to the child group and restores the original group on success, error, timeout, or cancellation.
   Signal masks used for terminal handoff are thread-local and immediately restored.
+  Windows App snapshot scripts start suspended in a Job with at most 32 active processes.
+  Assignment must succeed before execution. Failure or cancellation closes the Job and
+  terminates its tree. Only successful hooks and artifacts may leave background work running.
   Optional Sys command-version probes have a 3-second timeout and explicitly detach from the
   controlling terminal on Unix via a new session, retaining process-group cleanup. Probe failure
   falls back to the executable path, never changes presence or triggers reinstallation.
@@ -547,8 +553,10 @@ bugs. Check this list before changing the modules named in each entry.
   generated file: the receipt source must match the requested category and logical source file.
   Both planning and execution enforce this even with force; a foreign receipt never authorizes
   generator execution or reassignment of its destination. Direct refresh orchestration retains the
-  approved caller's lifecycle lock, selection-before-authorization, per-file continuation and one final receipt save before hooks. A failed final save does not roll back
-  already-applied refresh writes; hooks do not run (ADR 0130).
+  approved caller's lifecycle lock, selection-before-authorization and per-file continuation.
+  Before a first same-value repair, persist only its generation marker and recheck the target.
+  Save remaining changes together before hooks. A failed final save leaves prior file writes
+  in place and suppresses hooks ([ADR 0240](../decisions/0240-app-reinstall-and-refresh.md)).
 - **App executable environment is explicit.** Generators receive only fixed `SHINE_APP_*` contract
   variables plus their `generator.env` mappings. Artifacts receive only the fixed contract plus
   their `[artifact].env` mappings. Shell and App runtime inputs declare `source`, optional `target`,
@@ -628,8 +636,9 @@ bugs. Check this list before changing the modules named in each entry.
   still occur at apply/remove time against the receipt and live resource.
 - **Every runtime manifest is a pre-mutation gate.** App, Shell, and Sys load their own manifest
   before destination/resource, embedded cache, snapshot/render, launcher, receipt, or profile
-  mutation. Missing `schema_version` is legacy v0, read-only loads never rewrite it, the next
-  successful mutation writes Shell v2 or App/Sys v1, and an unsupported future version fails first. The inner Sys
+  mutation. Missing `schema_version` is legacy v0. Read-only loads never rewrite it and unsupported
+  future versions fail first. Sys writes v1. Shell and App write v2 unless runtime-bound launcher
+  formats or personal JSON keys respectively require v3. The inner Sys
   receipt `version` is independent of `sys-manifest.toml`'s schema version.
   App and Sys readers share only their domain-owned in-memory schema normalization; each reader
   retains its original bytes, parsing diagnostics and IO behavior (ADR 0145).
@@ -837,16 +846,32 @@ bugs. Check this list before changing the modules named in each entry.
   destination, backup, and journal. The journal never stores either byte payload, a matching durable
   receipt commits ownership of both paths, and any non-matching receipt that claims the source or
   either path blocks recovery.
-- **A managed App update moves, never serializes, its previous bytes.** The Phase 4 in-place update
-  slice applies only to an unchanged receipt-owned static Copy at the same
-  destination. Inspection and planning check the final entry before reading its bytes.
-  A symbolic link, including a dangling one, blocks the copy even with `--replace-managed`.
-  Only a genuinely absent entry can qualify for restoration. Check the kind again before
-  action construction and fallback copy. Parent aliases retain their normal ownership checks.
+- **A managed App update moves, never serializes, its previous bytes.** In-place updates require
+  an unchanged receipt-owned Copy at the same destination unless the user approved replacement.
+  For a changed result, bind the edited file's hash and mode separately from the old receipt.
+  Eligible generated installs and upgrades
+  bind `AppGeneratedFileUpdate` and rollback permissions before evaluating output. Inspection and planning check the final entry before reading its bytes.
+  A symbolic link, including a dangling one, blocks planned writes and stale file removal
+  before sibling changes, even with `--replace-managed`. Recheck presence after evaluation
+  and before writing. Inspection, reinstall and upgrade require unchanged privilege
+  to restore a missing target or a JSON object missing all previously managed keys.
+  Same-hash Copy and eligible JSON repairs with unchanged ownership publish exclusively.
+  Preserve the source spelling and backup. Record the first successful generation even if the
+  bytes match, without changing the reviewed privilege. A static fallback alone cannot prove
+  generation. Recording a new personal exception while repairing the same managed keys and
+  values preserves prior generation. Retiring keys or adding personal exceptions while the remaining values
+  match updates only the receipt. A static `AppMatchingReceiptUpdate` authorizes no
+  destination write, reload or artifact hint. A [strategy switch](../decisions/0239-app-strategy-recovery.md)
+  binds both receipts separately from the whole-file identities. Changing administrator
+  requirements in the same switch blocks approval.
+  A missing JSON target with only personal keys needs just a receipt update on upgrade.
+  An approved `AppFileRecreation` with a changed hash must bind the
+  old receipt and preserve its backup. A missing receipt blocks rollback of that write.
+  Parent aliases retain their normal ownership checks.
   Before replacement it journals, then renames the previous file to the canonical
   same-directory `<name>.shine.rollback` path; that path must be absent and unclaimed. The Action IR
   binds the previous App backup identity, prior mode and original/desired hashes but never either
-  byte payload. Apply restores the prior mode on the replacement. Before the replacement receipt is
+  byte payload. Publish the replacement with its prior mode already set. Before the replacement receipt is
   durable, recovery restores only the exact original/missing, missing/original, or desired/original
   state; after it is durable, commit/recovery removes only unchanged rollback material. Any changed
   kind, bytes, mode-bound input, receipt, destination or rollback path blocks and preserves state.
@@ -887,8 +912,13 @@ bugs. Check this list before changing the modules named in each entry.
   still matches the receipt and the approved Upgrade Plan carries `AppStalePrune` intent for the
   exact target/resource. Planning must bind destination, optional persistent backup, canonical
   rollback material, manifest and journal effects with removal permissions even though the outer
-  lifecycle operation is Upgrade. User-modified stale state is preserved, forced removal is not
-  inferred. A missing destination permits receipt-only cleanup only when the receipt has no backup.
+  lifecycle operation is Upgrade. Preserve both file and receipt when the user has edited the
+  resource, including removal of all managed keys. A missing destination permits receipt-only
+  cleanup only when the receipt has no backup. A replacement must be eligible for this
+  upgrade before the old path can be released. New Copy and unprivileged JSON files require
+  an absent destination at creation, including approved automatic generator output or fallback.
+  Privileged JSON cannot take over a stale path because its receipt cannot use the JSON journal.
+  Publish each successful file receipt before attempting another resource.
   Receipt absence still requires the positive journal commit marker before rollback material may
   be discarded.
 - **App static Copy relocation is one receipt replacement, not create plus remove.** An approved
@@ -906,7 +936,7 @@ bugs. Check this list before changing the modules named in each entry.
   state blocks. Opaque output does not waive those checks or grant static relocation's journal
   recovery proof. Execution obtains administrator authorization for a protected old location even
   when the new destination is unprivileged.
-- **Privileged App static Copy changes the mutation port, not the rollback proof.** Create,
+- **Privileged App Copy retains the same rollback checks.** Create,
   backup-aware create, update, and the three removal actions persist `requires_admin`, derive
   Administrator permission, and require matching old/new receipts to carry the same flag. Planning
   requests elevation only for an actual protected path mutation. Apply, receipt commit, and recovery
@@ -1481,7 +1511,9 @@ bugs. Check this list before changing the modules named in each entry.
 - **Generator choice is bound to fresh approval.** An alternate generator is eligible only when
   the primary trigger is absent and the alternate trigger is present. Plan and execution select
   the same branch. Only the selected branch's inputs and code are used for execution, while
-  preset lint checks both. A primary failure preserves last-known-good content.
+  preset lint checks both. A primary failure preserves last-known-good content. Bind declared
+  inputs available to post-generation templates as well as the selected script inputs.
+  A deferred manual file must not render its template during an ordinary upgrade.
 - **Refresh shares rules, not captured authority.** Candidate selection and exact source/destination
   receipt admission use `app/refresh_selection.rs`. Planning selects candidates before loading the
   manifest; execution retains its manifest-first preparation order. Both use their own current

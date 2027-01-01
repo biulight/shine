@@ -15,7 +15,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         if request.operation == LifecycleOperation::Upgrade {
             let mut stale_receipt_changes = false;
             for entry in manifest.effective_entries(request.target.as_deref()) {
-                if !active_sources.contains(&entry.logical_source()) {
+                if request.selects_entry(entry) && !active_sources.contains(&entry.logical_source())
+                {
                     let (category, resource) =
                         app_source_parts(&entry.source).unwrap_or(("unknown", "unknown"));
                     if !request.prune_stale {
@@ -40,7 +41,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         );
                         continue;
                     }
-                    capture_path_state(
+                    let kind = capture_path_state(
                         self.host(),
                         state,
                         format!("stale-resource:{}", entry.source),
@@ -56,10 +57,15 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         )
                         .await?;
                     }
-                    if let Some(code) =
+                    let conflict = if kind.is_some_and(|k| k != FileKind::File)
+                        && !entry.install_strategy.has_only_personal_keys()
+                    {
+                        Some(entry.install_strategy.non_regular_diagnostic())
+                    } else {
                         crate::install::file_ops::backup_restore_conflict(self.host(), entry)
                             .await?
-                    {
+                    };
+                    if let Some(code) = conflict {
                         steps.push(
                             PlanStepV1::new(
                                 format!("app/{category}"),
@@ -102,12 +108,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     if action == PlanActionV1::Remove {
                         stale_receipt_changes = true;
                         if current.is_some() {
+                            let start = permissions.required.len();
                             add_app_entry_permissions(
                                 self.context(),
                                 permissions,
                                 entry,
                                 LifecycleOperation::Uninstall,
                             );
+                            permissions.record_app_admin(category, start);
                             let rollback =
                                 crate::action::managed_file_rollback_path(&entry.destination);
                             capture_path_state(

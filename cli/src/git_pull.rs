@@ -264,9 +264,13 @@ async fn repository_paths(path: &Path, flags: &[&str]) -> Result<Option<Vec<u8>>
 }
 
 async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
-    let Some(output) = repository_paths(path, &["--show-toplevel"]).await? else {
-        return Ok(None);
-    };
+    repository_paths(path, &["--show-toplevel"])
+        .await?
+        .map(|output| parse_repository_root(path, output))
+        .transpose()
+}
+
+fn parse_repository_root(path: &Path, output: Vec<u8>) -> Result<PathBuf> {
     let root = git_path_output(output).context("git returned a non-UTF-8 repository path")?;
     if root.as_os_str().is_empty() {
         bail!(
@@ -274,7 +278,7 @@ async fn repository_root(path: &Path) -> Result<Option<PathBuf>> {
             escape_controls(&path.display().to_string())
         );
     }
-    Ok(Some(root))
+    Ok(root)
 }
 
 // A gitfile can redirect FETCH_HEAD and the index, and a linked worktree
@@ -578,21 +582,38 @@ fn ensure_managed_metadata(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_metadata_path(output: Vec<u8>) -> Result<PathBuf> {
+    let path = git_path_output(output).context("Git returned a non-UTF-8 metadata path")?;
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "Git returned incomplete managed checkout paths"
+    );
+    Ok(path)
+}
+
+fn parse_checkout_paths(dir: &Path, paths: &[u8]) -> Result<Option<(PathBuf, PathBuf)>> {
+    let mut lines = paths.split_inclusive(|b| *b == b'\n');
+    match (lines.next(), lines.next(), lines.next()) {
+        (Some(root), Some(git), None) if git.ends_with(b"\n") => Ok(Some((
+            parse_repository_root(dir, root.to_vec())?,
+            parse_metadata_path(git.to_vec())?,
+        ))),
+        // Git has no NUL-delimited rev-parse path output. A newline in either
+        // directory name requires separate queries to recover exact boundaries.
+        (_, _, Some(_)) => Ok(None),
+        _ => bail!("Git returned incomplete managed checkout paths"),
+    }
+}
+
 async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
     ensure_managed_metadata(dir)?;
     let expected = tokio::fs::canonicalize(dir).await?;
     let paths = repository_paths(dir, &["--show-toplevel", "--absolute-git-dir"])
         .await?
         .context("managed overlay is not a Git checkout")?;
-    let mut lines = paths.split_inclusive(|b| *b == b'\n');
-    let (root, git_dir) = match (lines.next(), lines.next(), lines.next()) {
-        (Some(root), Some(git), None) if git.ends_with(b"\n") => (
-            git_path_output(root.to_vec())?,
-            git_path_output(git.to_vec())?,
-        ),
-        // Git has no NUL-delimited rev-parse path output. A newline in either
-        // directory name requires separate queries to recover exact boundaries.
-        (_, _, Some(_)) => {
+    let (root, git_dir) = match parse_checkout_paths(dir, &paths)? {
+        Some(pair) => pair,
+        None => {
             let root = repository_root(dir)
                 .await?
                 .context("managed overlay is not a Git checkout")?;
@@ -601,9 +622,8 @@ async fn ensure_managed_checkout(dir: &Path) -> Result<()> {
                 git.status.success(),
                 "managed overlay Git repository escapes its directory"
             );
-            (root, git_path_output(git.stdout)?)
+            (root, parse_metadata_path(git.stdout)?)
         }
-        _ => bail!("Git returned incomplete managed checkout paths"),
     };
     if tokio::fs::canonicalize(root).await? != expected
         || tokio::fs::canonicalize(git_dir).await? != expected.join(".git")
@@ -1431,6 +1451,36 @@ mod tests {
         let fetched = gitdir.join("FETCH_HEAD").exists();
         std::fs::remove_dir_all(root).unwrap();
         assert!(result.is_err() && !fetched, "{result:?}, fetched={fetched}");
+    }
+
+    #[test]
+    fn managed_checkout_paths_preserve_git_diagnostics_and_record_boundaries() {
+        let dir = Path::new("overlay");
+        for (output, message) in [
+            (
+                &b"\xff\nrepo/.git\n"[..],
+                "git returned a non-UTF-8 repository path",
+            ),
+            (
+                &b"repo\n\xff\n"[..],
+                "Git returned a non-UTF-8 metadata path",
+            ),
+        ] {
+            let error = parse_checkout_paths(dir, output).unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert!(error.is::<std::string::FromUtf8Error>());
+        }
+        for incomplete in [&b""[..], b"repo\n", b"repo\n.git", b"\n.git\n", b"repo\n\n"] {
+            assert!(parse_checkout_paths(dir, incomplete).is_err());
+        }
+        assert_eq!(
+            parse_checkout_paths(dir, b"repo \nrepo /.git\n").unwrap(),
+            Some((PathBuf::from("repo "), PathBuf::from("repo /.git")))
+        );
+        assert_eq!(
+            parse_checkout_paths(dir, b"a\nb\na\nb/.git\n").unwrap(),
+            None
+        );
     }
 
     #[test]

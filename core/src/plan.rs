@@ -245,7 +245,11 @@ pub enum PlanStepKindV1 {
     AppFileRelocation,
     AppJsonRelocation,
     AppPersonalReceiptRelocation,
+    AppPersonalReceiptUpdate,
+    AppMatchingReceiptUpdate,
     AppGeneratedRelocationSourceRemoval,
+    AppGeneratedFileUpdate,
+    AppFileRecreation,
     AppStalePrune,
     AppForcedRemoval,
     ShellSharedCodeAffected,
@@ -541,10 +545,14 @@ impl PlanV1 {
         }
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn requirements_satisfied(&self) -> bool {
         self.schema_version == PLAN_SCHEMA_VERSION
             && self.permissions.is_satisfied()
             && self.code_analysis.iter().all(|e| e.scope.report.allowed)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.requirements_satisfied()
             && self
                 .steps
                 .iter()

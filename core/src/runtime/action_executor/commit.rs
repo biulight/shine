@@ -9,6 +9,17 @@ impl<H> CoreRuntime<H>
 where
     H: FileSystemHost + PrivilegedFileSystemHost,
 {
+    // Removal is reversible until the commit marker is durable, even with no receipt.
+    pub(in crate::runtime) async fn app_removal_committed(
+        &self,
+        execution: &AppOperationExecutionV1,
+    ) -> bool {
+        matches!(load_app_operation_journal(self.host(), &self.context().shine_dir).await,
+            Ok(Some((journal, _))) if journal.action_ir.operation_id == execution.operation_id
+                && journal.actions.len() == 1
+                && journal.actions[0].state == JournalActionStateV1::ReceiptCommitted)
+    }
+
     /// Clear a completed journal only after the caller has durably persisted
     /// the matching App receipt state: ownership for create/update, or safe
     /// receipt absence for remove.
@@ -28,8 +39,7 @@ where
             bail!("App operation journal identity changed before commit");
         }
         for action in &journal.action_ir.actions {
-            self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
-                .await?;
+            self.check_mirror_paths(&app_action_paths(action)).await?;
         }
         if journal.actions.iter().any(|action| {
             !matches!(
@@ -39,8 +49,9 @@ where
         }) {
             bail!("App operation journal cannot commit before every action is applied");
         }
-        let (manifest, _) =
-            load_app_manifest_receipts(self.host(), &self.context().shine_dir).await?;
+        let (manifest, _) = load_app_manifest_receipts(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(crate::runtime::inspection::manifest_diagnostic("app"))?;
         if journal.action_ir.actions.iter().any(|action| {
             if is_app_removal_action(&action.kind) {
                 !removed_app_receipt_committed(&manifest, action)

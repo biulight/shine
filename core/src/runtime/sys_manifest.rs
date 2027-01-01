@@ -143,7 +143,7 @@ impl<H: FileSystemHost> CoreRuntime<H> {
 
 impl<H: super::FileSystemObservationHost> CoreRuntime<H> {
     pub async fn inspect_sys_run_manifest(&self) -> Result<super::SysRunManifest> {
-        super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await
+        super::SysRunManifest::inspect(self.host(), &self.context().shine_dir).await
     }
 }
 
@@ -473,12 +473,18 @@ fn validate_success(id: &str, status: Option<SysItemStatus>) -> Result<()> {
     }
     Ok(())
 }
+
+impl SysItem {
+    pub fn is_valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+}
+
 fn validate_item_id(id: &str) -> Result<()> {
-    if id.trim().is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
+    if !SysItem::is_valid_id(id) {
         bail!(
             "sys bootstrap item id `{id}` contains invalid characters (allowed: a-z A-Z 0-9 - _)"
         );

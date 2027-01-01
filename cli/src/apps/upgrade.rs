@@ -28,21 +28,13 @@ pub struct AppUpgradeReport {
 
 pub(crate) async fn handle_upgrade_installed_with_output_with_result_prepared(
     config: &Config,
-    prune_stale: bool,
     verbose: bool,
     prepared: crate::lifecycle_plan::PreparedAppUpgrade,
     sep: &mut crate::output::SectionSeparator,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
     let mut renderer = TerminalRenderer::stdio_with_separator(sep);
-    handle_upgrade_installed_target_with_prepared_reporter(
-        config,
-        None,
-        prune_stale,
-        verbose,
-        prepared,
-        &mut renderer,
-    )
-    .await
+    handle_upgrade_installed_target_with_prepared_reporter(config, verbose, prepared, &mut renderer)
+        .await
 }
 
 #[cfg(all(test, unix))]
@@ -53,51 +45,17 @@ pub(crate) async fn handle_upgrade_installed_target_with_result(
     verbose: bool,
     sep: &mut crate::output::SectionSeparator,
 ) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
-    handle_upgrade_installed_target_with_result_approved(
-        config,
-        category_filter,
-        prune_stale,
-        verbose,
-        true,
-        false,
-        sep,
-    )
-    .await
+    let prepared = prepare_test_upgrade(config, category_filter, prune_stale, verbose).await?;
+    handle_upgrade_installed_with_output_with_result_prepared(config, verbose, prepared, sep).await
 }
 
 #[cfg(all(test, unix))]
-pub(crate) async fn handle_upgrade_installed_target_with_result_approved(
+async fn prepare_test_upgrade(
     config: &Config,
     category_filter: Option<&str>,
     prune_stale: bool,
     verbose: bool,
-    yes: bool,
-    review_keys: bool,
-    sep: &mut crate::output::SectionSeparator,
-) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
-    let mut renderer = TerminalRenderer::stdio_with_separator(sep);
-    handle_upgrade_installed_target_with_reporter(
-        config,
-        category_filter,
-        prune_stale,
-        verbose,
-        yes,
-        review_keys,
-        &mut renderer,
-    )
-    .await
-}
-
-#[cfg(all(test, unix))]
-async fn handle_upgrade_installed_target_with_reporter(
-    config: &Config,
-    category_filter: Option<&str>,
-    prune_stale: bool,
-    verbose: bool,
-    yes: bool,
-    review_keys: bool,
-    reporter: &mut dyn LifecycleReporter,
-) -> Result<(AppUpgradeReport, LifecycleResultV1)> {
+) -> Result<crate::lifecycle_plan::PreparedAppUpgrade> {
     let reviewed = crate::lifecycle_plan::review_upgrade_plans(
         config,
         [crate::lifecycle_plan::LifecyclePlanRequest::app(
@@ -112,36 +70,20 @@ async fn handle_upgrade_installed_target_with_reporter(
             },
             config,
         )],
-        yes,
+        true,
         verbose,
-        review_keys,
+        false,
+        false,
     )
     .await?
     .into_iter()
     .next()
     .expect("one reviewed App Plan");
-    if review_keys && reviewed.converged_upgrade {
-        return Ok((
-            AppUpgradeReport::default(),
-            LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
-        ));
-    }
-    let prepared = crate::lifecycle_plan::PreparedAppUpgrade::prepare(config, reviewed).await?;
-    handle_upgrade_installed_target_with_prepared_reporter(
-        config,
-        category_filter,
-        prune_stale,
-        verbose,
-        prepared,
-        reporter,
-    )
-    .await
+    crate::lifecycle_plan::PreparedAppUpgrade::prepare(config, reviewed).await
 }
 
 async fn handle_upgrade_installed_target_with_prepared_reporter(
     config: &Config,
-    _category_filter: Option<&str>,
-    _prune_stale: bool,
     verbose: bool,
     prepared: crate::lifecycle_plan::PreparedAppUpgrade,
     reporter: &mut dyn LifecycleReporter,
@@ -149,8 +91,7 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
     let mut observer = UpgradeObserver::default();
     let mut interaction = TerminalInteraction;
     let artifact_categories = prepared
-        .runtime()
-        .app_categories(None)?
+        .categories()?
         .into_iter()
         .filter(|category| category.artifact.is_some())
         .map(|category| category.name)
@@ -201,10 +142,17 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                 reporter.emit(PresentationEvent::stdout(report::stale_removed_text(
                     config,
                     &file.destination,
-                    if file.action == AppFileAction::Missing {
-                        "(stale managed file already missing)"
-                    } else {
-                        "(removed stale managed file)"
+                    match file.action {
+                        AppFileAction::Missing => "(removed stale installation record)",
+                        AppFileAction::Restored => "(restored backup)",
+                        _ if matches!(
+                            file.uninstall_strategy,
+                            Some(shine_core::install::AppInstallStrategy::JsonMerge { .. })
+                        ) =>
+                        {
+                            "(removed stale managed settings)"
+                        }
+                        _ => "(removed stale managed file)",
                     },
                 )));
             }
@@ -227,29 +175,17 @@ async fn handle_upgrade_installed_target_with_prepared_reporter(
                     .or(file.error.as_ref())
                     .cloned()
                     .unwrap_or_else(|| "upgrade failed".to_string());
-                reporter.emit(PresentationEvent::stderr(report::install_error_text(
-                    &source,
-                    &anyhow!(detail),
-                )));
+                let message = if file.status == LifecycleStatus::Preserved {
+                    report::warning_text(&source, detail)
+                } else {
+                    report::install_error_text(&source, &anyhow!(detail))
+                };
+                reporter.emit(PresentationEvent::stderr(message));
             }
             _ => {}
         }
     }
-    let changed_categories = core
-        .files
-        .iter()
-        .filter(|file| {
-            matches!(
-                file.action,
-                AppFileAction::Installed
-                    | AppFileAction::BackedUp
-                    | AppFileAction::Removed
-                    | AppFileAction::Restored
-            )
-        })
-        .map(|file| file.category.clone())
-        .collect::<BTreeSet<_>>();
-    for category in report::artifact_apply_categories(&artifact_categories, changed_categories) {
+    for category in report::artifact_apply_categories(&artifact_categories, &core.lifecycle) {
         begin(reporter, &mut started);
         reporter.emit(PresentationEvent::stdout(report::artifact_apply_hint_text(
             &category,
@@ -331,13 +267,13 @@ mod tests {
 
     async fn verbose_sample_upgrade(config: &Config) -> RecordingReporter {
         let mut reporter = RecordingReporter::default();
-        handle_upgrade_installed_target_with_reporter(
+        let prepared = prepare_test_upgrade(config, Some("sample"), false, true)
+            .await
+            .unwrap();
+        handle_upgrade_installed_target_with_prepared_reporter(
             config,
-            Some("sample"),
-            false,
             true,
-            true,
-            false,
+            prepared,
             &mut reporter,
         )
         .await

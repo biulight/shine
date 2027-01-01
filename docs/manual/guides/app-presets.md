@@ -53,16 +53,24 @@ shine app install starship --replace-managed --dry-run
 shine app install starship --replace-managed
 ```
 
-For static whole-file copies, a symbolic link at the installed path blocks updates and
-reinstallation, even with `--replace-managed`. This includes broken links. Check where the link
-points before deciding whether to restore a regular file there. This check applies to the file
-itself, so a parent directory can still be a symbolic link.
+A symbolic link at the destination, even a broken one, blocks any reinstall, upgrade or
+`--prune-stale` operation that would write or remove the file. This includes JSON merges.
+`--replace-managed` cannot override this check. Inspect the link target before deciding whether
+to restore a regular file there. A parent directory can still be a symbolic link.
+If the preset changed a file’s administrator requirements and either the file or all its
+previously managed JSON keys are missing, restore the preset’s original permission declaration
+before retrying the installation or upgrade.
 
 If a preset changes an installed file’s destination, run `shine upgrade app/<CATEGORY>` to review
 the move. Reinstalling stops at this point so the old file and its backup remain available.
 
 To remove unchanged files no longer declared by the preset, add `--prune-stale` to the upgrade
-command you review. Modified files remain preserved.
+command you review. Modified files remain preserved. If one category takes over a path from
+another and either needs administrator access, `shine upgrade --prune-stale --skip-admin`
+defers both categories. To review the transfer, rerun the command without `--skip-admin`.
+If the replacement requires manual generation or a JSON merge with administrator access,
+upgrade leaves the old file in place. Review the old category's removal separately before
+installing the new category.
 
 ### Understand configuration changes {#configuration-transforms}
 
@@ -77,7 +85,9 @@ discards all choices from that review.
 
 Shine remembers your choice. An unattended upgrade with `--yes` reports new personal settings
 and keeps them. Reinstalling with `--replace-managed` also preserves personal keys.
-Use `shine app info <CATEGORY>` to see ownership. To reconsider personal keys that the preset
+Use `shine app info <CATEGORY>` to see ownership. If Shine reports that only personal keys
+remain for a missing JSON file, run `shine upgrade app/<CATEGORY>` to update the installation
+record without recreating the file. To reconsider personal keys that the preset
 still declares, run an interactive upgrade, even if the category is already up to date:
 
 ```bash
@@ -114,7 +124,9 @@ generators in the category. Missing inputs can cause installation to replace a g
 file with the preset’s static copy.
 
 Installation can run both automatic and manual generators. Routine upgrades run only
-automatic generators. Use `refresh` to rerun a manual generator.
+automatic generators. If the trigger is missing, an upgrade keeps the last generated file
+and may use the static fallback for a new file. Restore the input and retry the upgrade
+to regenerate the file. Use `refresh` to rerun a manual generator.
 
 ### Connect configuration to the application {#build-helper-resources}
 
@@ -125,10 +137,11 @@ shine app artifact apply <CATEGORY>
 ```
 
 This can change application settings. Follow the preset's instructions and review the plan. Some
-presets also reload the application automatically after installation or upgrade changes files;
-unchanged categories do not trigger these actions. Check any reported failures. A failed follow-up
-action does not stop installation or upgrades for other categories; use `shine upgrade --verbose`
-when you need successful output that the preset makes available.
+presets reload the application after an install or upgrade. If any file in a category fails
+to install or upgrade, Shine skips that category's reload. Resolve the failure and retry.
+If the retry leaves all files unchanged, reload the application manually.
+A failed follow-up action does not stop other categories. Use `shine upgrade --verbose` to see
+successful output that the preset makes available.
 
 To write these scripts, see [Author and publish presets](./author-presets.md#application-artifact-runtimes).
 
@@ -178,8 +191,10 @@ problem and repeat the command. Do not delete installation records or backups to
 ## Resolve conflicts and interruptions
 
 If another App operation is running, wait for it to finish. If Shine reports that files or settings
-changed after review, review a new plan. A failed installation can leave some files installed;
-check the reported results before retrying.
+changed after review, review a new plan. If installation or upgrade stops partway through,
+check which changes took effect before retrying. Recovery leaves completed changes in
+place, including removal of stale files. It does not run skipped post-upgrade
+actions. If the preset normally reloads your application, check whether you need to restart it.
 
 Check that the new path is free before approving a move. For whole-file copies, local edits to
 the old file block the move. For JSON merge, local edits to managed keys block the move.
@@ -189,7 +204,8 @@ A missing or changed backup may need manual repair. `shine app recover` cannot r
 generated-file move.
 
 If a static file changes both destination and install mode, uninstall the old installation before
-installing at the new path.
+installing at the new path. To switch between whole-file copy and JSON merge at the same path,
+keep the original administrator requirements until the switch is complete.
 
 To switch from JSON merge to whole-file copy, first save any settings outside Shine’s managed
 keys and remove them from the destination. If you previously kept a key personal, review the
@@ -208,14 +224,24 @@ shine app recover
 
 Review the recovery plan and any administrator access it requests. Recovery completes or rolls back
 the operation only when the affected files still match the recorded state. It preserves later
-changes, including unrelated JSON settings, and stops on conflicts. Back up and inspect the named
-paths before resolving them. Recovery files can contain sensitive configuration; do not edit or
-delete recovery state manually. After resolving a conflict, run recovery again and review the new plan.
+changes, including unrelated JSON settings, and stops on conflicts. If a switch between whole-file
+copy and JSON merge was interrupted, even a change to a personal key can block rollback.
+Back up and inspect the named files before resolving conflicts. Recovery files can contain
+sensitive configuration. Do not edit or delete recovery state manually. After resolving a conflict,
+run recovery again and review the new plan.
 
 If Shine finds both private-secret and ordinary file journals, it handles secret files first. If a
 missing App fingerprint key is reported, restore it from a backup of the same configuration directory.
 If the ordinary journal remains, run `shine app recover` again and approve its plan separately.
 Automation can use `--yes` after review (one transaction per invocation).
+
+If an interrupted upgrade removed a category’s last installation record, `shine upgrade`
+will no longer select it. After recovery, preview `shine app install <category> --dry-run`.
+Check the destinations before reinstalling the category.
+
+If an upgrade stops while adding a JSON file that requires administrator access, the file
+may exist without an installation record. `shine app recover` cannot undo that write.
+Back up the file and review `shine app install <category> --dry-run` before reinstalling.
 
 ### Downgrade or migrate an older preset {#upgrade-and-downgrade}
 

@@ -2,6 +2,7 @@
 //! or unambiguous preset targets and delegate to the corresponding handler.
 
 use anyhow::{Result, bail};
+use shine_core::runtime::CoreRuntime;
 
 use crate::config::Config;
 use crate::output::escape_controls;
@@ -108,8 +109,8 @@ pub async fn handle_uninstall_shim_approved(
     }
 }
 
-pub(crate) async fn resolve_preset_kind(
-    config: &Config,
+pub(crate) fn resolve_preset_kind<H>(
+    runtime: &CoreRuntime<H>,
     target: &str,
 ) -> Result<(PresetKind, String)> {
     let (explicit_kind, target) = parse_preset_target(target)?;
@@ -118,7 +119,7 @@ pub(crate) async fn resolve_preset_kind(
     } else {
         target
     };
-    match resolve_shim_target(config, explicit_kind, category).await? {
+    match resolve_category(runtime, explicit_kind, category)? {
         ShimResolution::Found(kind) => Ok((kind, category.to_string())),
         ShimResolution::Conflict => bail_ambiguous(category),
         ShimResolution::Missing => bail_shim_missing(category),
@@ -173,6 +174,14 @@ async fn resolve_shim_target(
         return Ok(ShimResolution::Found(PresetKind::Shell));
     }
     let runtime = crate::core_runtime::from_config(config).await?;
+    resolve_category(&runtime, explicit_kind, category)
+}
+
+fn resolve_category<H>(
+    runtime: &CoreRuntime<H>,
+    explicit_kind: Option<PresetKind>,
+    category: &str,
+) -> Result<ShimResolution> {
     let shell_matches = explicit_kind != Some(PresetKind::App)
         && runtime.presets().contains_category("shell", category)
         && !runtime.shell_categories(Some(category))?.is_empty();

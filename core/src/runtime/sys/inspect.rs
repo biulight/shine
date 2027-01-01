@@ -8,7 +8,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         &self,
         os_id: &str,
     ) -> Result<(Vec<SysInstalledRow>, Vec<SysUpdateRow>, LifecycleResultV1)> {
-        let manifest = load_manifest_with_host(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         let recorded = manifest
             .entries
             .iter()

@@ -282,22 +282,7 @@ async fn run_command(cli: Cli) -> Result<()> {
             cmd.skip_admin,
         )
         .await
-        .map_err(|error| {
-            if !cmd.skip_admin
-                && error.chain().any(|e| {
-                    let cause = e.to_string().to_ascii_lowercase();
-                    ["administrator", "elevation", "sudo", "permission denied"]
-                        .iter()
-                        .any(|s| cause.contains(s))
-                })
-            {
-                error.context(
-                    "Run shine upgrade --skip-admin to upgrade without administrator access.",
-                )
-            } else {
-                error
-            }
-        }),
+        .map_err(|error| cli::privilege::skip_admin_hint(error, cmd.skip_admin)),
         Commands::Preset { command } => preset::dispatch(&config, command).await,
         Commands::List { available, kind } => {
             if available {

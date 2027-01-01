@@ -6,6 +6,24 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(windows)]
+#[path = "support/windows_tools.rs"]
+mod windows_tools;
+
+#[cfg(windows)]
+#[test]
+fn isolated_windows_path_keeps_native_tools_and_omits_mise_shims() {
+    let path = r"C:\local\Mise\Shims\;C:\bin;C:\mise\installs\bun\1.4.4\bin;C:\other\shims";
+    let mut command = Command::new("unused");
+    command.env("PATH", path);
+    windows_tools::isolate_path(&mut command);
+    let expected = r"C:\bin;C:\mise\installs\bun\1.4.4\bin;C:\other\shims";
+    assert_eq!(
+        command.get_envs().next().unwrap().1,
+        Some(expected.as_ref())
+    );
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -80,6 +98,12 @@ impl Fixture {
         command.args(args);
         self.run_command(command)
     }
+    #[track_caller]
+    fn run_stdout(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        success(&output);
+        stdout(&output)
+    }
     fn run_implicit(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
         self.configure_command(&mut command)
@@ -93,6 +117,8 @@ impl Fixture {
         self.configure_command(&mut command).output().unwrap()
     }
     fn configure_command<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        #[cfg(windows)]
+        windows_tools::isolate_path(command);
         // Share the real operation lock across this fixture's commands only.
         let temp = self.0.join("tmp");
         command
@@ -132,6 +158,7 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[track_caller]
 fn success(output: &Output) {
     assert!(output.status.success(), "{output:?}");
 }
@@ -382,9 +409,7 @@ fn shell_snapshot_diffs_follow_all_selected_commands_in_each_category() {
         vec!["update", "--diff"],
         vec!["update", "--verbose", "--diff"],
     ] {
-        let output = fixture.run(&args);
-        success(&output);
-        let text = stdout(&output);
+        let text = fixture.run_stdout(&args);
         let targeted = args.iter().any(|arg| arg.starts_with("shell/alpha"));
         let single = args.contains(&"shell/alpha/alpha-second");
         let categories: &[&str] = if targeted {
@@ -438,9 +463,7 @@ fn shell_snapshot_diffs_follow_all_selected_commands_in_each_category() {
         ),
     )
     .unwrap();
-    let output = fixture.run(&["update", "--verbose", "--diff"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["update", "--verbose", "--diff"]);
     let first = text.find("  ↑  alpha/alpha-first ").unwrap();
     let preserved = text.find("  !  alpha/alpha-second ").unwrap();
     let snapshot = text.find("Category snapshot: shell/alpha").unwrap();
@@ -648,9 +671,7 @@ fn shell_snapshot_diffs_deduplicate_aliases_and_preserve_rendered_changes() {
             vec!["update", "--verbose", "--diff"],
             vec!["update", "shell/demo/second", "--diff"],
         ] {
-            let output = fixture.run(&args);
-            success(&output);
-            let text = stdout(&output);
+            let text = fixture.run_stdout(&args);
             assert_eq!(
                 text.matches("+# MODIFIED @@VALUE@@").count(),
                 1,
@@ -709,9 +730,7 @@ fn shell_snapshot_diffs_deduplicate_aliases_and_preserve_rendered_changes() {
             );
             assert_ne!(distinct, metadata);
             fs::write(preset.join("shine.toml"), distinct).unwrap();
-            let output = fixture.run(&["update", "demo", "--diff"]);
-            success(&output);
-            let text = stdout(&output);
+            let text = fixture.run_stdout(&["update", "demo", "--diff"]);
             assert_eq!(text.matches("--- Diff:").count(), 2, "{text}");
             assert!(text.contains("+\"MODIFIED after\""), "{text}");
             assert!(
@@ -1139,18 +1158,14 @@ fn shell_info_hints_preserve_category_arguments_before_and_after_install() {
         success(&fixture.run(&["trust", "grant", &target, "--yes"]));
         success(&fixture.run(&["shell", "install", "--yes", "--", &selector]));
         let receipt = fs::read(fixture.0.join("state/shell-manifest.toml")).unwrap();
-        let info = fixture.run(&["shell", "info", "--", category]);
-        success(&info);
-        let text = stdout(&info);
+        let text = fixture.run_stdout(&["shell", "info", "--", category]);
         assert!(
             text.ends_with("  ✓  tool  [up-to-date]\n       never executed\n"),
             "{text}"
         );
 
         fs::write(preset.join(script), "# Changed since installation\n").unwrap();
-        let info = fixture.run(&["shell", "info", "--", category]);
-        success(&info);
-        let text = stdout(&info);
+        let text = fixture.run_stdout(&["shell", "info", "--", category]);
         assert!(text.contains("  ↑  tool  [update available]\n"), "{text}");
         assert_hint_argv(
             hint(&text, "Run `", "` to apply available updates."),
@@ -1212,9 +1227,7 @@ fn app_and_trust_hints_preserve_literal_category_arguments() {
             hint(&stdout(&info), "Run `", "` to install."),
             &["shine", "install", &target],
         );
-        let inspect = fixture.run(&["trust", "inspect", &target]);
-        success(&inspect);
-        let text = stdout(&inspect);
+        let text = fixture.run_stdout(&["trust", "inspect", &target]);
         let grant = text
             .lines()
             .find(|line| line.trim_start().starts_with("shine trust grant "))
@@ -1238,9 +1251,7 @@ fn app_and_trust_hints_preserve_literal_category_arguments() {
             &["shine", "upgrade", &target],
         );
         fs::write(fixture.0.join("destination/config.txt"), "user edit\n").unwrap();
-        let info = fixture.run(&["app", "info", category]);
-        success(&info);
-        let text = stdout(&info);
+        let text = fixture.run_stdout(&["app", "info", category]);
         assert!(
             text.contains("  ~  config.txt  [user modified]\n"),
             "{text}"
@@ -1459,9 +1470,7 @@ fn installed_app_queries_ignore_uninstalled_conflicts_and_their_generators() {
         &["info", "config.txt", "--verbose"],
         &["update", "config.txt"],
     ] {
-        let out = f.run(args);
-        success(&out);
-        let text = stdout(&out);
+        let text = f.run_stdout(args);
         assert!(text.contains("demo"), "{args:?} {text}");
         assert!(
             !text.contains("unused") && !text.contains("destination occupied"),
@@ -1818,9 +1827,7 @@ fn leading_hyphen_uninstall_hints_reach_the_cli_parser_without_changing_state() 
         vec!["update"],
         vec!["upgrade", "app/-demo", "--yes"],
     ] {
-        let output = fixture.run(&args);
-        success(&output);
-        let text = stdout(&output);
+        let text = fixture.run_stdout(&args);
         let command = hint(&text, "Preview uninstall: ", "");
         let argv: Vec<_> = command.split_whitespace().collect();
         cli::commands::Cli::try_parse_from(&argv).unwrap();
@@ -2264,9 +2271,7 @@ fn manual_install_hint_protects_existing_generated_siblings_even_for_a_file_targ
         &["info", "app/demo/added.txt", "--run-generators"],
         &["app", "info", "demo", "--run-generators"],
     ] {
-        let out = fixture.run(args);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(args);
         assert!(
             text.contains("OLD_TRIGGER")
                 && text.contains("manual.txt")
@@ -2283,6 +2288,37 @@ fn manual_install_hint_protects_existing_generated_siblings_even_for_a_file_targ
 }
 
 #[test]
+fn missing_auto_trigger_preserves_installed_output_in_checks_and_upgrade() {
+    let f = Fixture::installed_app_with_generator();
+    let meta = f.0.join("state/presets/app/demo/shine.toml");
+    let metadata = fs::read_to_string(&meta)
+        .unwrap()
+        .replace("auto = false", "auto = true");
+    fs::write(&meta, &metadata).unwrap();
+    fs::write(meta.with_file_name("manual.txt"), "unused fallback").unwrap();
+    fs::write(f.0.join("state/config.toml"), "schema_version = 3").unwrap();
+    success(&f.run(&["trust", "grant", "app/demo", "--yes"]));
+    let receipt = f.app_manifest_bytes();
+    for args in [
+        &["update", "app/demo", "--run-generators"][..],
+        &["app", "info", "demo", "--run-generators"],
+    ] {
+        let text = f.run_stdout(args);
+        assert!(
+            text.contains("missing trigger input") && text.contains("ENABLE"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("unused fallback") && !text.contains("update available"),
+            "{text}"
+        );
+    }
+    success(&f.run(&["upgrade", "app/demo", "--yes"]));
+    f.assert_manual_app_unchanged(&receipt, &metadata);
+    assert!(!f.0.join("generator-ran").exists());
+}
+
+#[test]
 fn manual_blank_trigger_never_runs_or_promises_refresh() {
     let fixture = Fixture::installed_app_with_generator();
     success(&fixture.run(&["trust", "grant", "app/demo", "--yes"]));
@@ -2293,9 +2329,7 @@ fn manual_blank_trigger_never_runs_or_promises_refresh() {
             format!("schema_version = 3\n[env]\nENABLE = '{value}'\n"),
         )
         .unwrap();
-        let out = fixture.run(&["update", "app/demo/manual.txt", "--run-generators"]);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(&["update", "app/demo/manual.txt", "--run-generators"]);
         assert!(
             text.contains("missing trigger input") && text.contains("ENABLE"),
             "{text}"
@@ -2336,9 +2370,7 @@ fn manual_json_inspection_distinguishes_occupied_keys_and_receipt_only_moves() {
         &["info", "app/demo", "--run-generators"],
         &["app", "info", "demo", "--run-generators"],
     ] {
-        let out = fixture.run(args);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(args);
         assert!(
             text.contains("Review ownership") && !text.contains("shine app refresh"),
             "{text}"
@@ -2357,9 +2389,7 @@ fn manual_json_inspection_distinguishes_occupied_keys_and_receipt_only_moves() {
     for moved in [false, true] {
         let target = if moved { "target = 'moved'\n" } else { "" };
         fs::write(&meta, format!("{personal}{target}{generator}")).unwrap();
-        let out = fixture.run(&["update", "--verbose", "--diff", "--run-generators"]);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(&["update", "--verbose", "--diff", "--run-generators"]);
         assert!(
             !text.contains("missing trigger")
                 && !text.contains("shine app refresh")
@@ -2419,9 +2449,7 @@ fn manual_inspection_distinguishes_new_moved_and_untriggered_files() {
         ] {
             let mut args = args.to_vec();
             args.push("--run-generators");
-            let out = fixture.run(&args);
-            success(&out);
-            let text = stdout(&out);
+            let text = fixture.run_stdout(&args);
             assert!(
                 !text.contains("shine app refresh")
                     && !text.contains("shine upgrade app/demo")
@@ -2506,9 +2534,7 @@ fn manual_inspection_keeps_fallback_refresh_and_static_update_beside_unavailable
     ] {
         let mut args = args.to_vec();
         args.push("--run-generators");
-        let out = fixture.run(&args);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(&args);
         assert!(
             text.contains("shine app refresh demo manual.txt")
                 && !text.contains("shine app install demo")
@@ -2774,9 +2800,7 @@ fn shell_catalog_lists_only_command_summaries_and_missing_runtimes() {
     )
     .unwrap();
     fs::write(empty.join("hidden.ts"), "// Unsupported command\n").unwrap();
-    let output = fixture.run(&["shell", "list"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["shell", "list"]);
     assert!(text.contains("No shell preset categories found."), "{text}");
     assert!(!text.contains("hidden-category"), "{text}");
 
@@ -2844,9 +2868,7 @@ fn shell_catalog_summaries_align_unicode_names() {
         )
         .unwrap();
     }
-    let output = fixture.run(&["shell", "list"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["shell", "list"]);
     let widths: Vec<_> = text
         .lines()
         .filter_map(|line| {
@@ -3440,9 +3462,7 @@ fn static_app_blocks_final_links_without_following_or_restoring_them() {
                 &["update", "--diff"],
                 &["update", "app/demo", "--diff"],
             ] {
-                let out = f.run(args);
-                success(&out);
-                let text = stdout(&out);
+                let text = f.run_stdout(args);
                 assert!(
                     text.contains("symbolic link")
                         && !text.contains("destination missing")
@@ -3477,6 +3497,134 @@ fn static_app_blocks_final_links_without_following_or_restoring_them() {
 }
 
 #[test]
+fn app_info_prefers_upgrade_for_missing_static_sibling() {
+    for (partial, expand) in [(false, false), (true, false), (true, true)] {
+        let f = if partial {
+            let f = Fixture::new();
+            f.app(true);
+            f
+        } else {
+            Fixture::installed_app_with_generator()
+        };
+        let dir = f.0.join("state/presets/app/demo");
+        let meta = dir.join("shine.toml");
+        let mut settings = fs::read_to_string(&meta)
+            .unwrap()
+            .replace("auto = false", "auto = true");
+        if partial {
+            settings = settings.replace(
+                "source = 'config.txt'",
+                "source = 'config.txt'\ninstall_mode='json-merge'\nmanaged_keys=['x']",
+            );
+            fs::write(dir.join("config.txt"), br#"{"x":1}"#).unwrap();
+        }
+        fs::write(&meta, settings).unwrap();
+        fs::write(f.0.join("state/config.toml"), "schema_version=3\n").unwrap();
+        let missing = f.0.join("destination/config.txt");
+        if partial {
+            f.run_stdout(&["install", "app/demo", "--yes"]);
+            fs::write(&missing, br#"{"personal":4}"#).unwrap();
+            if expand {
+                let old = fs::read_to_string(&meta).unwrap();
+                fs::write(&meta, old.replace("['x']", "['x','y','personal']")).unwrap();
+                fs::write(dir.join("config.txt"), br#"{"x":1,"y":2,"personal":8}"#).unwrap();
+            }
+        } else {
+            fs::remove_file(&missing).unwrap();
+        }
+        fs::write(dir.join("manual.txt"), "fallback").unwrap();
+        for args in [
+            &["app", "info", "demo"][..],
+            &["update", "app/demo/config.txt"],
+        ] {
+            let text = f.run_stdout(args);
+            assert!(
+                text.contains("shine upgrade app/demo") && !text.contains("shine install"),
+                "{text}"
+            );
+            if partial {
+                assert!(text.contains("missing managed keys"), "{text}");
+            }
+        }
+        f.run_stdout(&["upgrade", "app/demo", "--yes"]);
+        let bytes = fs::read(missing).unwrap();
+        if partial {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                if expand {
+                    serde_json::json!({"x":1,"y":2,"personal":4})
+                } else {
+                    serde_json::json!({"x":1,"personal":4})
+                }
+            );
+        } else {
+            assert_eq!(bytes, b"static-v1\n");
+        }
+        assert_eq!(
+            fs::read(f.0.join("destination/manual.txt")).unwrap(),
+            b"manual-v1\n"
+        );
+        assert!(!f.0.join("generator-ran").exists());
+    }
+}
+
+fn assert_restore_privilege_conflict(f: &Fixture) {
+    let meta = f.0.join("state/presets/app/demo/shine.toml");
+    let settings = fs::read_to_string(&meta).unwrap();
+    fs::write(
+        &meta,
+        settings.replace(
+            "source = 'config.txt'",
+            "source = 'config.txt'\nrequires_admin=true",
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["app", "info", "demo"][..],
+        &["update", "app/demo/config.txt"],
+        &["update", "app/demo"],
+        &["update"],
+    ] {
+        let text = f.run_stdout(args);
+        assert!(
+            text.contains("original administrator requirements")
+                && !text.contains("shine install")
+                && !text.contains("shine upgrade app/demo"),
+            "{text}"
+        );
+    }
+    let preview = f.run(&["install", "app/demo", "--dry-run"]);
+    assert!(
+        !preview.status.success()
+            && String::from_utf8_lossy(&preview.stderr).contains("managed keys"),
+        "{preview:?}"
+    );
+    fs::write(meta, settings).unwrap();
+}
+
+#[test]
+fn missing_managed_keys_require_the_original_privilege() {
+    let f = Fixture::new();
+    f.app(false);
+    let dir = f.0.join("state/presets/app/demo");
+    let meta = dir.join("shine.toml");
+    let settings = fs::read_to_string(&meta).unwrap().replace(
+        "source = 'config.txt'",
+        "source = 'config.txt'\ninstall_mode='json-merge'\nmanaged_keys=['x']",
+    );
+    fs::write(&meta, &settings).unwrap();
+    fs::write(dir.join("config.txt"), br#"{"x":1}"#).unwrap();
+    f.run_stdout(&["install", "app/demo", "--yes"]);
+    let dest = f.0.join("destination/config.txt");
+    let personal = br#"{"personal":4}"#;
+    fs::write(&dest, personal).unwrap();
+    let before = f.app_manifest_bytes();
+    assert_restore_privilege_conflict(&f);
+    assert_eq!(f.app_manifest_bytes(), before);
+    assert_eq!(fs::read(dest).unwrap(), personal);
+}
+
+#[test]
 fn missing_static_app_is_reported_before_restore_and_keeps_original_backup() {
     for backup in [false, true] {
         let f = Fixture::new();
@@ -3491,6 +3639,9 @@ fn missing_static_app_is_reported_before_restore_and_keeps_original_backup() {
             let before = f.app_manifest_bytes();
             fs::remove_file(&dest).unwrap();
             fs::write(f.0.join("state/presets/app/demo/config.txt"), desired).unwrap();
+            if !backup && desired == "static-v1\n" {
+                assert_restore_privilege_conflict(&f);
+            }
             for args in [
                 &["update"][..],
                 &["update", "--diff"],
@@ -3498,9 +3649,7 @@ fn missing_static_app_is_reported_before_restore_and_keeps_original_backup() {
                 &["update", "app/demo"],
                 &["update", "app/demo/config.txt", "--verbose"],
             ] {
-                let out = f.run(args);
-                success(&out);
-                let text = stdout(&out);
+                let text = f.run_stdout(args);
                 assert!(
                     text.contains("destination missing") && text.contains("shine upgrade app/demo"),
                     "{args:?} {text}"
@@ -3550,9 +3699,7 @@ fn update_query_reports_only_user_modified_files_that_would_relocate() {
         &["update", "--verbose"],
         &["update", "app/demo"],
     ] {
-        let out = fixture.run(args);
-        success(&out);
-        let text = stdout(&out);
+        let text = fixture.run_stdout(args);
         let skipped = text
             .lines()
             .filter(|line| line.contains("relocation skipped"))
@@ -4274,23 +4421,22 @@ async fn verbose_status_keeps_retired_sys_entries() {
             "[[entries]]\nos_id = {os_id:?}\nitem_id = {id:?}\nlabel = {label:?}\nstatus = 'updated'\nupdated_at = '1'\nmanaged = true\n[entries.receipt]\ndriver = 'managed-file'\nversion = 1\ndestination = {:?}\ncontent_hash = {}\nprivileged = false\n", destination.to_str().unwrap(), shine_core::install::hash_content(content)
         ));
     }
-    fs::write(preset.join("shine.toml"), metadata).unwrap();
     fs::write(fixture.0.join("state/sys-manifest.toml"), &receipt).unwrap();
-    let listed = fixture.run(&["list"]);
-    success(&listed);
-    assert!(
-        stdout(&listed).lines().any(|line| line.trim() == "demo"),
-        "{listed:?}"
-    );
-    for args in [&["update", "--verbose"][..], &["update", "--diff"]] {
-        let out = fixture.run(args);
+    for (declarations, flag) in [(metadata, "--verbose"), (remaining_metadata, "--diff")] {
+        fs::write(preset.join("shine.toml"), declarations).unwrap();
+        let listed = fixture.run(&["list"]);
+        success(&listed);
+        assert!(
+            stdout(&listed).lines().any(|line| line.trim() == "demo"),
+            "{listed:?}"
+        );
+        let out = fixture.run(&["update", flag]);
         success(&out);
         assert!(!stdout(&out).contains("update available"), "{out:?}");
         assert_eq!(
             fs::read_to_string(fixture.0.join("state/sys-manifest.toml")).unwrap(),
             receipt
         );
-        fs::write(preset.join("shine.toml"), &remaining_metadata).unwrap();
     }
 }
 
@@ -4337,9 +4483,7 @@ description = 'Launch agent configuration.'
             .join("home/.config/example-app-extra/LaunchAgents/example.plist"),
     )
     .unwrap();
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(
         text.contains(concat!(
             "  Destination  ~/.config/example-app\n",
@@ -4364,9 +4508,7 @@ description = 'Launch agent configuration.'
     )
     .unwrap();
     fs::write(legacy.join("startup"), "startup settings\n").unwrap();
-    let output = fixture.run(&["app", "info", "legacy"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "legacy"]);
     assert!(!text.contains("Destination"), "{text}");
     assert!(
         text.contains(concat!(
@@ -4386,9 +4528,7 @@ description = 'Launch agent configuration.'
 fn app_info_summarizes_observed_states_and_only_suggests_applicable_actions() {
     let fixture = Fixture::new();
     fixture.app(false);
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(
         text.ends_with("  2 not installed\n  Run `shine install app/demo` to install.\n"),
         "{text}"
@@ -4396,9 +4536,7 @@ fn app_info_summarizes_observed_states_and_only_suggests_applicable_actions() {
 
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
     let receipt = fixture.app_manifest_bytes();
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(text.ends_with("  2 up to date\n"), "{text}");
 
     fixture.app(true);
@@ -4418,9 +4556,7 @@ fn app_info_summarizes_observed_states_and_only_suggests_applicable_actions() {
     );
 
     fs::remove_file(fixture.0.join("destination/manual.txt")).unwrap();
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(
         text.contains("  !  manual.txt  [missing on disk]\n"),
         "{text}"
@@ -4460,9 +4596,7 @@ fn app_info_reports_stale_destination_ownership_before_suggesting_replacement() 
     let receipt = fixture.0.join("state/app-manifest.toml");
     let before = fs::read(&receipt).unwrap();
 
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(
         text.contains("  !  renamed.txt  [destination occupied]  → manual.txt\n"),
         "{text}"
@@ -4493,9 +4627,7 @@ fn app_list_shares_category_summaries_and_preserves_installed_views() {
     fs::create_dir_all(&solo).unwrap();
     fs::write(solo.join("settings.txt"), "# Standalone settings.\n").unwrap();
 
-    let output = fixture.run(&["app", "list"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "list"]);
     assert!(text.starts_with("◈ Preset Source"), "{text}");
     assert!(!text.contains("Shell Deployment"), "{text}");
     assert!(
@@ -4511,9 +4643,7 @@ fn app_list_shares_category_summaries_and_preserves_installed_views() {
     success(&output);
     assert_eq!(stdout(&output), text);
 
-    let output = fixture.run(&["app", "info", "demo"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "demo"]);
     assert!(text.contains("  Files        2\n"), "{text}");
     assert!(
         text.contains("  ✗  config.txt  [not installed]\n"),
@@ -4523,17 +4653,41 @@ fn app_list_shares_category_summaries_and_preserves_installed_views() {
     assert!(!fixture.0.join("destination").exists());
 
     success(&fixture.run(&["app", "install", "demo", "--yes"]));
-    let output = fixture.run(&["list"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["list"]);
     assert!(text.ends_with("==> App Configs\ndemo\n"), "{text}");
 
-    let output = fixture.run(&["update", "--verbose", "--diff"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["update", "--verbose", "--diff"]);
     for label in ["demo/config.txt", "demo/manual.txt"] {
         assert!(text.contains(label), "{text}");
     }
+}
+
+async fn overview_sys_manifest(root: PathBuf) -> PathBuf {
+    let os = cli::sys::detect_os_id().await.unwrap();
+    let provider = match os.as_str() {
+        "windows" => "winget",
+        "arch" => "pacman",
+        "ubuntu" => "apt",
+        _ => "homebrew",
+    };
+    let sys = root.join("sys").join(os);
+    fs::create_dir_all(&sys).unwrap();
+    let path = sys.join("shine.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"version = 2
+description = 'sys-before'
+[[items]]
+id = 'example'
+label = 'Example system item'
+detect = {{ kind = 'path', path = '~/.present' }}
+install = {{ kind = 'package', provider = '{provider}', package = 'example' }}
+"#
+        ),
+    )
+    .unwrap();
+    path
 }
 
 #[tokio::test]
@@ -4552,17 +4706,7 @@ async fn available_overview_prints_one_source_header_and_reuses_scoped_catalogs(
     let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
     fs::write(shell.join(script), "# Shell command summary.\n").unwrap();
 
-    let os = cli::sys::detect_os_id().await.unwrap();
-    let sys = state.join("presets/sys").join(os);
-    fs::create_dir_all(&sys).unwrap();
-    let sys_manifest = sys.join("shine.toml");
-    fs::write(
-        &sys_manifest,
-        "version = 2\n[[items]]\nid = 'example'\nlabel = 'Example system item'\nmode = 'managed'\n\
-         driver = 'managed-file'\n[items.config]\nsource = 'example.txt'\ntarget = '~/.example'\n",
-    )
-    .unwrap();
-    fs::write(sys.join("example.txt"), "fixture\n").unwrap();
+    let sys_manifest = overview_sys_manifest(state.join("presets")).await;
 
     let run = |args: &[&str]| {
         let output = fixture.run(args);
@@ -4578,6 +4722,7 @@ async fn available_overview_prints_one_source_header_and_reuses_scoped_catalogs(
     let (_, app_body) = app.split_once("\n\n").unwrap();
     let sys = run(&["sys", "list"]);
     let (_, sys_body) = sys.split_once("\n\n").unwrap();
+    assert!(sys_body.contains("example"), "{sys_body}");
     assert_eq!(run(&["list", "--available", "sys"]), sys);
 
     let overview = run(&["list", "--available"]);
@@ -4613,16 +4758,10 @@ async fn available_overview_keeps_its_snapshot_when_sources_change_between_secti
     )
     .unwrap();
     let app = state.join("presets/app/before");
-    let sys = state
-        .join("overlay/sys")
-        .join(cli::sys::detect_os_id().await.unwrap());
     fs::create_dir_all(&app).unwrap();
     fs::write(app.join("file.txt"), "config").unwrap();
-    fs::create_dir_all(&sys).unwrap();
-    let manifest = sys.join("shine.toml");
-    let before = "version = 2\ndescription = 'sys-before'\n[[items]]\nid = 'example'\nlabel = 'Example'\nmode = 'managed'\ndriver = 'managed-file'\n[items.config]\nsource = 'file.txt'\ntarget = '~/.example'\n";
-    fs::write(&manifest, before).unwrap();
-    fs::write(sys.join("file.txt"), "sys").unwrap();
+    let manifest = overview_sys_manifest(state.join("overlay")).await;
+    let before = fs::read_to_string(&manifest).unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_shine"));
     let mut child = fixture
@@ -4646,11 +4785,9 @@ async fn available_overview_keeps_its_snapshot_when_sources_change_between_secti
     let mut rest = String::new();
     output.read_to_string(&mut rest).unwrap();
     assert!(child.wait().unwrap().success());
-    assert!(rest.contains("  before\n") && rest.contains("sys-before"));
-    let next = fixture.run(&["list", "--available"]);
-    success(&next);
-    let text = stdout(&next);
-    assert!(text.contains("  after\n") && text.contains("sys-after"));
+    assert!(rest.contains("  before\n") && rest.contains("sys-before") && rest.contains("example"));
+    let text = fixture.run_stdout(&["list", "--available"]);
+    assert!(text.contains("  after\n") && text.contains("sys-after") && text.contains("example"));
 }
 
 fn assert_update_columns(fixture: &Fixture, verbose_diff_marker: &str) {
@@ -4659,9 +4796,7 @@ fn assert_update_columns(fixture: &Fixture, verbose_diff_marker: &str) {
         (&["update", "--verbose"][..], "update available"),
         (&["update", "--verbose", "--diff"][..], verbose_diff_marker),
     ] {
-        let output = fixture.run(args);
-        success(&output);
-        let text = stdout(&output);
+        let text = fixture.run_stdout(args);
         let widths: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("  ↑  "))
@@ -4692,9 +4827,7 @@ fn app_catalog_and_update_columns_use_unicode_display_width() {
         }
         fs::write(preset.join("shine.toml"), metadata).unwrap();
     }
-    let output = fixture.run(&["app", "list"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "list"]);
     let widths: Vec<_> = text
         .lines()
         .filter_map(|line| {
@@ -4704,9 +4837,7 @@ fn app_catalog_and_update_columns_use_unicode_display_width() {
         .collect();
     assert_eq!(widths.len(), 3, "{text}");
     assert!(widths.iter().all(|width| *width == widths[0]), "{text}");
-    let output = fixture.run(&["app", "info", "abc"]);
-    success(&output);
-    let text = stdout(&output);
+    let text = fixture.run_stdout(&["app", "info", "abc"]);
     for source in ["abc.txt", "猫.txt", "e\u{301}.txt"] {
         assert!(
             text.contains(&format!("  ✗  {source}  [not installed]\n")),

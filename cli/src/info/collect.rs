@@ -77,7 +77,7 @@ pub(crate) fn app_info_file_from_inspection(
     file: shine_core::runtime::AppFileInspection,
 ) -> Option<AppInfoFile> {
     Some(AppInfoFile {
-        restore: file.status == FileStatus::Missing
+        restore: matches!(file.status, FileStatus::Missing | FileStatus::Partial)
             && shine_core::frontend::app_update_operation(&file)
                 == Some(shine_core::frontend::InspectionOperationV1::Upgrade),
         secret: file.secret,

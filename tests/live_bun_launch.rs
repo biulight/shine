@@ -6,6 +6,10 @@ use std::{
     sync::LazyLock,
 };
 
+#[path = "support/output.rs"]
+mod output;
+use output::{assert_failed_with, assert_stderr_contains};
+
 const PROBE: &str = r#"
 use std::{env, fs, io::Write, process::Command};
 fn main() {
@@ -245,6 +249,10 @@ impl Fixture {
             .current_dir(&self.root);
         command
     }
+    #[track_caller]
+    fn run_shine(&self, args: &[&str]) -> Output {
+        self.shine().args(args).output().unwrap()
+    }
     fn launcher(&self) -> Command {
         self.named_launcher("run")
     }
@@ -413,10 +421,7 @@ fn live_bun_empty_env_exit_codes_and_errors() {
     assert!(!fixture.launcher().output().unwrap().status.success());
     assert!(
         fixture
-            .shine()
-            .args(["__shell-launch", "shell/demo/run"])
-            .output()
-            .unwrap()
+            .run_shine(&["__shell-launch", "shell/demo/run"])
             .status
             .code()
             .is_some_and(|code| code != 0)
@@ -598,10 +603,7 @@ fn stage46_live_swap_blocks_publication_and_launch() {
         fs::rename(&b, &f.state).unwrap();
     });
     assert!(!out.status.success() && !started.exists(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("retry"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "retry");
     assert_eq!(files(&a), before);
     assert_eq!(files(&f.state), before);
     drop(held);
@@ -659,10 +661,7 @@ fn stage45_pending_recovery_after_lock_wait_prevents_render_and_start() {
     command.env("PROBE_BUN_STARTED", &started);
     let result = while_launch_waits(&f, command, || fs::write(&journal, "interrupted").unwrap());
     assert!(!result.status.success() && !started.exists());
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("failed to parse Shell operation journal"),
-        "{result:?}"
-    );
+    assert_stderr_contains(&result, "failed to parse Shell operation journal");
     assert_eq!(fs::read(&output).unwrap(), old);
     assert_eq!(fs::read(&journal).unwrap(), b"interrupted");
     fs::remove_file(journal).unwrap();
@@ -883,10 +882,7 @@ fn stage45_live_bun_releases_both_locks_before_decryption_and_never_reverts_a_pe
         );
         if matches!(outcome, Outcome::ReplacedRuntime) {
             assert!(!result.status.success() && !started.exists(), "{result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("retry"),
-                "{result:?}"
-            );
+            assert_stderr_contains(&result, "retry");
             assert_eq!(fs::read(&rendered).unwrap(), b"different installation");
             assert_eq!(
                 fs::read(f.root.join("original/rendered/shell/demo/run.ts")).unwrap(),
@@ -1122,10 +1118,7 @@ fn windows_bun_cmd_reports_missing_dependencies() {
         fs::rename(tools.join("hidden"), tools.join(binary)).unwrap();
         assert_eq!(out.status.code(), Some(127), "{out:?}");
         assert!(out.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(&format!("{name} was not found")),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, &format!("{name} was not found"));
     }
 }
 
@@ -1482,12 +1475,7 @@ fn stage43_live_bun_resolves_alias_before_parent_without_rewriting_resources() {
     assert!(f.launch_ok().contains("script=installed-template"));
     assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
     assert!(!f.root.join("rendered").exists());
-    f.assert_ok(
-        f.shine()
-            .args(["uninstall", "shell/demo/run", "--yes"])
-            .output()
-            .unwrap(),
-    );
+    f.assert_ok(f.run_shine(&["uninstall", "shell/demo/run", "--yes"]));
     assert!(!f.state.join("bin/run").exists());
 }
 
@@ -1516,12 +1504,9 @@ fn stage43_unknown_format_preserves_launcher_and_receipt() {
         &["uninstall", "shell/demo/run", "--yes"],
         &["self", "uninstall", "--dry-run"],
     ] {
-        let out = f.shine().args(args).output().unwrap();
+        let out = f.run_shine(args);
         assert!(!out.status.success(), "{args:?}: {out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("launcher format"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "launcher format");
         assert_eq!(fs::read_to_string(&manifest).unwrap(), broken);
         assert_eq!(fs::read(&launcher).unwrap(), bytes);
     }
@@ -2066,12 +2051,8 @@ fn stage44_native_live_executes_and_sources_in_the_callers_shell() {
         });
         fs::write(f.state.join("shine.env.toml"), "VALUE='updated'\n").unwrap();
         // Exercise the Fish handoff even on Unix runners without Fish.
-        let render = || {
-            f.shine()
-                .args(["__shell-render", "--source-command", "--", "shell/demo/run"])
-                .output()
-                .unwrap()
-        };
+        let render =
+            || f.run_shine(&["__shell-render", "--source-command", "--", "shell/demo/run"]);
         let file = f.state.join("rendered/shell/demo/run.sh");
         let launcher = f.state.join("bin/run");
         let original = fs::read(&launcher).unwrap();
@@ -2132,23 +2113,19 @@ fn stage44_reserved_bun_targets_stop_before_value_resolution() {
             let mut entry: shine_core::runtime::ShellManifest = toml::from_str(&original).unwrap();
             entry.entries[0].env = vec!["TOKEN=FIRST".into(), token.clone()];
             fs::write(&manifest, toml::to_string(&entry).unwrap()).unwrap();
-            let ordinary = f
-                .shine()
-                .args([
-                    "env",
-                    "run",
-                    "--no-workspace",
-                    "--with",
-                    "TOKEN=FIRST",
-                    "--with",
-                    &token,
-                    "--",
-                    "bun",
-                    "--no-install",
-                    "run.ts",
-                ])
-                .output()
-                .unwrap();
+            let ordinary = f.run_shine(&[
+                "env",
+                "run",
+                "--no-workspace",
+                "--with",
+                "TOKEN=FIRST",
+                "--with",
+                &token,
+                "--",
+                "bun",
+                "--no-install",
+                "run.ts",
+            ]);
             for out in [ordinary, f.launch_failure()] {
                 let err = String::from_utf8_lossy(&out.stderr);
                 assert!(
@@ -2178,15 +2155,8 @@ fn stage44_reserved_declarations_block_delivery_and_preserve_explicit_env_run() 
             original.replace("target = 'ALIAS'", &format!("target = '{reserved}'")),
         )
         .unwrap();
-        let out = f
-            .shine()
-            .args(["install", "shell/demo/run", "--dry-run"])
-            .output()
-            .unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("reserved"),
-            "{out:?}"
-        );
+        let out = f.run_shine(&["install", "shell/demo/run", "--dry-run"]);
+        assert_failed_with(&out, "reserved");
         assert_eq!(fs::read(&manifest).unwrap(), before);
     }
     let out = f
@@ -2206,12 +2176,7 @@ fn stage44_reserved_declarations_block_delivery_and_preserve_explicit_env_run() 
         .output()
         .unwrap();
     assert!(f.assert_ok(out).contains("root=installed"));
-    f.assert_ok(
-        f.shine()
-            .args(["uninstall", "shell/demo/run", "--yes"])
-            .output()
-            .unwrap(),
-    );
+    f.assert_ok(f.run_shine(&["uninstall", "shell/demo/run", "--yes"]));
 }
 
 fn shared_commands(transformed_peer: bool) -> Fixture {
@@ -2230,7 +2195,7 @@ fn shared_commands(transformed_peer: bool) -> Fixture {
 }
 
 fn manage(f: &Fixture, args: &[&str]) {
-    f.assert_ok(f.shine().args(args).output().unwrap());
+    f.assert_ok(f.run_shine(args));
 }
 
 #[test]
@@ -2268,11 +2233,7 @@ fn stage45_live_install_cannot_replace_an_unselected_snapshot_script() {
     );
     for template in ["new @@VALUE@@\n", "@@VALUE@@\n"] {
         fs::write(f.state.join("presets/shell/demo/run.ts"), template).unwrap();
-        let out = f
-            .shine()
-            .args(["install", "shell/demo/other", "--yes"])
-            .output()
-            .unwrap();
+        let out = f.run_shine(&["install", "shell/demo/other", "--yes"]);
         assert!(!out.status.success(), "{out:?}");
         assert_eq!(fs::read(&receipt).unwrap(), before);
         assert!(!f.state.join("shell-operation-journal.toml").exists());
@@ -2357,17 +2318,9 @@ fn stage45_missing_receipt_does_not_release_a_shared_rendered_launcher() {
     let (_, other) = contents.rsplit_once("[[files]]").unwrap();
     for catalog in [contents.clone(), format!("{defaults}[[files]]{other}")] {
         fs::write(&metadata, catalog).unwrap();
-        let out = f
-            .shine()
-            .args(["install", "shell/demo/other", "--yes"])
-            .output()
-            .unwrap();
+        let out = f.run_shine(&["install", "shell/demo/other", "--yes"]);
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr)
-                .contains("another command uses this rendered Shell script"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "another command uses this rendered Shell script");
         assert!(f.launch_ok().contains("script=installed-template"));
     }
 }
@@ -2405,16 +2358,9 @@ fn stage45_shared_transform_order_is_reviewed_even_for_equal_bytes() {
         let rendered = f.state.join("rendered/shell/demo/run.ts");
         let receipt = f.state.join("shell-manifest.toml");
         let blocked = |command: &str| {
-            let out = f
-                .shine()
-                .args([command, "shell/demo", "--yes"])
-                .output()
-                .unwrap();
+            let out = f.run_shine(&[command, "shell/demo", "--yes"]);
             assert!(!out.status.success(), "{mode} {command}: {out:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("same transforms"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "same transforms");
             assert!(!f.state.join("shell-operation-journal.toml").exists());
         };
         blocked("install");

@@ -5,22 +5,43 @@ use crate::action::{
     ManagedJsonMergeSpecV1, ManagedJsonRelocationSpecV1,
 };
 
-// Ordinary create/update steps deliberately impose no step-kind restriction.
-fn has_app_file_step(
-    plan: &PlanV1,
-    target: &str,
-    resource: &str,
-    action: PlanActionV1,
-    kind: Option<PlanStepKindV1>,
-) -> bool {
-    plan.steps.iter().any(|step| {
-        step.target == target
-            && step.resource.as_deref() == Some(resource)
-            && step.action == action
-            && kind
-                .as_ref()
-                .is_none_or(|kind| step.kind.as_ref() == Some(kind))
-    })
+impl AppEntry {
+    pub(in crate::runtime) fn recreate_copy(
+        &self,
+        target: &str,
+        resource: &str,
+        desired_hash: u64,
+    ) -> DeclarativeActionV1 {
+        let mut action = DeclarativeActionV1::create_managed_file(
+            format!("recreate:{target}/{resource}"),
+            target,
+            resource,
+            self.destination.clone(),
+            desired_hash,
+            self.requires_admin,
+        );
+        action.rollback = crate::action::RollbackSupportV1::RemoveRecreatedIfUnchanged {
+            previous_hash: self.content_hash,
+            previous_backup: self.backup.clone(),
+            previous_uses_env: self.uses_env,
+        };
+        action
+    }
+
+    pub(in crate::runtime) fn copy_update_spec(
+        &self,
+        original_mode: Option<u32>,
+        desired_hash: u64,
+    ) -> ManagedFileUpdateSpecV1 {
+        ManagedFileUpdateSpecV1 {
+            destination: self.destination.clone(),
+            previous_backup: self.backup.clone(),
+            original_mode,
+            original_hash: self.content_hash,
+            desired_hash,
+            requires_admin: self.requires_admin,
+        }
+    }
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
@@ -33,62 +54,72 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         approval: &PlanApprovalV1,
     ) -> Result<Vec<ActionIrV1>> {
         approval.validate(plan)?;
+        let fingerprint = approval.plan_fingerprint.as_hex();
         if request.operation == LifecycleOperation::Uninstall {
-            return self.approved_app_remove_action_irs(request, plan).await;
+            return self
+                .approved_app_remove_action_irs(request, plan, &fingerprint)
+                .await;
         }
-        let fingerprint = plan.fingerprint()?.as_hex();
         let operation = match request.operation {
             LifecycleOperation::Install => "install",
             LifecycleOperation::Upgrade => "upgrade",
             _ => return Ok(Vec::new()),
         };
-        let categories = self.app_categories(request.target.as_deref())?;
-        let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
+        let categories = self.app_plan_categories(request)?;
+        let (manifest, _) = self.planned_app_manifest().await?;
         let mut actions = Vec::new();
-        for category in categories {
+        for category in &categories {
             for file in &category.files {
                 if file.generator.is_some() {
                     continue;
                 }
                 let resource = file.source_rel.display().to_string();
                 let target = format!("app/{}", category.name);
-                if !plan.steps.iter().any(|step| {
+                let source = file.logical_source(&category.name);
+                let direct = manifest.find_by_source(&source);
+                let expected = if direct.is_some() {
+                    PlanActionV1::Update
+                } else {
+                    PlanActionV1::Create
+                };
+                let Some(step) = plan.steps.iter().find(|step| {
                     step.target == target
                         && step.resource.as_deref() == Some(resource.as_str())
-                        && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
-                        && step.kind != Some(PlanStepKindV1::AppPersonalReceiptRelocation)
-                }) {
+                        && step.action == expected
+                        && !matches!(
+                            step.kind,
+                            Some(
+                                PlanStepKindV1::AppPersonalReceiptRelocation
+                                    | PlanStepKindV1::AppPersonalReceiptUpdate
+                                    | PlanStepKindV1::AppMatchingReceiptUpdate
+                            )
+                        )
+                }) else {
                     continue;
-                }
+                };
                 let mut file = file.clone();
                 let review = file.reviewed_json_keys(plan, &target);
                 if let Some(review) = review {
                     file.apply_json_review(review);
                 }
                 let file = &file;
-                let source = file.logical_source(&category.name);
-                let destination = self.app_destination(&category, file)?;
+                let destination = self.app_destination(category, file)?;
                 let desired = self.static_app_content(&category.name, file)?;
                 let action_identity = format!("{target}/{resource}");
                 let desired_hash = desired_app_hash(file, &desired)?;
-                let direct = manifest.find_by_source(&source);
                 let ir_id = format!("app-{operation}:{fingerprint}:{action_identity}");
-                let action = if let Some(entry) = direct.filter(|entry| {
+                let relocation = direct.and_then(|entry| {
                     static_app_relocation(
                         request.operation,
                         request.force,
                         file,
                         entry,
                         &destination,
-                    ) == Some(StaticAppRelocation::Json)
-                        && has_app_file_step(
-                            plan,
-                            &target,
-                            &resource,
-                            PlanActionV1::Update,
-                            Some(StaticAppRelocation::Json.step_kind()),
-                        )
-                }) {
+                    )
+                    .filter(|kind| step.kind == Some(kind.step_kind()))
+                    .map(|kind| (entry, kind))
+                });
+                let action = if let Some((entry, StaticAppRelocation::Json)) = relocation {
                     if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
@@ -173,22 +204,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                                 .any(|transform| transform == "template"),
                         },
                     )
-                } else if let Some(entry) = direct.filter(|entry| {
-                    static_app_relocation(
-                        request.operation,
-                        request.force,
-                        file,
-                        entry,
-                        &destination,
-                    ) == Some(StaticAppRelocation::File)
-                        && has_app_file_step(
-                            plan,
-                            &target,
-                            &resource,
-                            PlanActionV1::Update,
-                            Some(StaticAppRelocation::File.step_kind()),
-                        )
-                }) {
+                } else if let Some((entry, StaticAppRelocation::File)) = relocation {
                     if manifest.claims_path(&destination)
                         || path_exists(self.host(), &destination).await?
                     {
@@ -262,16 +278,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         },
                     )
                 } else if !file.install_strategy.is_copy() {
-                    let expected_step = if direct.is_some() {
-                        PlanActionV1::Update
-                    } else {
-                        PlanActionV1::Create
-                    };
-                    if !has_app_file_step(plan, &target, &resource, expected_step, None) {
-                        continue;
-                    }
                     let Some(spec) = self
-                        .app_json_merge_spec(plan, &manifest, &category, file, desired_hash)
+                        .app_json_merge_spec(plan, &manifest, category, file, desired_hash)
                         .await?
                     else {
                         continue;
@@ -282,24 +290,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         resource,
                         spec,
                     )
-                } else {
-                    let desired_hash = crate::install::hash_content(&desired);
-                    if let Some(entry) = direct {
-                        if entry.destination != destination
-                            || entry.install_strategy != crate::install::AppInstallStrategy::Copy
-                            || entry.requires_admin != file.requires_admin
-                            || request.force
-                            || desired_hash == entry.content_hash
-                            || !has_app_file_step(
-                                plan,
-                                &target,
-                                &resource,
-                                PlanActionV1::Update,
-                                None,
-                            )
-                        {
-                            continue;
-                        }
+                } else if let Some(entry) = direct {
+                    if entry.destination != destination
+                        || entry.install_strategy != crate::install::AppInstallStrategy::Copy
+                        || entry.requires_admin != file.requires_admin
+                        || (request.force && step.kind != Some(PlanStepKindV1::AppFileRecreation))
+                        || desired_hash == entry.content_hash
+                    {
+                        continue;
+                    }
+                    if step.kind == Some(PlanStepKindV1::AppFileRecreation) {
+                        entry.recreate_copy(&target, &resource, desired_hash)
+                    } else {
                         let Some(metadata) = self.copy_destination_metadata(&destination).await?
                         else {
                             continue;
@@ -310,7 +312,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         if crate::install::hash_content(&original) != entry.content_hash {
                             continue;
                         }
-                        let original_mode = metadata.unix_mode;
                         let rollback = crate::action::managed_file_rollback_path(&destination);
                         if manifest.claims_path(&rollback)
                             || path_exists(self.host(), &rollback).await?
@@ -321,66 +322,36 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                             format!("update:{action_identity}"),
                             target,
                             resource,
-                            ManagedFileUpdateSpecV1 {
-                                destination,
-                                previous_backup: entry.backup.clone(),
-                                original_mode,
-                                original_hash: entry.content_hash,
-                                desired_hash,
-                                requires_admin: file.requires_admin,
-                            },
+                            entry.copy_update_spec(metadata.unix_mode, desired_hash),
                         )
-                    } else {
-                        if request.operation != LifecycleOperation::Install
-                            || manifest.claims_path(&destination)
-                            || !has_app_file_step(
-                                plan,
-                                &target,
-                                &resource,
-                                PlanActionV1::Create,
-                                None,
-                            )
-                        {
+                    }
+                } else {
+                    // During an upgrade a reviewed stale owner can still be present.
+                    // Creation rechecks absence after the owner's prune has committed.
+                    let original = if request.operation == LifecycleOperation::Install {
+                        if manifest.claims_path(&destination) {
                             continue;
                         }
-                        match read_optional(self.host(), &destination).await? {
-                            None => DeclarativeActionV1::create_managed_file(
-                                format!("create:{action_identity}"),
-                                target,
-                                resource,
-                                destination,
-                                desired_hash,
-                                file.requires_admin,
-                            ),
-                            Some(original) => {
-                                let backup = crate::install::backup_path(&destination);
-                                if manifest.claims_path(&backup)
-                                    || path_exists(self.host(), &backup).await?
-                                {
-                                    bail!("App backup path changed after Plan approval");
-                                }
-                                DeclarativeActionV1::create_managed_file_with_backup(
-                                    format!("create-with-backup:{action_identity}"),
-                                    target,
-                                    resource,
-                                    crate::action::ManagedFileCreationWithBackupSpecV1 {
-                                        destination,
-                                        backup,
-                                        original_hash: crate::install::hash_content(&original),
-                                        desired_hash,
-                                        requires_admin: file.requires_admin,
-                                    },
-                                )
-                            }
-                        }
-                    }
+                        read_optional(self.host(), &destination).await?
+                    } else {
+                        None
+                    };
+                    self.app_copy_creation(
+                        &manifest,
+                        (&target, &resource),
+                        destination,
+                        file,
+                        original.as_deref(),
+                        desired_hash,
+                    )
+                    .await?
                 };
                 actions.push(ActionIrV1::new(ir_id, vec![action]));
             }
         }
         if request.operation == LifecycleOperation::Upgrade && request.prune_stale {
             actions.extend(
-                self.approved_app_stale_remove_action_irs(request, plan)
+                self.approved_app_stale_remove_action_irs(request, plan, &categories, &fingerprint)
                     .await?,
             );
         }
@@ -389,6 +360,47 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
 }
 
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(in crate::runtime) async fn app_copy_creation(
+        &self,
+        manifest: &AppManifest,
+        (target, resource): (&str, &str),
+        destination: PathBuf,
+        file: &AppFile,
+        original: Option<&[u8]>,
+        desired_hash: u64,
+    ) -> Result<DeclarativeActionV1> {
+        let requires_admin = file.requires_admin;
+        let action_identity = format!("{target}/{resource}");
+        Ok(match original {
+            None => DeclarativeActionV1::create_managed_file(
+                format!("create:{action_identity}"),
+                target,
+                resource,
+                destination,
+                desired_hash,
+                requires_admin,
+            ),
+            Some(original) => {
+                let backup = crate::install::backup_path(&destination);
+                if manifest.claims_path(&backup) || path_exists(self.host(), &backup).await? {
+                    bail!("App backup path changed after Plan approval");
+                }
+                DeclarativeActionV1::create_managed_file_with_backup(
+                    format!("create-with-backup:{action_identity}"),
+                    target,
+                    resource,
+                    crate::action::ManagedFileCreationWithBackupSpecV1 {
+                        destination,
+                        backup,
+                        original_hash: crate::install::hash_content(original),
+                        desired_hash,
+                        requires_admin,
+                    },
+                )
+            }
+        })
+    }
+
     /// Capture exact transaction inputs from the effective, reviewed App file. For a generator
     /// the desired subset hash becomes available only after its approved evaluation.
     pub(in crate::runtime) async fn app_json_merge_spec(
@@ -417,12 +429,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     || (desired_hash == entry.content_hash
                         && entry.install_strategy == file.install_strategy)
             })
-            || (direct.is_none() && plan.operation != PlanOperationV1::Install)
         {
             return Ok(None);
         }
-        let review = file.reviewed_json_keys(plan, &format!("app/{}", category.name));
-        let current = read_optional(self.host(), &destination).await?;
+        let target = format!("app/{}", category.name);
+        let review = file.reviewed_json_keys(plan, &target);
+        let recreation =
+            file.update_kind(plan, &target) == Some(&PlanStepKindV1::AppFileRecreation);
+        // An upgrade creates only on an empty path. A stale owner's bytes, if
+        // present during planning, belong to the separate removal transaction.
+        let current =
+            if recreation || (direct.is_none() && plan.operation == PlanOperationV1::Upgrade) {
+                None
+            } else {
+                read_optional(self.host(), &destination).await?
+            };
         if let Some(entry) = direct
             && let Some(code) = strategy_conflict(
                 entry,
@@ -445,7 +466,12 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 }
                 return Ok(None);
             }
-            installed_json_hash(bytes, managed_keys)?;
+            if installed_json_hash(bytes, managed_keys)? == Some(desired_hash)
+                && direct.is_some_and(|entry| file.reduces_json_ownership(entry))
+            {
+                // Execution rechecks the reviewed bytes and updates only the receipt.
+                return Ok(None);
+            }
             (
                 metadata.unix_mode,
                 Some(crate::install::hash_content(bytes)),
@@ -453,7 +479,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } else {
             (None, None)
         };
-        if direct.is_some() && current.is_none() && review.is_none_or(|r| r.adopted.is_empty()) {
+        if direct.is_some() && current.is_none() && !recreation {
             return Ok(None);
         }
         let rollback = crate::action::managed_file_rollback_path(&destination);
@@ -464,7 +490,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         Ok(Some(ManagedJsonMergeSpecV1 {
             personal_keys: personal_keys.clone(),
             previous_strategy: direct
-                .filter(|entry| entry.install_strategy != file.install_strategy)
+                .filter(|entry| recreation || entry.install_strategy != file.install_strategy)
                 .map(|entry| entry.install_strategy.clone()),
             destination,
             original_mode,

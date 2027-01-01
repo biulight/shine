@@ -91,7 +91,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 false
             };
         let (manifest, manifest_bytes) =
-            load_shell_manifest(self.host(), &self.context().shine_dir).await?;
+            load_shell_manifest(self.host(), &self.context().shine_dir)
+                .await
+                .map_err(crate::runtime::inspection::manifest_diagnostic("shell"))?;
         capture_manifest_selection(
             &mut state,
             "manifest:shell",

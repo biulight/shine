@@ -749,11 +749,24 @@ impl FileClaims {
     }
 }
 
-pub(super) fn app_action_paths(kind: &ActionKindV1) -> Vec<AppClaim> {
+pub(super) fn app_action_paths(action: &crate::action::DeclarativeActionV1) -> Vec<AppClaim> {
     use ActionKindV1::*;
-    match kind {
-        CreateManagedFile { destination, .. }
-        | RemoveManagedFile { destination, .. }
+    match &action.kind {
+        // Recreating the destination leaves its existing backup claimed.
+        CreateManagedFile { destination, .. } => app_managed_paths(
+            destination,
+            match &action.rollback {
+                crate::action::RollbackSupportV1::RemoveRecreatedIfUnchanged {
+                    previous_backup,
+                    ..
+                } => previous_backup.as_deref(),
+                crate::action::RollbackSupportV1::RestoreAppStrategy { previous, .. } => {
+                    previous.backup.as_deref()
+                }
+                _ => None,
+            },
+        ),
+        RemoveManagedFile { destination, .. }
         | MergeManagedJson { destination, .. }
         | RemoveManagedJson { destination, .. } => app_managed_paths(destination, None),
         CreateManagedFileWithBackup {
@@ -895,9 +908,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(super) async fn app_file_claims(&self) -> Result<FileClaims> {
-        let manifest = crate::install::AppManifest::load(self.host(), &self.context().shine_dir)
-            .await
-            .map_err(super::inspection::manifest_diagnostic("app"))?;
+        let manifest = self.inspect_app_manifest().await?;
         let mut paths = self.pending_app_file_paths().await?;
         for entry in manifest.entries {
             paths.extend(managed_paths(&entry.destination, entry.backup.as_deref()));
@@ -908,10 +919,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
 
     pub(super) async fn sys_managed_file_claims(&self) -> Result<FileClaims> {
-        let manifest = self
-            .inspect_sys_run_manifest()
-            .await
-            .map_err(super::inspection::manifest_diagnostic("sys"))?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         let mut paths = self.pending_sys_file_paths().await?;
         paths.extend(sys_receipt_paths(&manifest));
         let mut claims = FileClaims::from_paths(paths);

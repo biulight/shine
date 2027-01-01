@@ -30,9 +30,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         plan: &PlanV1,
+        fingerprint: &str,
     ) -> Result<Vec<ActionIrV1>> {
-        let fingerprint = plan.fingerprint()?.as_hex();
-        let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, _) = self.planned_app_manifest().await?;
         let mut actions = Vec::new();
         for entry in manifest.effective_entries(request.target.as_deref()) {
             let Some((category, resource)) = app_source_parts(&entry.source) else {
@@ -53,7 +53,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     entry,
                     category,
                     resource,
-                    &fingerprint,
+                    fingerprint,
                     "app-uninstall",
                     request.force,
                 )
@@ -71,22 +71,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         &self,
         request: &AppPlanRequest,
         plan: &PlanV1,
+        categories: &[AppCategory],
+        fingerprint: &str,
     ) -> Result<Vec<ActionIrV1>> {
-        let fingerprint = plan.fingerprint()?.as_hex();
-        let (manifest, _) = load_app_manifest(self.host(), &self.context().shine_dir).await?;
-        let active_sources = self
-            .app_categories(request.target.as_deref())?
-            .iter()
-            .flat_map(|category| {
-                category
-                    .files
-                    .iter()
-                    .map(|file| file.logical_source(&category.name))
-            })
-            .collect::<BTreeSet<_>>();
+        let (manifest, _) = self.planned_app_manifest().await?;
+        let active_sources = super::app_convergence::active_app_sources(categories);
         let mut actions = Vec::new();
         for entry in manifest.effective_entries(request.target.as_deref()) {
-            if active_sources.contains(&entry.logical_source()) {
+            if !request.selects_entry(entry) || active_sources.contains(&entry.logical_source()) {
                 continue;
             }
             let Some((category, resource)) = app_source_parts(&entry.source) else {
@@ -106,7 +98,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     entry,
                     category,
                     resource,
-                    &fingerprint,
+                    fingerprint,
                     "app-upgrade-prune",
                     false,
                 )

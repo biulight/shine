@@ -32,27 +32,28 @@ pub(super) async fn dispatch(cli: &Cli) -> Result<std::ops::ControlFlow<()>> {
     // Only positive convergence can return early; failed observations retain the
     // normal route's diagnostics and approval gates.
     // Explicit --pull retains its separately authorized synchronization behavior.
-    if let Commands::Upgrade(command) = &cli.command
-        && command.review_keys
-        && !(std::io::IsTerminal::is_terminal(&std::io::stdin())
-            && std::io::IsTerminal::is_terminal(&std::io::stdout()))
-    {
-        anyhow::bail!("--review-keys requires an interactive terminal");
-    }
-    if let Commands::Upgrade(command) = &cli.command
-        && !command.pull
-    {
-        let config = Config::load_user_read_only().await?;
-        if cli::self_install::finish_converged_upgrade(
-            &config,
+    if let Commands::Upgrade(command) = &cli.command {
+        if command.review_keys
+            && !(std::io::IsTerminal::is_terminal(&std::io::stdin())
+                && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        {
+            anyhow::bail!("--review-keys requires an interactive terminal");
+        }
+        let sys_item = cli::self_install::validate_upgrade_target(
             command.target.as_deref(),
             command.prune_stale,
-            command.verbose,
             command.review_keys,
-        )
-        .await
-        .unwrap_or(false)
+        )?;
+        if command.pull {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        let config = Config::load_user_read_only().await?;
+        if cli::self_install::finish_converged_upgrade(&config, command, sys_item)
+            .await
+            .unwrap_or(false)
         {
+            warn_legacy_hooks(&config);
+            warn_runtime_schema(&config);
             return Ok(std::ops::ControlFlow::Break(()));
         }
     }

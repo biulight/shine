@@ -8,7 +8,7 @@ use shine_core::runtime::{CoreRuntime, RealHost, RuntimeInteraction, RuntimeObse
 
 pub(crate) struct PreparedUpgradePlans {
     pub(crate) shell: PreparedShellUpgrade,
-    pub(crate) apps: Vec<PreparedAppUpgrade>,
+    pub(crate) app: Option<PreparedAppUpgrade>,
     pub(crate) sys: PreparedSysUpgrade,
     pub(crate) profile: Option<(CoreRuntime<RealHost>, ReviewedLifecyclePlan)>,
 }
@@ -40,30 +40,25 @@ pub(crate) async fn prepare_upgrade_plans(
         "upgrade requires a managed Sys upgrade Plan"
     );
     let shell = reviewed.remove(0);
-    let mut categories = std::collections::BTreeSet::new();
-    let valid_apps = reviewed.iter().all(|a| {
-        let LifecyclePlanRequest::App(app) = &a.request else {
-            return false;
-        };
-        app.operation == LifecycleOperation::Upgrade
-            && (reviewed.len() == 1 || app.target.as_ref().is_some_and(|id| categories.insert(id)))
-    });
     ensure!(
-        valid_apps && (reviewed.len() == 1 || r.skip_admin),
-        "upgrade requires one App plan or distinct filtered categories"
+        matches!(reviewed.as_slice(), [app] if is_app_upgrade(&app.request))
+            || (reviewed.is_empty() && r.skip_admin),
+        "upgrade requires one App plan unless all App updates were skipped"
     );
     let mut shell = PreparedShellUpgrade::prepare(config, shell).await?;
-    let mut apps = Vec::new();
-    for app in reviewed {
-        apps.push(PreparedAppUpgrade::prepare(config, app).await?);
-    }
+    let mut app = match reviewed.pop() {
+        Some(plan) => Some(PreparedAppUpgrade::prepare(config, plan).await?),
+        None => None,
+    };
     let mut sys = PreparedSysUpgrade(PreparedSysManaged::prepare(config, sys).await?);
     let mut profile = match profile {
         Some(p) => Some((prepare_runtime(config, &p).await?, p)),
         None => None,
     };
     let mut batch = vec![(&mut shell.reviewed, &shell.runtime)];
-    batch.extend(apps.iter_mut().map(|a| (&mut a.reviewed, &a.runtime)));
+    if let Some(app) = &mut app {
+        batch.push((&mut app.reviewed, &app.runtime));
+    }
     batch.push((&mut sys.0.reviewed, &sys.0.runtime));
     if let Some((rt, p)) = &mut profile {
         batch.insert(0, (p, rt));
@@ -71,7 +66,7 @@ pub(crate) async fn prepare_upgrade_plans(
     bind_first_write(batch);
     Ok(PreparedUpgradePlans {
         shell,
-        apps,
+        app,
         sys,
         profile,
     })
@@ -233,8 +228,11 @@ impl PreparedSysManaged {
 }
 
 impl PreparedAppUpgrade {
-    pub(crate) fn runtime(&self) -> &CoreRuntime<RealHost> {
-        &self.runtime
+    pub(crate) fn categories(&self) -> Result<Vec<shine_core::runtime::AppCategory>> {
+        let LifecyclePlanRequest::App(request) = self.reviewed.request() else {
+            unreachable!("prepared App upgrade")
+        };
+        self.runtime.app_plan_categories(request)
     }
 }
 

@@ -68,7 +68,10 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
                 || !request.purge
                 || !self.observed_secret_store().await?.entries.is_empty())
         {
-            save_manifest(&self.io(), &self.context.shine_dir, &state.manifest).await?;
+            state
+                .manifest
+                .save(&self.io(), &self.context.shine_dir)
+                .await?;
         }
         Ok(self.finish_app_removal(&request, plan, state.report))
     }
@@ -77,7 +80,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
         &self,
         request: &AppUninstallLifecycleRequest,
     ) -> Result<PreparedRemoval> {
-        let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_app_manifest().await?;
         let selected = manifest
             .effective_entries(request.target.as_deref())
             .into_iter()
@@ -353,10 +356,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost> CoreRuntime<H> 
             return Ok(());
         }
         if !preview {
-            if !load_manifest(&self.host, &self.context.shine_dir)
-                .await?
-                .entries
-                .is_empty()
+            if !self.inspect_app_manifest().await?.entries.is_empty()
                 || !self.observed_secret_store().await?.entries.is_empty()
                 || self.secret_journal().await?.is_some()
                 || self.app_operation_journal_bytes().await?.is_some()

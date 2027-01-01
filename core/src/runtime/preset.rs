@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -53,6 +54,8 @@ struct SnapshotData {
     digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
     lifecycle_digest: OnceLock<Result<SnapshotDigestV1, SnapshotDigestError>>,
     shell_code_digests: Mutex<BTreeMap<String, SnapshotDigestV1>>,
+    #[cfg(test)]
+    shell_digest_builds: std::sync::atomic::AtomicUsize,
 }
 
 impl PartialEq for PresetSnapshot {
@@ -124,12 +127,9 @@ impl PresetSnapshot {
     }
 
     pub fn contains_category(&self, kind: &str, category: &str) -> bool {
-        let prefix = format!("{kind}/{category}/");
-        self.0
-            .effective
-            .range(prefix.clone()..)
+        self.files_with_prefix(&format!("{kind}/{category}/"))
             .next()
-            .is_some_and(|(key, _)| key.starts_with(&prefix))
+            .is_some()
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &String> {
@@ -146,6 +146,17 @@ impl PresetSnapshot {
             .effective
             .iter()
             .map(|(path, file)| (path, file.as_ref()))
+    }
+
+    pub(super) fn files_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> impl Iterator<Item = (&str, &PresetFile)> {
+        self.0
+            .effective
+            .range::<str, _>((Included(prefix), Unbounded))
+            .take_while(move |(path, _)| path.starts_with(prefix))
+            .map(|(path, file)| (path.as_str(), file.as_ref()))
     }
 
     pub fn get(&self, path: &str) -> Option<&[u8]> {
@@ -216,10 +227,21 @@ impl PresetSnapshot {
         &self,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Result<SnapshotDigestV1, SnapshotDigestError> {
-        let paths = paths.into_iter().collect::<BTreeSet<_>>();
+        let mut paths = paths.into_iter().collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        self.sorted_code_digest(&paths)
+    }
+
+    /// Category paths already have the effective map's unique logical order.
+    pub(super) fn sorted_code_digest(
+        &self,
+        paths: &[&str],
+    ) -> Result<SnapshotDigestV1, SnapshotDigestError> {
+        debug_assert!(paths.windows(2).all(|w| w[0] < w[1]));
         // Only complete Shell categories share a digest. Subsets and mixed selections
         // must bind exactly the caller's paths, even after a full review.
-        let category = self.complete_shell_category(&paths);
+        let category = self.complete_shell_category(paths);
         if let Some(category) = category
             && let Some(digest) = self
                 .0
@@ -231,13 +253,17 @@ impl PresetSnapshot {
             return Ok(*digest);
         }
         let mut builder = SnapshotDigestV1::builder("external-code");
-        for path in paths {
+        for &path in paths {
             if let Some(file) = self.file(path) {
                 add_file_observation(&mut builder, path, file)?;
             }
         }
         let digest = builder.finish();
         if let Some(category) = category {
+            #[cfg(test)]
+            self.0
+                .shell_digest_builds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0
                 .shell_code_digests
                 .lock()
@@ -247,16 +273,19 @@ impl PresetSnapshot {
         Ok(digest)
     }
 
-    fn complete_shell_category<'a>(&self, paths: &BTreeSet<&'a str>) -> Option<&'a str> {
+    #[cfg(test)]
+    pub(super) fn shell_digest_builds(&self) -> usize {
+        self.0
+            .shell_digest_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn complete_shell_category<'a>(&self, paths: &[&'a str]) -> Option<&'a str> {
         let ("shell", category) = logical_category(paths.first()?)? else {
             return None;
         };
-        let prefix = format!("shell/{category}/");
-        self.0
-            .effective
-            .range(prefix.clone()..)
-            .map(|(path, _)| path.as_str())
-            .take_while(|path| path.starts_with(&prefix))
+        self.files_with_prefix(&format!("shell/{category}/"))
+            .map(|(path, _)| path)
             .eq(paths.iter().copied())
             .then_some(category)
     }
@@ -460,6 +489,8 @@ impl PresetSnapshotBuilder {
             digest: OnceLock::new(),
             lifecycle_digest: OnceLock::new(),
             shell_code_digests: Mutex::default(),
+            #[cfg(test)]
+            shell_digest_builds: Default::default(),
         }))
     }
 }
@@ -684,11 +715,13 @@ mod tests {
         let command = "shell/demo/run";
         let helper = "shell/demo/lib/helper";
         let other = "shell/demo-extra/run";
+        let later = "shell/demo0/run";
         let snapshot = PresetSnapshot::builder(External)
             .file(command, b"run".to_vec())
             .file(helper, b"same".to_vec())
             .overlay_file(helper, b"same".to_vec())
             .file(other, b"run".to_vec())
+            .file(later, b"run".to_vec())
             .build();
         let subset = snapshot.code_digest_v1([command]).unwrap();
         let full = snapshot.code_digest_v1([command, helper]).unwrap();
@@ -706,6 +739,15 @@ mod tests {
                 .unwrap(),
             full
         );
+
+        // The two neighbors sort on opposite sides of the demo/ range.
+        let edited = snapshot
+            .with_file_edits([(later, Some(b"changed".as_slice()))])
+            .unwrap();
+        let paths = edited
+            .files_with_prefix("shell/demo/")
+            .map(|(path, _)| path);
+        assert_eq!(edited.code_digest_v1(paths).unwrap(), full);
 
         // Revealing identical base bytes still changes the trusted source layer.
         for edit in [None, Some(b"changed".as_slice())] {

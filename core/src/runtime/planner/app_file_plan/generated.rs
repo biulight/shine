@@ -66,6 +66,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             &request.input_versions,
             category.permissions.as_ref(),
             generator,
+            file,
             state,
             permissions,
         )?;
@@ -107,10 +108,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         } else {
             PlanActionV1::Create
         };
-        steps.push(
-            PlanStepV1::new(&target, Some(file.source_rel.display().to_string()), action)
-                .with_diagnostic_code("app_opaque_generator_output"),
-        );
+        let step = PlanStepV1::new(&target, Some(file.source_rel.display().to_string()), action)
+            .with_diagnostic_code("app_opaque_generator_output");
+        steps.push(step);
         if let Some(backup) = &backup {
             add_app_backup_creation_permissions(self.context(), permissions, &destination, backup);
         }

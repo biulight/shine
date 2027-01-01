@@ -319,7 +319,21 @@ pub(super) async fn read_optional(
     }
 }
 
-pub(super) async fn load_app_manifest(
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) async fn planned_app_manifest(&self) -> Result<(AppManifest, Option<Vec<u8>>)> {
+        load_app_manifest(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(crate::runtime::inspection::manifest_diagnostic("app"))
+    }
+
+    pub(super) async fn planned_sys_manifest(&self) -> Result<(SysRunManifest, Option<Vec<u8>>)> {
+        load_sys_manifest(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(crate::runtime::inspection::manifest_diagnostic("sys"))
+    }
+}
+
+async fn load_app_manifest(
     host: &impl FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<(AppManifest, Option<Vec<u8>>)> {
@@ -347,7 +361,7 @@ pub(super) async fn load_shell_manifest(
     Ok((manifest, bytes))
 }
 
-pub(super) async fn load_sys_manifest(
+async fn load_sys_manifest(
     host: &impl FileSystemObservationHost,
     shine_dir: &Path,
 ) -> Result<(SysRunManifest, Option<Vec<u8>>)> {

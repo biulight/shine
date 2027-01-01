@@ -113,7 +113,7 @@ async fn inventory(
             "shell",
         )?;
     let mut sys = Vec::new();
-    let manifest = SysRunManifest::load(&RealHost, config.shine_dir()).await?;
+    let manifest = SysRunManifest::inspect(&RealHost, config.shine_dir()).await?;
     for entry in &manifest.entries {
         ensure!(
             entry.os_id == os,

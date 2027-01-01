@@ -97,6 +97,12 @@ pub(super) fn json_key_review(
 }
 
 impl AppJsonKeysV1 {
+    // An explicit adoption or the first ownership review of a static source
+    // can use its fallback without replacing an earlier generator result.
+    pub(super) fn uses_static_fallback(&self, entry: &AppEntry) -> bool {
+        !self.adopted.is_empty() || (!entry.uses_env && !self.newly_personal.is_empty())
+    }
+
     pub(super) fn validate_destination(&self, current: Option<&[u8]>) -> anyhow::Result<()> {
         if (!self.adopted.is_empty() || !self.newly_personal.is_empty())
             && current.map(crate::digest::sha256_hex) != self.destination_sha256
@@ -108,6 +114,28 @@ impl AppJsonKeysV1 {
 }
 
 impl AppFile {
+    pub(super) fn privilege_conflict(
+        &self,
+        entry: &AppEntry,
+        current: Option<&[u8]>,
+    ) -> Option<&'static str> {
+        if entry.requires_admin == self.requires_admin {
+            return None;
+        }
+        if let Some(bytes) = current {
+            if entry.install_strategy.is_copy() != self.install_strategy.is_copy() {
+                return Some("app_strategy_privilege_changed");
+            }
+            if !matches!(
+                super::app::installed_strategy_hash(&entry.install_strategy, bytes),
+                Ok(None)
+            ) {
+                return None;
+            }
+        }
+        Some("app_recreation_privilege_changed")
+    }
+
     pub(in crate::runtime) fn copy_replaces_personal_keys<'a>(
         &self,
         entry: &'a AppEntry,
@@ -123,6 +151,19 @@ impl AppFile {
         }
     }
 
+    // Retiring keys or recording additional personal exceptions never adopts a key.
+    pub(super) fn reduces_json_ownership(&self, entry: &AppEntry) -> bool {
+        matches!((&entry.install_strategy, &self.install_strategy),
+            (AppInstallStrategy::JsonMerge { managed_keys: old, personal_keys: saved },
+             AppInstallStrategy::JsonMerge { managed_keys: new, personal_keys: personal })
+             if (new.len() < old.len() || personal.len() > saved.len())
+                && saved.is_subset(personal) && new.iter().all(|key| old.contains(key)))
+    }
+
+    pub(super) fn can_reduce_ownership_without_write(&self, entry: &AppEntry) -> bool {
+        !self.requires_admin && !entry.requires_admin && self.reduces_json_ownership(entry)
+    }
+
     pub(in crate::runtime) fn keeps_personal_file(
         &self,
         entry: &AppEntry,
@@ -131,12 +172,17 @@ impl AppFile {
         entry.destination == destination && self.has_unchanged_personal_ownership(entry)
     }
 
-    /// Read-only assessment sees declared keys before the receipt's exceptions are applied.
-    pub(in crate::runtime) fn declares_only_saved_personal_keys(&self, entry: &AppEntry) -> bool {
+    /// Before applying the receipt's exceptions, compare the declared keys to the saved set.
+    pub(super) fn declares_only_saved_personal_keys(&self, entry: &AppEntry) -> bool {
         matches!((&entry.install_strategy, &self.install_strategy),
             (AppInstallStrategy::JsonMerge { personal_keys: saved, .. },
              AppInstallStrategy::JsonMerge { managed_keys: declared, .. })
              if !saved.is_empty() && declared.iter().all(|key| saved.contains(key)))
+    }
+
+    pub(super) fn only_saved_personal_keys(&self, entry: &AppEntry) -> bool {
+        entry.install_strategy.has_only_personal_keys()
+            && self.declares_only_saved_personal_keys(entry)
     }
 
     pub(in crate::runtime) fn has_unchanged_personal_ownership(&self, entry: &AppEntry) -> bool {
@@ -160,15 +206,8 @@ impl AppFile {
         plan: &'a PlanV1,
         target: &str,
     ) -> Option<&'a AppJsonKeysV1> {
-        let resource = self.source_rel.to_string_lossy();
-        plan.steps
-            .iter()
-            .find(|s| {
-                s.target == target
-                    && s.resource.as_deref() == Some(resource.as_ref())
-                    && s.json_keys.is_some()
-            })
-            .and_then(|s| s.json_keys.as_deref())
+        self.plan_steps(plan, target)
+            .find_map(|s| s.json_keys.as_deref())
     }
 }
 

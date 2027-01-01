@@ -7,6 +7,7 @@ pub(super) fn capture_generator_inputs(
     versions: &PlanningInputVersions,
     declaration: Option<&PermissionDeclarationV1>,
     generator: &crate::runtime::AppGenerator,
+    file: &AppFile,
     state: &mut StateCapture,
     permissions: &mut PermissionAccumulator,
 ) -> Result<()> {
@@ -17,6 +18,16 @@ pub(super) fn capture_generator_inputs(
         .map(|spec| spec.source.as_str())
         .collect::<BTreeSet<_>>();
     names.insert(&generator.when_env);
+    // The generated text is unknown at review time. Bind declared inputs that
+    // its template may use as well as the generator's own environment.
+    if file.transforms.iter().any(|t| t == "template") {
+        names.extend(
+            sensitivity
+                .keys()
+                .filter(|name| context.env.contains_key(*name))
+                .map(String::as_str),
+        );
+    }
     for name in names {
         capture_env_identity(
             context,
@@ -65,7 +76,6 @@ pub(super) fn capture_declared_env_inputs(
     context: &crate::runtime::RuntimeContext,
     versions: &PlanningInputVersions,
     declaration: Option<&PermissionDeclarationV1>,
-    operation: LifecycleOperation,
     state: &mut StateCapture,
     permissions: &mut PermissionAccumulator,
 ) -> Result<()> {
@@ -75,8 +85,7 @@ pub(super) fn capture_declared_env_inputs(
     {
         // Category declarations include inputs for unrelated executable entries.
         // A template that actually references a missing input fails during transform.
-        if operation == LifecycleOperation::Install
-            && entry.sensitivity == EnvironmentSensitivityV1::Secret
+        if entry.sensitivity == EnvironmentSensitivityV1::Secret
             && !context.env.contains_key(&entry.name)
         {
             continue;
@@ -104,30 +113,24 @@ pub(super) fn capture_app_hook_inputs(
     let sensitivity = declaration_sensitivity(declaration);
     for spec in &hook.env {
         let declared_sensitivity = sensitivity.get(&spec.source).copied();
-        if context.env.contains_key(&spec.source) {
-            capture_env_identity(
-                context,
-                versions,
-                &spec.source,
-                declared_sensitivity,
-                state,
-                permissions,
-            )?;
-        } else if matches!(&hook.action, crate::runtime::AppHookAction::Script { .. }) {
+        let missing = !context.env.contains_key(&spec.source);
+        if missing && matches!(hook.action, crate::runtime::AppHookAction::Script { .. }) {
             permissions.require(PermissionV1::Environment {
                 name: spec.source.clone(),
                 sensitivity: declared_sensitivity.unwrap_or(EnvironmentSensitivityV1::Plain),
             });
             state.public(format!("env:{}", spec.source), "missing")?;
-        } else {
-            capture_env_identity(
-                context,
-                versions,
-                &spec.source,
-                declared_sensitivity,
-                state,
-                permissions,
-            )?;
+            continue;
+        }
+        capture_env_identity(
+            context,
+            versions,
+            &spec.source,
+            declared_sensitivity,
+            state,
+            permissions,
+        )?;
+        if missing {
             permissions
                 .uncomputable
                 .insert("app_hook_env_missing".to_string());

@@ -78,11 +78,11 @@ pub use fixture::{
     PresetTestCaseResultV1, PresetTestReportV1, PresetTestSummaryV1, test_preset_path,
 };
 pub use host::{
-    FileKind, FileMetadata, FileSystemHost, FileSystemObservationHost, HostError, HostOperation,
-    NullObserver, PresetTreeHost, PrivilegedFileSystemHost, PrivilegedOperationGuard, ProcessHost,
-    ProcessIo, ProcessOutput, ProcessOutputChunk, ProcessRequest, RealHost, RuntimeEvent,
-    RuntimeInteraction, RuntimeObserver, SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest,
-    SplitDnsState,
+    AdminAuthorizationDenied, FileKind, FileMetadata, FileSystemHost, FileSystemObservationHost,
+    HostError, HostOperation, NullObserver, PresetTreeHost, PrivilegedFileSystemHost,
+    PrivilegedOperationGuard, ProcessHost, ProcessIo, ProcessOutput, ProcessOutputChunk,
+    ProcessRequest, RealHost, RuntimeEvent, RuntimeInteraction, RuntimeObserver, SplitDnsHost,
+    SplitDnsObservationHost, SplitDnsRequest, SplitDnsState,
 };
 pub(crate) use inspection::JournalInspection;
 pub use inspection::{
@@ -121,6 +121,9 @@ pub use preset_migration::{
     PresetMigrationReportV1, PresetMigrationSeverityV1, PresetMigrationStatusV1,
     PresetMigrationSummaryV1, plan_preset_migration, sha256,
 };
+#[cfg(windows)]
+#[doc(hidden)]
+pub use process_scope::windows::WindowsJob;
 pub use profile::{
     ManagedShellProfile, PathUpdateStatus, SHELL_SENTINEL_END, SHELL_SENTINEL_START,
     ShellConfigUpdate, ShellProfileRemoval, detach_account_shell_loader,
@@ -350,7 +353,6 @@ pub struct CoreRuntime<H> {
         std::collections::BTreeMap<String, std::sync::Arc<shell::ShellSnapshotInventory>>,
     >,
     pub(crate) operation_code_grants: Vec<crate::trust::TrustGrantV1>,
-    secret_changes: std::sync::Mutex<std::collections::BTreeSet<String>>,
     secret_access: Option<SecretFileAccess>,
     configuration_check: Option<Box<dyn ConfigurationCheck>>,
     held_locks: operation_lock::HeldLocks,
@@ -370,7 +372,6 @@ impl<H> CoreRuntime<H> {
             configuration_check: None,
             held_locks: Default::default(),
             self_uninstall_check: None,
-            secret_changes: std::sync::Mutex::new(Default::default()),
             analysis: CodeAnalysisSession::default(),
             analysis_source: std::sync::OnceLock::new(),
             shell_snapshots: Default::default(),

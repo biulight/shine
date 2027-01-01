@@ -284,6 +284,72 @@ fn app_request(operation: LifecycleOperation, target: Option<&str>) -> AppPlanRe
     }
 }
 
+#[track_caller]
+fn approval_for(plan: &PlanV1) -> PlanApprovalV1 {
+    PlanApprovalV1::for_reviewed_plan(plan).unwrap()
+}
+
+async fn review_and_approve_app(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: &AppPlanRequest,
+) -> PlanApprovalV1 {
+    let plan = runtime.plan_apps(request.clone()).await.unwrap();
+    PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
+}
+
+async fn install_app_approved(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: AppPlanRequest,
+    approval: &PlanApprovalV1,
+) -> Result<AppLifecycleReport> {
+    runtime
+        .install_apps_approved(
+            request,
+            approval,
+            &mut crate::runtime::NullObserver,
+            &mut Interaction,
+        )
+        .await
+}
+
+async fn upgrade(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: AppPlanRequest,
+    approval: &PlanApprovalV1,
+) -> Result<AppUpgradeLifecycleReport> {
+    upgrade_with(runtime, request, approval, &mut Interaction).await
+}
+
+async fn upgrade_with(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: AppPlanRequest,
+    approval: &PlanApprovalV1,
+    interaction: &mut impl RuntimeInteraction,
+) -> Result<AppUpgradeLifecycleReport> {
+    runtime
+        .upgrade_apps_approved(
+            request,
+            approval,
+            AppApprovedUpgradeOptions::default(),
+            &mut crate::runtime::NullObserver,
+            interaction,
+        )
+        .await
+}
+
+async fn assert_no_app_journal(runtime: &CoreRuntime<InMemoryHost>) {
+    let journal = runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
+    let error = runtime
+        .host()
+        .read(&journal)
+        .await
+        .expect_err("unexpected App operation journal");
+    assert!(error.is_not_found(), "{error:?}");
+}
+
 async fn app_manifest(runtime: &CoreRuntime<InMemoryHost>) -> AppManifest {
     AppManifest::load(runtime.host(), &runtime.context().shine_dir)
         .await
@@ -300,6 +366,17 @@ fn static_copy_app_snapshot(content: &[u8]) -> PresetSnapshot {
             .build()
 }
 
+fn app_backup_fixture() -> (CoreRuntime<InMemoryHost>, PathBuf, PathBuf) {
+    let snapshot = static_copy_app_snapshot(b"desired");
+    let runtime = runtime(snapshot);
+    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
+    let backup = crate::install::backup_path(&destination);
+    runtime
+        .host()
+        .put_file(&destination, b"user-original".to_vec());
+    (runtime, destination, backup)
+}
+
 fn privileged_static_copy_app_snapshot() -> PresetSnapshot {
     PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file(
@@ -310,34 +387,135 @@ fn privileged_static_copy_app_snapshot() -> PresetSnapshot {
             .build()
 }
 
+async fn generated_handoff(
+    auto: bool,
+    mode: &str,
+    fallback: &[u8],
+) -> (CoreRuntime<InMemoryHost>, PathBuf, AppManifest) {
+    let metadata = format!(
+        "dest='~/shared'\n[permissions]\nschema_version=1\nenvironment=[{{name='ENABLE',sensitivity='plain'}}]\n\
+             [[files]]\nsource='config.toml'\n[[files]]\nsource='data'\n\
+             {mode}generator={{script='gen.sh',when_env='ENABLE',auto={auto},env=[{{source='ENABLE',sensitivity='plain'}}]}}\n"
+    );
+    let rt = runtime(
+        PresetSnapshot::builder(PresetSourceKind::Embedded)
+            .file("app/b/shine.toml", metadata.into_bytes())
+            .file("app/b/config.toml", b"managed".to_vec())
+            .file("app/b/data", fallback.to_vec())
+            .file("app/b/gen.sh", b"#!/bin/sh\nexit 7".to_vec())
+            .build(),
+    );
+    let dir = rt.context().home_dir.join("shared");
+    let path = dir.join("data");
+    let manifest = seed_app_copies(
+        &rt,
+        &[
+            ("app/a/config.toml", &path, b"old"),
+            ("app/b/config.toml", &dir.join("config.toml"), b"managed"),
+        ],
+    )
+    .await;
+    (rt, path, manifest)
+}
+
+fn copy_entry(source: &str, destination: &Path, installed: &[u8]) -> AppEntry {
+    AppEntry {
+        source: source.to_owned(),
+        destination: destination.to_owned(),
+        backup: None,
+        content_hash: crate::install::hash_content(installed),
+        install_strategy: crate::install::AppInstallStrategy::Copy,
+        uses_env: false,
+        requires_admin: false,
+    }
+}
+
+async fn seed_app_copies(
+    runtime: &CoreRuntime<InMemoryHost>,
+    files: &[(&str, &Path, &[u8])],
+) -> AppManifest {
+    let mut manifest = AppManifest::default();
+    for &(source, path, content) in files {
+        runtime.host().put_file(path, content.to_vec());
+        // Legacy manifests can contain multiple receipts for one logical source.
+        manifest.entries.push(copy_entry(source, path, content));
+    }
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    manifest
+}
+
+fn json_entry(resource: &str, destination: &Path, key: &str, managed: &[u8]) -> AppEntry {
+    let managed_keys = vec![key.to_owned()];
+    AppEntry {
+        source: format!("app/demo/{resource}"),
+        destination: destination.to_owned(),
+        backup: None,
+        content_hash: crate::runtime::managed_json::managed_json_hash(managed, &managed_keys)
+            .unwrap(),
+        install_strategy: crate::install::AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys: Default::default(),
+        },
+        uses_env: false,
+        requires_admin: false,
+    }
+}
+
+async fn save_app_receipt(runtime: &CoreRuntime<InMemoryHost>, entry: AppEntry) -> AppManifest {
+    let manifest = AppManifest {
+        schema_version: APP_MANIFEST_SCHEMA_VERSION,
+        entries: vec![entry],
+    };
+    manifest
+        .save(runtime.host(), &runtime.context().shine_dir)
+        .await
+        .unwrap();
+    manifest
+}
+
+async fn save_previous_json_receipt(runtime: &CoreRuntime<InMemoryHost>, previous: &Path) {
+    let entry = json_entry(
+        "settings.json",
+        previous,
+        "proxy",
+        br#"{"proxy":"previous"}"#,
+    );
+    save_app_receipt(runtime, entry).await;
+}
+
+// Preserve the supplied schema. AppManifest::save emits v2 for copies.
+fn put_raw_app_manifest(runtime: &CoreRuntime<InMemoryHost>, manifest: &AppManifest) {
+    runtime.host().put_file(
+        runtime.context().shine_dir.join("app-manifest.toml"),
+        toml::to_string(manifest).unwrap().into_bytes(),
+    );
+}
+
+fn put_copy_receipt(
+    runtime: &CoreRuntime<InMemoryHost>,
+    destination: &Path,
+    installed: &[u8],
+    backup: Option<PathBuf>,
+) {
+    let manifest = AppManifest {
+        schema_version: APP_MANIFEST_SCHEMA_VERSION,
+        entries: vec![AppEntry {
+            backup,
+            ..copy_entry("app/demo/config.toml", destination, installed)
+        }],
+    };
+    put_raw_app_manifest(runtime, &manifest);
+}
+
 async fn seed_static_copy_app(
     runtime: &CoreRuntime<InMemoryHost>,
     current: &[u8],
     backup_content: Option<&[u8]>,
 ) -> (PathBuf, Option<PathBuf>) {
-    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
-    runtime.host().put_file(&destination, current.to_vec());
-    let backup = backup_content.map(|content| {
-        let backup = crate::install::backup_path(&destination);
-        runtime.host().put_file(&backup, content.to_vec());
-        backup
-    });
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination: destination.clone(),
-            backup: backup.clone(),
-            content_hash: crate::install::hash_content(b"managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
-    (destination, backup)
+    seed_copy_receipt(runtime, current, backup_content, false).await
 }
 
 async fn seed_privileged_static_copy_app(
@@ -345,28 +523,35 @@ async fn seed_privileged_static_copy_app(
     current: &[u8],
     backup_content: Option<&[u8]>,
 ) -> (PathBuf, Option<PathBuf>) {
-    let destination = PathBuf::from("/etc/demo/config.toml");
+    seed_copy_receipt(runtime, current, backup_content, true).await
+}
+
+async fn seed_copy_receipt(
+    runtime: &CoreRuntime<InMemoryHost>,
+    current: &[u8],
+    backup_content: Option<&[u8]>,
+    requires_admin: bool,
+) -> (PathBuf, Option<PathBuf>) {
+    let destination = if requires_admin {
+        PathBuf::from("/etc/demo/config.toml")
+    } else {
+        runtime.context().home_dir.join(".config/demo/config.toml")
+    };
     runtime.host().put_file(&destination, current.to_vec());
     let backup = backup_content.map(|content| {
         let backup = crate::install::backup_path(&destination);
         runtime.host().put_file(&backup, content.to_vec());
         backup
     });
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination: destination.clone(),
+    save_app_receipt(
+        runtime,
+        AppEntry {
             backup: backup.clone(),
-            content_hash: crate::install::hash_content(b"managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: true,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
+            requires_admin,
+            ..copy_entry("app/demo/config.toml", &destination, b"managed")
+        },
+    )
+    .await;
     (destination, backup)
 }
 
@@ -468,21 +653,15 @@ async fn save_previous_copy_receipt(
     backup: Option<PathBuf>,
     requires_admin: bool,
 ) {
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination: previous.to_path_buf(),
+    save_app_receipt(
+        runtime,
+        AppEntry {
             backup,
-            content_hash: crate::install::hash_content(b"previous-managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
             requires_admin,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
+            ..copy_entry("app/demo/config.toml", previous, b"previous-managed")
+        },
+    )
+    .await;
 }
 
 async fn generated_relocation_fixture(
@@ -529,28 +708,16 @@ generator = { script = 'gen.sh', env = [{ source = 'ENABLE', sensitivity = 'plai
     runtime.host().put_file(&backup, b"user-original".to_vec());
     AppManifest {
         entries: vec![AppEntry {
-            source: "app/demo/config.toml".into(),
-            destination: previous.clone(),
             backup: Some(backup.clone()),
-            content_hash: crate::install::hash_content(b"managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
             requires_admin,
+            ..copy_entry("app/demo/config.toml", &previous, b"managed")
         }],
         ..Default::default()
     }
     .save(runtime.host(), &runtime.context().shine_dir)
     .await
     .unwrap();
-    let request = AppPlanRequest {
-        operation: LifecycleOperation::Upgrade,
-        target: Some("demo".into()),
-        force: false,
-        purge: false,
-        prune_stale: false,
-        adopt_json_keys: Default::default(),
-        input_versions: PlanningInputVersions::default(),
-    };
+    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
     (runtime, request, previous, desired, backup)
 }
 
@@ -709,6 +876,18 @@ async fn installed_shell_runtime() -> CoreRuntime<InMemoryHost> {
 }
 
 mod app_planning;
+
+// Keep the assertion at the call site and name the exact file on read or byte mismatch.
+macro_rules! assert_file_bytes {
+    ($host:expr, $path:expr, $expected:expr $(,)?) => {{
+        let path = $path;
+        let bytes = $host
+            .read(path)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        assert_eq!(bytes, $expected, "{}", path.display());
+    }};
+}
 
 mod app_recovery;
 

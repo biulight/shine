@@ -1,6 +1,5 @@
 //! App planning regressions.
 use super::*;
-use crate::runtime::NullObserver;
 
 #[track_caller]
 fn assert_step_diagnostic(plan: &PlanV1, action: PlanActionV1, code: &str) {
@@ -370,8 +369,7 @@ generator = { script = 'remote.ts', runtime = 'bun', env = [{ source = 'URL', se
     assert!(executes(&remote, "remote.ts"));
     assert!(!executes(&remote, "local.ts"));
     let since = runtime.host().operations().len();
-    let error = runtime
-        .install_apps_approved(request, &approval, &mut NullObserver, &mut Interaction)
+    let error = install_app_approved(&runtime, request, &approval)
         .await
         .unwrap_err();
     assert_eq!(
@@ -381,28 +379,160 @@ generator = { script = 'remote.ts', runtime = 'bun', env = [{ source = 'URL', se
     assert_only_reads_and_locks(&runtime.host().operations()[since..]);
 }
 
-#[tokio::test]
-async fn approved_app_install_rechecks_generator_gate_before_writing_fallback() {
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+fn gated_template_snapshot(with_sibling: bool) -> PresetSnapshot {
+    let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
+    let (secret_declaration, sibling) = if with_sibling {
+        builder = builder.file("app/demo/label", b"@@LABEL@@".to_vec());
+        (
+            ", { name = 'TOKEN', sensitivity = 'secret' }",
+            "[[files]]\nsource='label'\ntransforms=['template']",
+        )
+    } else {
+        ("", "")
+    };
+    builder
         .file(
             "app/demo/shine.toml",
-            br#"dest = '~/.config/demo'
+            format!(r#"dest = '~/.config/demo'
 [permissions]
 schema_version = 1
 commands = ['bun']
-filesystem = [{ access = ['execute'], base = 'preset', path = 'gen.ts' }]
-environment = [{ name = 'LABEL', sensitivity = 'plain' }]
+filesystem = [{{ access = ['execute'], base = 'preset', path = 'gen.ts' }}]
+environment = [{{ name = 'LABEL', sensitivity = 'plain' }}{secret_declaration}]
 [[files]]
 source = 'config.txt'
 transforms = ['template']
-generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sensitivity = 'secret' }], when_env = 'TOKEN' }
-"#
-            .to_vec(),
+generator = {{ script = 'gen.ts', runtime = 'bun', env = [{{ source = 'TOKEN', sensitivity = 'secret' }}], when_env = 'TOKEN' }}
+{sibling}
+"#).into_bytes(),
         )
         .file("app/demo/config.txt", b"fallback for @@LABEL@@".to_vec())
-        .file("app/demo/gen.ts", b"process.stdout.write('generated')".to_vec())
-        .build();
-    let mut runtime = runtime(snapshot);
+        .file("app/demo/gen.ts", b"process.stdout.write('generated @@LABEL@@')".to_vec())
+        .build()
+}
+
+#[tokio::test]
+async fn new_upgrade_fallback_requires_the_gate_to_remain_missing() {
+    let snapshot = gated_template_snapshot(true);
+    let mut rt = runtime(snapshot.clone());
+    rt.context_mut_for_test()
+        .env
+        .insert("LABEL".into(), "demo".into());
+    let path = rt.context().home_dir.join(".config/demo/config.txt");
+    let manifest = seed_app_copies(
+        &rt,
+        &[
+            ("app/retired/old", &path, b"old"),
+            ("app/demo/old", &path.with_file_name("old"), b"keep"),
+        ],
+    )
+    .await;
+    let mut batch = app_request(LifecycleOperation::Upgrade, None);
+    batch.prune_stale = true;
+    let fallback = rt.plan_apps(batch.clone()).await.unwrap();
+    assert!(fallback.code_boundaries.is_empty());
+    let approval = PlanApprovalV1::for_reviewed_plan(&fallback).unwrap();
+    let mut context = rt.context().clone();
+    context.env.insert("TOKEN".into(), "new".into());
+    let triggered = CoreRuntime::new(rt.host().clone(), context, snapshot.clone());
+    let mut with_secret = batch.clone();
+    let missing = triggered.plan_apps(with_secret.clone()).await.unwrap();
+    assert!(!missing.is_ready());
+    assert!(
+        missing
+            .permissions
+            .uncomputable_codes
+            .contains("secret_input_identity_unavailable")
+    );
+    with_secret
+        .input_versions
+        .insert_secret_version("TOKEN", OpaqueSecretVersion::new("new-version"));
+    let since = rt.host().operations().len();
+    assert!(
+        triggered
+            .plan_apps(with_secret.clone())
+            .await
+            .unwrap()
+            .is_ready()
+    );
+    assert!(upgrade(&triggered, with_secret, &approval).await.is_err());
+    assert_only_reads_and_locks(&rt.host().operations()[since..]);
+    assert_eq!(app_manifest(&rt).await, manifest);
+    assert_eq!(rt.host().read(&path).await.unwrap(), b"old");
+    upgrade(&rt, batch.clone(), &approval).await.unwrap();
+    assert_eq!(
+        rt.host().read(&path.with_file_name("label")).await.unwrap(),
+        b"demo"
+    );
+    let repeat = rt.plan_apps(batch.clone()).await.unwrap();
+    assert!(
+        repeat.is_ready(),
+        "{:?}",
+        repeat.permissions.uncomputable_codes
+    );
+    assert!(repeat.code_boundaries.is_empty());
+    let report = upgrade(&rt, batch.clone(), &approval_for(&repeat))
+        .await
+        .unwrap();
+    assert!(report.updated_categories.is_empty());
+    let mut changed = rt.context().clone();
+    changed.env.insert("LABEL".into(), "different".into());
+    let changed = CoreRuntime::new(rt.host().clone(), changed, snapshot);
+    let changed_plan = changed.plan_apps(batch).await.unwrap();
+    assert!(!changed_plan.is_ready());
+    assert!(
+        changed_plan
+            .permissions
+            .uncomputable_codes
+            .contains("secret_input_identity_unavailable")
+    );
+    assert!(
+        repeat
+            .steps
+            .iter()
+            .any(|s| s.resource.as_deref() == Some("config.txt") && s.action == PlanActionV1::None)
+    );
+    assert_eq!(rt.host().read(&path).await.unwrap(), b"fallback for demo");
+    assert_eq!(
+        app_manifest(&rt).await.find_by_dest(&path).unwrap().source,
+        "app/demo/config.txt"
+    );
+    assert!(rt.host().process_requests().is_empty());
+    assert_no_app_journal(&rt).await;
+}
+
+#[tokio::test]
+async fn triggered_generator_binds_the_output_template_inputs() {
+    // Only the post-generation transform reads LABEL. No sibling can bind it for us.
+    let mut rt = runtime(gated_template_snapshot(false));
+    let path = rt.context().home_dir.join(".config/demo/config.txt");
+    seed_app_copies(&rt, &[("app/demo/config.txt", &path, b"old")]).await;
+    rt.context_mut_for_test().env.extend([
+        ("TOKEN".into(), "enabled".into()),
+        ("LABEL".into(), "before".into()),
+    ]);
+    let mut request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    request
+        .input_versions
+        .insert_secret_version("TOKEN", OpaqueSecretVersion::new("same-version"));
+    let approval = review_and_approve_app(&rt, &request).await;
+    rt.context_mut_for_test()
+        .env
+        .insert("LABEL".into(), "after".into());
+    let since = rt.host().operations().len();
+    let changed = rt.plan_apps(request.clone()).await.unwrap();
+    assert_ne!(changed.fingerprint().unwrap(), approval.plan_fingerprint);
+    let error = upgrade(&rt, request, &approval).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::plan::PlanApprovalError>(),
+        Some(&crate::plan::PlanApprovalError::PlanChanged)
+    );
+    assert_only_reads_and_locks(&rt.host().operations()[since..]);
+}
+
+#[tokio::test]
+async fn approved_app_install_rechecks_generator_gate_before_writing_fallback() {
+    let mut runtime = runtime(gated_template_snapshot(false));
     runtime
         .context_mut_for_test()
         .env
@@ -414,14 +544,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sen
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     assert!(plan.code_boundaries.is_empty());
-    assert!(
-        plan.permissions
-            .required
-            .contains(&PermissionV1::Filesystem {
-                access: FilesystemAccessV1::Write,
-                path: review_path(runtime.context(), &backup),
-            })
-    );
+    assert_file_permissions(&runtime, &plan, &[(FilesystemAccessV1::Write, &backup)]);
 
     let mut context = runtime.context().clone();
     context.env.insert("TOKEN".into(), "new-value".into());
@@ -433,13 +556,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sen
     let changed_plan = changed.plan_apps(changed_request.clone()).await.unwrap();
     assert!(changed_plan.is_ready(), "{changed_plan:?}");
     let since = changed.host().operations().len();
-    let error = changed
-        .install_apps_approved(
-            changed_request,
-            &approval,
-            &mut NullObserver,
-            &mut Interaction,
-        )
+    let error = install_app_approved(&changed, changed_request, &approval)
         .await
         .unwrap_err();
     assert_eq!(
@@ -448,13 +565,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sen
     );
     assert_only_reads_and_locks(&changed.host().operations()[since..]);
 
-    runtime
-        .install_apps_approved(
-            request.clone(),
-            &approval,
-            &mut NullObserver,
-            &mut Interaction,
-        )
+    install_app_approved(&runtime, request.clone(), &approval)
         .await
         .unwrap();
     assert_eq!(
@@ -463,15 +574,8 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'TOKEN', sen
     );
     assert_eq!(runtime.host().read(&backup).await.unwrap(), b"original");
     runtime.host().remove_file(&destination).await.unwrap();
-    let restored_plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let restored_approval = PlanApprovalV1::for_reviewed_plan(&restored_plan).unwrap();
-    runtime
-        .install_apps_approved(
-            request,
-            &restored_approval,
-            &mut NullObserver,
-            &mut Interaction,
-        )
+    let restored_approval = review_and_approve_app(&runtime, &request).await;
+    install_app_approved(&runtime, request, &restored_approval)
         .await
         .unwrap();
     assert_eq!(
@@ -496,22 +600,7 @@ async fn app_user_modification_is_preserved_unless_force_is_bound() {
     runtime
         .host()
         .put_file(&destination, b"user-edited".to_vec());
-    let manifest = AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination,
-            backup: None,
-            content_hash: crate::install::hash_content(b"desired"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
-    };
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"desired", None);
     let request = app_request(LifecycleOperation::Install, Some("demo"));
 
     let preserved = runtime.plan_apps(request.clone()).await.unwrap();
@@ -552,104 +641,120 @@ async fn app_plan_fingerprint_binds_manifest_and_live_state() {
 
 #[tokio::test]
 async fn app_upgrade_permissions_exclude_current_files_and_bind_their_state() {
+    let metadata = br#"dest = '~/.config/demo'
+[permissions]
+schema_version = 1
+administrator = true
+environment = [{ name = 'SOURCE', sensitivity = 'plain' }]
+[[files]]
+source = 'changed'
+[[files]]
+source = 'current'
+[[files]]
+source = 'manual'
+requires_admin = true
+generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', sensitivity = 'plain' }], when_env = 'SOURCE', auto = false }
+[[files]]
+source = 'saved'
+transforms = ['template']
+generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', sensitivity = 'plain' }], when_env = 'SOURCE', auto = false }
+[[files]]
+source = 'pending'
+transforms = ['template']
+generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', sensitivity = 'plain' }], when_env = 'SOURCE', auto = false }
+[[files]]
+source = 'config.json'
+requires_admin = true
+install_mode = 'json-merge'
+managed_keys = ['owned']
+"#;
+    let json = br#"{"owned":1,"personal":true}"#;
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-            .file("app/demo/shine.toml", b"dest = '~/.config/demo'\n[permissions]\nschema_version = 1\nenvironment = [{ name = 'SOURCE', sensitivity = 'plain' }]\n[[files]]\nsource = 'changed'\n[[files]]\nsource = 'current'\n[[files]]\nsource = 'manual'\ngenerator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', sensitivity = 'plain' }], when_env = 'SOURCE', auto = false }\n".to_vec())
-            .file("app/demo/changed", b"next".to_vec())
-            .file("app/demo/current", b"current".to_vec())
-            .file("app/demo/manual", b"fallback".to_vec())
-            .file("app/demo/gen.ts", b"process.stdout.write('generated')".to_vec())
-            .build();
+        .file("app/demo/shine.toml", metadata.to_vec())
+        .file("app/demo/changed", b"next".to_vec())
+        .file("app/demo/current", b"current".to_vec())
+        .file("app/demo/manual", b"fallback".to_vec())
+        .file("app/demo/saved", b"@@MISSING@@".to_vec())
+        .file("app/demo/pending", b"@@MISSING@@".to_vec())
+        .file(
+            "app/demo/gen.ts",
+            b"process.stdout.write('generated')".to_vec(),
+        )
+        .file("app/demo/config.json", br#"{"owned":1}"#.to_vec())
+        .build();
     let runtime = runtime(snapshot);
+    let host = runtime.host();
     let root = runtime.context().home_dir.join(".config/demo");
-    let entries = [
+    let destination = root.join("config.json");
+    host.put_file(&destination, json.to_vec());
+    let mut entries = vec![json_entry("config.json", &destination, "owned", json)];
+    for (name, bytes) in [
         ("changed", b"previous".as_slice()),
-        ("current", b"current".as_slice()),
-        ("manual", b"generated".as_slice()),
-    ]
-    .into_iter()
-    .map(|(name, bytes)| {
+        ("current", b"current"),
+        ("manual", b"generated"),
+        ("saved", b"last-good"),
+    ] {
         let destination = root.join(name);
-        runtime.host().put_file(&destination, bytes.to_vec());
-        AppEntry {
-            source: format!("app/demo/{name}"),
-            destination,
-            backup: None,
-            content_hash: crate::install::hash_content(bytes),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }
-    })
-    .collect();
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
+        host.put_file(&destination, bytes.to_vec());
+        entries.push(copy_entry(&format!("app/demo/{name}"), &destination, bytes));
+    }
+    put_raw_app_manifest(
+        &runtime,
+        &AppManifest {
             schema_version: APP_MANIFEST_SCHEMA_VERSION,
             entries,
-        })
-        .unwrap()
-        .into_bytes(),
+        },
     );
     let request = app_request(LifecycleOperation::Upgrade, None);
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let current = review_path(runtime.context(), &root.join("current"));
     assert!(
         !plan
             .permissions
             .required
-            .iter()
-            .any(|p| matches!(p, PermissionV1::Filesystem { path, .. } if path == &current))
+            .contains(&PermissionV1::Administrator)
     );
-    assert!(
-        plan.permissions
-            .required
-            .contains(&PermissionV1::Filesystem {
-                access: FilesystemAccessV1::Write,
-                path: review_path(runtime.context(), &root.join("changed"))
-            })
+    for resource in ["current", "manual", "saved", "pending", "config.json"] {
+        let path = review_path(runtime.context(), &root.join(resource));
+        assert!(!plan.permissions.required.iter().any(|p| matches!(p,
+            PermissionV1::Filesystem { path: observed, .. } if observed == &path)));
+    }
+    assert_file_permissions(
+        &runtime,
+        &plan,
+        &[(FilesystemAccessV1::Write, &root.join("changed"))],
     );
-    let manual = review_path(runtime.context(), &root.join("manual"));
-    assert!(!plan.permissions.required.iter().any(|p| matches!(p,
-            PermissionV1::Filesystem { path, .. } if path == &manual)));
     assert!(plan.steps.iter().any(|step| {
         step.diagnostic_codes
             .iter()
             .any(|code| code == "app_manual_refresh_required")
     }));
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    runtime
-        .host()
-        .put_file(root.join("current"), b"user edit".to_vec());
+    host.put_file(root.join("current"), b"user edit".to_vec());
     let changed_state = runtime.plan_apps(request.clone()).await.unwrap();
     assert_ne!(
         plan.fingerprint().unwrap(),
         changed_state.fingerprint().unwrap()
     );
-    assert!(
-        runtime
-            .upgrade_apps_approved(
-                request.clone(),
-                &approval,
-                AppApprovedUpgradeOptions::default(),
-                &mut crate::runtime::NullObserver,
-                &mut Interaction
-            )
-            .await
-            .is_err()
-    );
-    runtime
-        .host()
-        .put_file(root.join("current"), b"current".to_vec());
-    runtime
-        .upgrade_apps_approved(
-            request.clone(),
-            &approval,
-            AppApprovedUpgradeOptions::default(),
-            &mut crate::runtime::NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+    assert!(upgrade(&runtime, request.clone(), &approval).await.is_err());
+    host.put_file(root.join("current"), b"current".to_vec());
+    upgrade_with(
+        &runtime,
+        request.clone(),
+        &approval,
+        &mut NoAdminInteraction,
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.read(&destination).await.unwrap(), json);
+    assert_eq!(host.read(&root.join("manual")).await.unwrap(), b"generated");
+    let (saved, pending) = (root.join("saved"), root.join("pending"));
+    assert_eq!(host.read(&saved).await.unwrap(), b"last-good");
+    assert!(host.metadata(&pending).await.unwrap_err().is_not_found());
+    assert_eq!(host.read(&root.join("changed")).await.unwrap(), b"next");
+    assert!(!host.operations().iter().any(|op| {
+        matches!(op, HostOperation::Run { .. })
+            || matches!(op, HostOperation::Write(path) | HostOperation::Remove(path) if path == &saved || path == &pending)
+    }));
     let current_plan = runtime.plan_apps(request).await.unwrap();
     assert!(current_plan.permissions.required.is_empty());
 }
@@ -666,23 +771,7 @@ async fn app_managed_update_blocks_an_occupied_transaction_rollback_path() {
         crate::action::managed_file_rollback_path(&destination),
         b"foreign".to_vec(),
     );
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/config.toml".to_string(),
-                destination,
-                backup: None,
-                content_hash: crate::install::hash_content(b"previous-managed"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            }],
-        })
-        .unwrap()
-        .into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"previous-managed", None);
     let plan = runtime
         .plan_apps(app_request(LifecycleOperation::Upgrade, Some("demo")))
         .await
@@ -790,22 +879,16 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', se
         .home_dir
         .join(".config/demo/generated.txt");
     runtime.host().put_file(&destination, b"installed".to_vec());
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
+    put_raw_app_manifest(
+        &runtime,
+        &AppManifest {
             schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/generated.txt".to_string(),
-                destination: destination.clone(),
-                backup: None,
-                content_hash: crate::install::hash_content(b"installed"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            }],
-        })
-        .unwrap()
-        .into_bytes(),
+            entries: vec![copy_entry(
+                "app/demo/generated.txt",
+                &destination,
+                b"installed",
+            )],
+        },
     );
     let request = AppRefreshPlanRequest {
         category: "demo".to_string(),
@@ -980,39 +1063,39 @@ async fn app_target_plan_ignores_unrelated_manifest_and_live_state() {
     let mut manifest = AppManifest {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
         entries: vec![
-            AppEntry {
-                source: "app/demo/config.toml".to_string(),
-                destination: demo_destination,
-                backup: None,
-                content_hash: crate::install::hash_content(b"desired"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            },
-            AppEntry {
-                source: "app/other/config.toml".to_string(),
-                destination: other_destination.clone(),
-                backup: None,
-                content_hash: crate::install::hash_content(b"first"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            },
+            copy_entry("app/demo/config.toml", &demo_destination, b"desired"),
+            copy_entry("app/other/config.toml", &other_destination, b"first"),
         ],
     };
-    let manifest_path = runtime.context().shine_dir.join("app-manifest.toml");
-    runtime.host().put_file(
-        &manifest_path,
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
+    put_raw_app_manifest(&runtime, &manifest);
     let request = app_request(LifecycleOperation::Install, Some("demo"));
     let initial = runtime.plan_apps(request.clone()).await.unwrap();
+    // A filtered aggregate still shares the full manifest, including skipped owners.
+    let mut batch = app_request(LifecycleOperation::Upgrade, None);
+    batch.prune_stale = true;
+    let selected = runtime
+        .installed_app_upgrade(&batch, ["demo".into()])
+        .unwrap();
+    let plan = runtime.plan_apps(selected.clone()).await.unwrap();
+    assert!(plan.steps.iter().all(|s| s.target != "app/other"));
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
 
     manifest.entries[1].content_hash = crate::install::hash_content(b"second");
-    runtime.host().put_file(
-        &manifest_path,
-        toml::to_string(&manifest).unwrap().into_bytes(),
+    put_raw_app_manifest(&runtime, &manifest);
+    let changed = runtime.plan_apps(selected.clone()).await.unwrap();
+    assert!(approval.validate(&changed).is_err());
+    // Two unselected owners cannot claim the same backup in a filtered batch.
+    let mut sibling = copy_entry(
+        "app/third/config.toml",
+        &other_destination.with_file_name("third"),
+        b"x",
     );
+    sibling.backup = Some(other_destination.with_file_name("shared.bak"));
+    manifest.entries[1].backup = sibling.backup.clone();
+    manifest.entries.push(sibling);
+    put_raw_app_manifest(&runtime, &manifest);
+    let blocked = runtime.plan_apps(selected).await.unwrap();
+    assert_step_diagnostic(&blocked, PlanActionV1::Blocked, "app_backup_occupied");
     runtime
         .host()
         .put_file(&other_destination, b"second".to_vec());
@@ -1034,36 +1117,89 @@ async fn app_upgrade_prune_blocks_stale_copy_with_noncanonical_backup() {
         .join(".config/demo/config.legacy");
     runtime.host().put_file(&destination, b"managed".to_vec());
     runtime.host().put_file(&backup, b"original".to_vec());
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination,
-            backup: Some(backup),
-            content_hash: crate::install::hash_content(b"managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
+    let entry = AppEntry {
+        backup: Some(backup),
+        ..copy_entry("app/demo/config.toml", &destination, b"managed")
+    };
+    save_app_receipt(&runtime, entry).await;
 
-    let plan = runtime
-        .plan_apps(AppPlanRequest {
-            prune_stale: true,
-            ..app_request(LifecycleOperation::Upgrade, None)
-        })
+    let mut batch = app_request(LifecycleOperation::Upgrade, None);
+    batch.prune_stale = true;
+    let split = runtime
+        .installed_app_upgrade(&batch, ["demo".into()])
+        .unwrap();
+    for request in [batch, split] {
+        let plan = runtime.plan_apps(request).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_step_diagnostic(
+            &plan,
+            PlanActionV1::Blocked,
+            "app_stale_removal_unsupported",
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_upgrade_rechecks_retired_source_receipts_and_privileges() {
+    let retired = runtime(PresetSnapshot::builder(PresetSourceKind::External).build());
+    let mut batch = app_request(LifecycleOperation::Upgrade, None);
+    batch.prune_stale = true;
+    let split = retired
+        .installed_app_upgrade(&batch, ["demo".into()])
+        .unwrap();
+    assert!(retired.plan_apps(split.clone()).await.is_err());
+    seed_privileged_static_copy_app(&retired, b"managed", None).await;
+    let plan = retired.plan_apps(split.clone()).await.unwrap();
+    assert!(plan.is_ready());
+    // Even identical steps must not transfer approval to an unrestricted batch.
+    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let all = retired.plan_apps(batch.clone()).await.unwrap();
+    assert_eq!(plan.steps, all.steps);
+    assert!(approval.validate(&all).is_err());
+    assert!(
+        plan.permissions
+            .required
+            .contains(&PermissionV1::Administrator)
+    );
+    let active = CoreRuntime::new(
+        retired.host().clone(),
+        retired.context().clone(),
+        privileged_static_copy_app_snapshot(),
+    );
+    assert!(active.plan_apps(split.clone()).await.is_err());
+    let live = active
+        .installed_app_upgrade(&batch, ["demo".into()])
+        .unwrap();
+    assert!(retired.plan_apps(live).await.is_err());
+
+    let empty = CoreRuntime::new(
+        retired.host().clone(),
+        retired.context().clone(),
+        PresetSnapshot::builder(PresetSourceKind::External)
+            .file("app/demo/shine.toml", b"dest='~/demo'\nfiles=[]\n".to_vec())
+            .build(),
+    );
+    assert!(empty.plan_apps(split.clone()).await.is_err());
+    let scoped = empty
+        .installed_app_upgrade(&batch, ["demo".into()])
+        .unwrap();
+    assert_eq!(empty.plan_apps(scoped).await.unwrap().steps, plan.steps);
+    let explicit = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    assert!(empty.plan_apps(explicit).await.is_err());
+
+    let mut damaged = app_manifest(&retired).await;
+    // Changing just the schema outside the approved batch still invalidates it.
+    damaged.schema_version = APP_MANIFEST_SCHEMA_VERSION;
+    put_raw_app_manifest(&retired, &damaged);
+    let changed = retired.plan_apps(split.clone()).await.unwrap();
+    assert_eq!(changed.steps, plan.steps);
+    assert!(approval.validate(&changed).is_err());
+    damaged.entries[0].source = "app/demo/".into();
+    damaged
+        .save(retired.host(), &retired.context().shine_dir)
         .await
         .unwrap();
-
-    assert!(!plan.is_ready());
-    assert_step_diagnostic(
-        &plan,
-        PlanActionV1::Blocked,
-        "app_stale_removal_unsupported",
-    );
+    assert!(retired.plan_apps(split).await.is_err());
 }
 
 #[tokio::test]
@@ -1094,35 +1230,12 @@ async fn stale_app_hashing_preserves_destination_admission_and_prune_semantics()
                 .host()
                 .put_file(&destination, current.as_bytes().to_vec());
         }
-        let keys = vec!["managed".to_string()];
-        let manifest = AppManifest {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/old".into(),
-                destination: destination.clone(),
-                backup: None,
-                content_hash: if json {
-                    crate::runtime::managed_json::managed_json_hash(br#"{"managed":true}"#, &keys)
-                        .unwrap()
-                } else {
-                    crate::install::hash_content(b"managed")
-                },
-                install_strategy: if json {
-                    crate::install::AppInstallStrategy::JsonMerge {
-                        managed_keys: keys,
-                        personal_keys: Default::default(),
-                    }
-                } else {
-                    crate::install::AppInstallStrategy::Copy
-                },
-                uses_env: false,
-                requires_admin: false,
-            }],
+        let entry = if json {
+            json_entry("old", &destination, "managed", br#"{"managed":true}"#)
+        } else {
+            copy_entry("app/demo/old", &destination, b"managed")
         };
-        manifest
-            .save(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap();
+        let manifest = save_app_receipt(&runtime, entry).await;
         let since = runtime.host().operations().len();
         let plan = runtime
             .plan_apps(AppPlanRequest {

@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub(super) fn active_app_sources(categories: &[AppCategory]) -> BTreeSet<String> {
+    categories
+        .iter()
+        .flat_map(|category| {
+            category
+                .files
+                .iter()
+                .map(|file| file.logical_source(&category.name))
+        })
+        .collect()
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
     pub(super) async fn plan_app_convergence(
         &self,
@@ -23,18 +35,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .iter()
             .map(|entry| crate::runtime::secret_files::path_key(&entry.target))
             .collect();
-        let active_sources = categories
+        let active_sources = active_app_sources(categories);
+        // Secret steps precede file and cache planning. Collect their changes once.
+        let mut changed_categories: BTreeSet<_> = steps
             .iter()
-            .flat_map(|category| {
-                category
-                    .files
-                    .iter()
-                    .map(|file| file.logical_source(&category.name))
+            .filter(|s| {
+                s.resource
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("secret:"))
+                    && matches!(
+                        s.action,
+                        PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
+                    )
             })
-            .collect::<BTreeSet<_>>();
-
-        let mut changed_categories = BTreeSet::new();
+            .map(|s| s.target.clone())
+            .collect();
         for category in categories {
+            let start = permissions.required.len();
             permissions.declaration_without_opaque_code(
                 category.permissions.as_ref(),
                 "app_permission_declaration_missing",
@@ -50,16 +67,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )
                 .await?;
             }
-            let mut category_changes = steps.iter().any(|s| {
-                s.target == format!("app/{}", category.name)
-                    && s.resource
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with("secret:"))
-                    && matches!(
-                        s.action,
-                        PlanActionV1::Create | PlanActionV1::Update | PlanActionV1::Remove
-                    )
-            });
+            let target = format!("app/{}", category.name);
+            let mut category_changes = changed_categories.contains(&target);
             for file in &category.files {
                 category_changes |= self
                     .plan_app_file(
@@ -79,6 +88,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .await?;
             }
 
+            permissions.record_app_admin(&category.name, start);
             if category_changes {
                 add_shine_receipt_permission(
                     self.context(),
@@ -86,7 +96,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     "app-manifest.toml",
                     request.operation,
                 );
-                changed_categories.insert(format!("app/{}", category.name));
+                changed_categories.insert(target);
             }
         }
 
@@ -116,6 +126,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     LifecycleOperation::Upgrade => &category.post_upgrade,
                     _ => &[],
                 };
+                let start = permissions.required.len();
                 plan_app_hooks(
                     self,
                     category,
@@ -126,9 +137,41 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     steps,
                 )
                 .await?;
+                permissions.record_app_admin(&category.name, start);
             }
         }
 
+        // If a stale path passes to another category, defer both ends of the transfer.
+        // Repeat only for chained handoffs, regardless of manifest order.
+        if request.prune_stale
+            && request.target.is_none()
+            && request.input_versions.app_upgrade.is_none()
+            && !permissions.app_admin.is_empty()
+        {
+            let links = manifest
+                .effective_entries(None)
+                .into_iter()
+                .filter_map(|entry| {
+                    let owner = entry.inventory_category()?;
+                    let source = declared_targets
+                        .get(&crate::install::manifest::claim_key(&entry.destination))?;
+                    let (next, _) = app_source_parts(source)?;
+                    (owner != next).then_some((owner, next))
+                })
+                .collect::<Vec<_>>();
+            loop {
+                let before = permissions.app_admin.len();
+                for &(old, new) in &links {
+                    if permissions.app_admin.contains(old) || permissions.app_admin.contains(new) {
+                        permissions.app_admin.insert(old.to_owned());
+                        permissions.app_admin.insert(new.to_owned());
+                    }
+                }
+                if before == permissions.app_admin.len() {
+                    break;
+                }
+            }
+        }
         Ok(())
     }
 }

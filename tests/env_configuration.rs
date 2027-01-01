@@ -5,6 +5,10 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/output.rs"]
+mod output;
+use output::{assert_failed_with, assert_stderr_contains};
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -88,10 +92,7 @@ impl Fixture {
     fn fail(&self, project: bool, args: &[&str], message: &str) {
         let out = self.run(project, args);
         assert!(!out.status.success(), "{args:?}: {out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(message),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, message);
     }
     fn write_shell_token(&self, shell: &str, value: &str) -> Vec<u8> {
         self.write(
@@ -200,10 +201,7 @@ fn workspace_mirror_preflight_precedes_seal_lock_and_all_source_edits() {
             .args(args)
             .output()
             .unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "read-only");
         assert!(!f.0.join(".shine-seal.lock").exists());
         assert_eq!(f.read("base.toml"), plain);
         assert_eq!(f.read("state/overlay/local.toml"), plain);
@@ -215,10 +213,7 @@ fn workspace_mirror_preflight_precedes_seal_lock_and_all_source_edits() {
         .args(["env", "secret", "seal", "local.toml"])
         .output()
         .unwrap();
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "read-only");
     assert_eq!(fs::read_dir(mirror).unwrap().count(), 1);
 }
 
@@ -271,10 +266,7 @@ fn f09_seal_mirror_temp_rejects_before_recipient_probes_or_first_write() {
         let out = seal_with_mirror_temp(&f).output().unwrap();
         assert!(!f.0.join("calls").exists(), "{policy}: {}", f.read("calls"));
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("read-only"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "read-only");
         assert!(!contains_plaintext(&out));
         assert!(!f.0.join("outside/.shine-seal.lock").exists());
         assert_eq!(f.read("outside/first.toml"), PLAIN_SOURCE);
@@ -297,10 +289,7 @@ fn f09_seal_standalone_checks_temp_only_for_existing_payloads() {
     }
     cmd.args(["last.toml", "--backend", "age", "-r", "age1test"]);
     let out = cmd.output().unwrap();
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "read-only");
     assert!(!f.0.join("calls").exists());
     assert!(!f.0.join("outside/.shine-seal.lock").exists());
     assert_eq!(f.read("outside/last.toml"), source);
@@ -327,10 +316,7 @@ fn f09_seal_missing_recipients_stop_before_decrypt_prompt_or_first_write() {
         let out = ordinary_seal(&f).output().unwrap();
         assert!(!f.0.join("calls").exists(), "{}", f.read("calls"));
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("recipients are required"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "recipients are required");
         assert!(!contains_plaintext(&out));
         assert_eq!(f.read("outside/first.toml"), PLAIN_SOURCE);
         assert_eq!(f.read("outside/last.toml"), source);
@@ -636,10 +622,7 @@ fn f16_seal_pins_a_same_named_source_and_rejects_an_identical_replacement() {
     fs::write(&release, "").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("seal source lock changed"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "seal source lock changed");
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     let retry = seal().output().unwrap();
     assert!(retry.status.success(), "{retry:?}");
@@ -1305,10 +1288,7 @@ fn f04_proxy_list_includes_project_only_legacy_installations_outside_the_project
     fs::rename(&target, &moved).unwrap();
     let call = proxy_probe(&f, &target, "demo");
     assert!(!call.status.success() && call.stdout.is_empty(), "{call:?}");
-    assert!(
-        String::from_utf8_lossy(&call.stderr).contains("no longer exists"),
-        "{call:?}"
-    );
+    assert_stderr_contains(&call, "no longer exists");
     let missing = f.ok(false, &["proxy", "list"]);
     assert!(
         missing.contains("demo: blocked") && missing.contains("target"),
@@ -1419,11 +1399,7 @@ fn f17_proxy_rechecks_the_reviewed_file_after_waiting_for_the_config_lock() {
         fs::rename(&target, f.0.join("original")).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
     });
-    assert!(
-        !result.status.success()
-            && String::from_utf8_lossy(&result.stderr).contains("target changed"),
-        "{result:?}"
-    );
+    assert_failed_with(&result, "target changed");
     assert_eq!(files.map(|p| f.read(p)), before);
 }
 
@@ -1479,10 +1455,7 @@ fn f03_proxy_toggles_recheck_user_after_waiting_for_the_selected_lock() {
         let replacement = f.read("state/config.toml").replace("VALUE", "OTHER");
         let out =
             during_proxy_lock_wait(&f, &mut cmd, || f.write("state/config.toml", &replacement));
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("changed"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "changed");
         assert_eq!(f.read("state/config.toml"), replacement);
         assert_eq!(f.read("project/shine.config.toml"), "# untouched\n");
     }
@@ -1506,10 +1479,7 @@ fn f03_proxy_rejects_replaced_lifecycle_lock_while_waiting_for_config() {
             fs::rename(&path, path.with_extension(action)).unwrap();
             fs::write(path, "").unwrap();
         });
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock changed"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "lock changed");
         assert_eq!(f.read("state/config.toml"), before);
     }
 }
@@ -1857,10 +1827,7 @@ fn f03_proxy_mixed_receipts_verify_binding_without_enabling_a_new_launcher() {
             command.args(["--with", "OTHER"]);
         }
         let out = command.output().unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("bound proxy"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "bound proxy");
         assert_eq!(f.read("state/config.toml"), rules);
         assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
         assert_eq!(f.read("state/bin/demo"), wrapper);
@@ -1925,11 +1892,7 @@ fn f02_proxy_invalid_receipt_name_is_not_printed_by_self_uninstall() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr)
-                .contains("proxy command must be a bare command name"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "proxy command must be a bare command name");
         for stream in [&out.stdout, &out.stderr] {
             let text = String::from_utf8_lossy(stream).replace("\r\n", "\n");
             assert!(
@@ -1965,10 +1928,7 @@ fn f02_proxy_missing_launchers_require_explicit_repair_or_removal() {
         } else {
             "launcher set is incomplete"
         };
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(msg),
-            "{out:?}"
-        );
+        assert_failed_with(&out, msg);
         assert!(!f.0.join("state/bin").exists());
         assert_eq!(f.read("state/proxy-manifest.toml"), receipt);
         if legacy {
@@ -2055,11 +2015,7 @@ fn f01_windows_proxy_binds_the_exe_and_rejects_a_shadowed_target() {
     assert_eq!(install(&plain), plain);
     fs::copy(&interpreter, &exe).unwrap();
     let rejected = run();
-    assert!(
-        !rejected.status.success()
-            && String::from_utf8_lossy(&rejected.stderr).contains("reinstall"),
-        "{rejected:?}"
-    );
+    assert_failed_with(&rejected, "reinstall");
     assert!(!f.0.join("outside/ran").exists());
     assert_eq!(install(&exe), exe);
     let launched = run();
@@ -2096,10 +2052,7 @@ fn f01_proxy_pass_through_preserves_dispatch_name_and_rejects_a_new_chain() {
             !result.status.success() && result.stdout.is_empty(),
             "{result:?}"
         );
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("proxy target"),
-            "{result:?}"
-        );
+        assert_stderr_contains(&result, "proxy target");
     }
     fs::remove_file(&target).unwrap();
     symlink("dispatcher", &target).unwrap();
@@ -2121,12 +2074,17 @@ fn f01_proxy_pass_through_preserves_dispatch_name_and_rejects_a_new_chain() {
 
 #[test]
 fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
-    for mode in ["enabled", "disabled", "missing"] {
+    for (mode, legacy) in [
+        ("enabled", ""),
+        ("disabled", ""),
+        ("missing", ""),
+        ("disabled", "allow_sys_code=true"),
+    ] {
         let f = Fixture::new();
         let target = legacy_installation(&f, "probe");
         let enabled = mode == "enabled";
         let rule = if mode == "missing" { "other" } else { "probe" };
-        f.write("state/config.toml",&format!("schema_version=3\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
+        f.write("state/config.toml",&format!("schema_version=3\n{legacy}\n[[env_proxy]]\ncommand='{rule}'\nenabled={enabled}\nwith=['VALUE=CHILD_VALUE']\n[env]\nVALUE='injected'\n"));
         let before = fs::read(f.0.join("state/config.toml")).unwrap();
         for code in [
             0,
@@ -2191,10 +2149,7 @@ fn proxy_exec_preserves_normal_status_streams_and_injection_selection() {
             .unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("installed target"),
-            "{result:?}"
-        );
+        assert_stderr_contains(&result, "installed target");
         assert_eq!(fs::read(f.0.join("state/config.toml")).unwrap(), before);
     }
 }
@@ -2776,10 +2731,7 @@ printf PRIVATE_DECRYPTED_CANARY
         );
         f.write("project/shine.config.toml", project);
         let out = run();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("authorization"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "authorization");
         assert!(!f.0.join("log").exists());
     }
     f.write("state/config.toml", "schema_version=3\n[[env_proxy]]\ncommand='demo'\nwith=['FIRST']\n[env]\nFIRST_SECRET='YQ=='\n");
@@ -3663,10 +3615,7 @@ fn assert_empty_age_rejected(args: &str) {
     assert_eq!(f.read("input"), "PROJECT_CANARY");
     assert_eq!(f.read(target), original, "{out:?}");
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("no ciphertext"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "no ciphertext");
     assert!(!contains_plaintext(&out));
 }
 
@@ -4173,10 +4122,7 @@ fn inactive_mirror_rejects_project_writes_before_locks_or_encryption() {
     ] {
         let out = run(args);
         assert!(!out.status.success(), "{args:?}: {out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("read-only"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "read-only");
         assert!(!signal.exists());
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
         assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
@@ -4293,10 +4239,7 @@ fn f09_project_encryption_rechecks_both_source_layers_and_recipient_policy() {
         f.write("release", "");
         let out = child.wait_with_output().unwrap();
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("retry"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "retry");
         for (file, original) in files {
             assert_eq!(
                 f.read(file),
@@ -4486,10 +4429,7 @@ fn inactive_mirror_rejects_project_proxy_toggle_before_lock() {
         .args(["env", "proxy", "disable", "demo", "--project"])
         .output()
         .unwrap();
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "read-only");
     assert_eq!(fs::read_to_string(path).unwrap(), "# untouched\n");
     assert_eq!(fs::read_dir(project).unwrap().count(), 1);
 }
@@ -4862,10 +4802,7 @@ fn stage3_unbound_user_rule_cannot_release_to_a_matching_replacement_launcher() 
             !out.status.success() && out.stdout.is_empty() && !log.exists(),
             "{out:?}"
         );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("authorization"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "authorization");
     }
     f.fail(false, &["proxy", "disable", "demo"], "rebind");
     assert!(!call().status.success() && !log.exists());

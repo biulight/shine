@@ -244,6 +244,25 @@ exit $LASTEXITCODE
     fn exercise(self) {
         let case = current_case();
         self.check(&case, false, Target("gpg\nA user\n"));
+        let user = fs::read_to_string(case.0.join(USER)).unwrap();
+        case.write(
+            USER,
+            &format!("allow_app_hooks=true\nallow_sys_code=true\n{user}"),
+        );
+        let installed = case.installed();
+        let (_, warnings) = case.run(
+            case.cli(Path::new(CURRENT), false)
+                .args(["env", "proxy", "list"]),
+            0,
+        );
+        assert!(warnings.contains("retired and ignored"));
+        assert!(
+            case.installed() == installed,
+            "listing changed installation evidence"
+        );
+        case.events("");
+        self.check(&case, false, Target("gpg\nA user\n"));
+        case.write(USER, &user);
         self.check(&case, true, Target("gpg\nA user\n"));
         self.check(&case, true, BackendFailure);
         case.write(PROJECT, FULL);

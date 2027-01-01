@@ -9,10 +9,17 @@ use std::path::{Component, Path};
 impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
     pub(super) async fn run_app_process(&self, request: ProcessRequest) -> Result<ProcessOutput> {
         self.check_analysis_command()?;
+        self.await_app_process(self.host().run(request)).await
+    }
+
+    async fn await_app_process(
+        &self,
+        run: impl Future<Output = Result<ProcessOutput>>,
+    ) -> Result<ProcessOutput> {
         let output = tokio::select! {
             biased;
             () = self.analysis.cancelled() => return Err(crate::analysis::TerminalFailure::Cancelled.into()),
-            result = self.host().run(request) => result?,
+            result = run => result?,
         };
         if output.interrupted {
             self.analysis.cancel();
@@ -143,7 +150,8 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     .insert("SHINE_APP_OVERLAY_DIR".into(), String::new());
             }
             self.check_analysis_command()?;
-            self.run_app_process(request).await
+            self.await_app_process(self.host().run_app_script(request))
+                .await
         }
         .await;
         let cleanup = self.io().remove_dir_all(&invocation).await;

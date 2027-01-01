@@ -134,11 +134,24 @@ retain expanded review (ADR 0160). No rendering module creates approval or chang
 (ADR 0126).
 
 Before ordinary upgrade dispatch can initialize configuration or run advisory/release checks, a
-read-only load and Core review test complete upgrade convergence. Positive convergence prints the
-existing no-op result and stops without approval, preparation, locks, journals or execution. Full
-Plan rendering remains available. Work, blockers, preservation or failed observations fall through
-to the original upgrade route; it recaptures inputs and retains normal approval and apply-time
-validation. Explicit `--pull` retains its separate source synchronization behavior (ADR 0153).
+read-only load and Core review test complete upgrade convergence. Compatibility, target resolution
+and planning use one [captured source](../../../cli/src/core_runtime.rs). On convergence the CLI
+reports the result and applicable Preset, configuration and Sys notices without approval,
+preparation, locks, journals or execution. Full Plan rendering remains available. Work, blockers,
+preservation or failed observations fall through silently to normal dispatch, which recaptures
+inputs and owns the notices. Explicit `--pull` retains its separate synchronization (ADR 0153).
+
+For `upgrade --skip-admin`, profile selection and App filtering share a snapshot within each
+route. A privileged App batch requires a complete inventory. Selection requires a ready
+preview except when an unsupported administrator JSON transfer is the only blocker.
+Defer all linked categories under `--prune-stale` and explain that limitation once.
+The blocked preview can never be approved. Review the
+remaining categories in [one App Plan](../decisions/0238-filtered-app-upgrade.md).
+An installed category without declarations for this platform still receives stale review.
+Explicit targets require an available Preset. Sys verifies ownership before filtering.
+If every remaining Plan converges and no personal key needs review, report skips once and
+stop. Otherwise normal dispatch repeats selection and verifies fresh permissions before preparation.
+Report cache writes as maintenance without triggering file hooks or counting user file updates.
 
 Before reporting convergence and at review, preparation and apply, the CLI verifies the
 [loaded configuration inputs](../decisions/0190-user-management-and-lifecycle-inputs.md).
@@ -179,8 +192,10 @@ the stopping domain and earlier domains with retained changes.
 The `self_install.rs` facade delegates configuration orchestration to `self_install/config_upgrade.rs`;
 Update checks (including explicit generator evaluation), release installation and local binary
 publication have separate owners.
-Compatibility checks precede Shell/App/Sys review, prevalidation and execution. Target routes normalize App/Shell file/command suffixes to categories, reject malformed
-Sys targets and limit stale pruning to App. Selector parsing preserves literal category whitespace
+Sys target syntax and incompatible flags are checked before loading the runtime or pulling
+sources. Compatibility checks precede Shell/App/Sys review, prevalidation and execution.
+Target routes normalize App/Shell file/command suffixes to categories and limit stale pruning
+to App. Selector parsing preserves literal category whitespace
 before matching; blank-operand rejection does not trim nonblank identities. The private
 `TargetUpgradeSummary` preserves each domain's
 counting units, restart hints and authoritative fatal report total; aggregate counters, lazy no-op
@@ -278,6 +293,10 @@ Relative imports therefore cannot reopen changed checkout helpers.
 Bun dependency mode still comes from the captured script's source layer. Execution and spawn errors
 both clean only the invocation tree; persistent artifact output uses the existing state/cache
 paths. Plans declare the create/remove effects before execution (ADR 0092).
+On Windows, RealHost attaches each suspended snapshot script to a private Job before resuming
+it. Generators always close the Job with tree cleanup. Successful script hooks and artifacts
+release the limits before closing. File groups reuse the same launch primitive with their
+existing completion and cancellation policy.
 
 ## Shell availability and ownership inspection
 
@@ -1039,11 +1058,17 @@ its existing manifest reloads. The factory requires only `FileSystemObservationH
 locals grant no execution authority. See
 [ADR 0121](../decisions/0121-resource-specific-app-action-factories.md).
 
-Approved App install routes two deliberately narrow creation cases through the Roadmap Phase 4
-executor: a static Copy whose manifest receipt is absent and whose destination is either absent or
-an unowned regular file with an absent fixed backup path. Approved install and upgrade also route
-an unchanged receipt-owned, in-place static Copy replacement
-through the executor. Ordinary uninstall also routes an unchanged, receipt-owned, unprivileged
+App install journals new static and generated Copy files at absent paths or unowned regular
+files with an available backup path. Upgrade creates them only at an absent, unowned destination
+after any approved stale removal commits. Install rechecks the reviewed target after generator
+evaluation. Eligible in-place updates use the same rollback and receipt checks in both operations.
+Forced reinstall binds changed Copy results to the observed bytes and mode. If a user edited
+the file, `RestoreEditedCopy` also identifies the old receipt hash and generation marker.
+JSON uses the existing managed-key rollback. Recovery never reruns a generator.
+A [same-path switch](../decisions/0239-app-strategy-recovery.md) between Copy and JSON uses
+whole-file creation or replacement with both receipt identities. An intervening edit blocks
+rollback, including a change outside the JSON subset.
+Ordinary uninstall also routes an unchanged, receipt-owned, unprivileged
 static Copy through the executor, including restoration of an unchanged canonical persistent
 backup. Forced uninstall of a user-modified file uses a separate action for the same static Copy
 boundary. Administrator static Copy create, update, and removal reuse these actions with privileged
@@ -1169,7 +1194,8 @@ evaluation to categories in the installed inventory (ordinary and private secret
 Installed alias resolution uses that same inventory. Explicit `app info` and the available-target
 fallback of `info` can still inspect uninstalled categories. Missing sources are queried separately.
 A missing installed static destination remains visible even with an unchanged source.
-Suggest upgrade only with available desired content and no known category blocker.
+Distinguish blockers for category installation from the ability to restore a missing file
+by upgrading. A missing generator trigger can make reinstallation replace an existing output.
 The CLI derives `AppRow` values from the same `AppFileInspection` records that Core
 projects into `LifecycleOutcomeV1`. Ordinary inspection never runs generators; explicit evaluation
 assesses each file once without a second run solely to build the structured result. No independent
@@ -1186,8 +1212,33 @@ unjournaled work, journaled updates and journaled relocations. Only the last own
 other relocated paths retain the existing uninstall/rollback behavior. Journaled variants retain the
 execution capability through immediate manifest save and transaction commit, then release it at the
 same per-file boundary. Receipt-save failure leaves the journal for explicit recovery (ADR 0128).
-The operation visits every manifest-tracked install and cleans up stale entries
-whose preset no longer exists. `shine upgrade app/<category>` selects manifest entries before the
+The operation visits every manifest-tracked install and preserves missing sources by default.
+Only `--prune-stale` requests removal of unchanged managed entries.
+For new automatic files, a missing trigger binds the transformed static fallback.
+An installed fallback can skip evaluation only if its managed content, receipt and
+transformed source still match at the same destination and privilege level.
+For an unchanged receipt hash, persist the first generation marker before repairing an absent
+file, replenishing missing keys or replacing an approved user edit. Recheck an existing object
+before merging. A fallback that restores the same keys and values retains prior generation
+history for that target. A receipt-only change
+counts toward the interruption report without requesting a reload or restart.
+Without the trigger, preserve prior generated output. Inspection and planning both compare
+the static fallback on first review of newly personal keys from a static source. A declined
+key can still update the old JSON receipt alone. Recheck the original review before planning adoption.
+Skip post-upgrade hooks for categories with failed files, even after a sibling commits.
+Verify JSON output before pruning. Observe stale Copy bytes only for their owner's removal.
+Generated creations and eligible in-place updates reuse Copy and unprivileged JSON
+transactions. Report durable writes even if cleanup fails, including private receipts
+committed before ordinary assessment. For a missing Secret with an identical receipt,
+the durable applied observation completes the write. Neither rewrite the private store
+nor report a private receipt write. Pruning an already absent Secret removes only the receipt.
+Pass committed categories to the current file phase. Reinstall also publishes each file
+receipt before proceeding, including direct generator fallbacks.
+Ordinary removals count as committed only after the journal marker is durable.
+When all old sources retire, install independent additions before pruning. A claimed
+destination waits for its owner's removal. If no installation record survives an
+interruption, the user must review a fresh install after recovery.
+`shine upgrade app/<category>` selects manifest entries before the
 stale/update loop, so no other app category can be mutated. Shell and managed-sys targeted upgrades
 apply the same pre-mutation filtering at their own category/item boundaries. The owning subsystems reapply templates during `shine upgrade` so installed files
 pick up changed environment values.
@@ -1279,8 +1330,8 @@ Explicit refresh delegates to `app/refresh.rs`; `app/refresh_selection.rs` share
 selection and exact receipt admission with the planner. Each caller loads its own current manifest
 at the original observation boundary; no review-time selection crosses into approved execution.
 Preparation selects exact receipt-owned generated files and completes administrator authorization; per-file apply retains generator/transform/read/
-install/upsert order and continues after a file failure. Completion saves the shared manifest once
-when any file changed, then runs post-upgrade hooks. The approved caller retains the lifecycle lock
+install/upsert order and continues after a file failure. Completion saves remaining receipt changes
+together, then runs post-upgrade hooks for file writes. The approved caller retains the lifecycle lock
 and fresh approval gate throughout. A final receipt-save error still prevents hooks and leaves the
 already-applied file writes with the previous durable receipt; no new transaction or automatic
 rollback is introduced (ADR 0130).
@@ -1312,9 +1363,12 @@ The execution and reporting rules remain:
    potential post-upgrade hooks. Embedded generator Plans also bind the runtime-script
    materialization path before generator execution. The CLI passes that exact reviewed request,
    including opaque secret input versions, through preparation and Core's final pre-mutation Plan
-   regeneration.
+   regeneration. When the target already matches, record first generation at the batch save.
+   When the same managed hash requires a repair, save only its marker against the last durable
+   manifest, then recheck the full target before writing. Only file writes trigger reloads or restart hints.
 4. An existing managed destination is the last-known-good snapshot when a
-   generator fails; a first-time enabled generator failure is fatal.
+   generator fails. Invalid JSON output for an installed in-place file fails that file and
+   prevents the category reload. A first-time enabled generator failure is fatal.
 5. Only `generator.env` values are injected. External preset or overlay generator code requires a
    matching `app/<category>` scoped trust grant. Execution is deadline- and
    output-size-limited. Failed generators may emit one exact allowlisted diagnostic token; Core
@@ -1393,7 +1447,9 @@ presets may still keep artifact-specific reversal logic in an overlay.
 
 **Lifecycle hooks (`CoreRuntime::run_app_hooks`).** `post_install` (fired by `install`, including
 `--replace-managed`) and `post_upgrade` (fired by upgrade or explicit generator refresh) run once
-per changed category, require target-scoped trust for external code, and remain non-fatal. A command
+per changed category, require target-scoped trust for external code, and remain non-fatal.
+Install and upgrade skip a category's hooks on file failure, including a failed generator
+that left its old output in place. A command
 hook runs direct argv with its declared env allowlist. A script hook resolves native/Bun code from
 the immutable snapshot, is planned and materialized inside the parent lifecycle operation, and
 receives its declared env plus the fixed `SHINE_APP_*` contract. It never creates or inherits a
@@ -1810,8 +1866,9 @@ from the selected state's Shell receipt, including commands whose source has bee
 then the saved user source. The [fallback](../decisions/0197-source-selection-and-interrupted-rebinds.md)
 is Embedded at the default location and state-local presets elsewhere. Inspection
 and previews do not initialize state, spawn advisory workers or populate release caches.
-Schema warnings use the already loaded user schema. Registry-only commands never reopen
-the user configuration. Execution commands retain separate project discovery. `Config` saves use
+Schema warnings use the already loaded user schema. Proxy launch omits migration reminders
+to preserve the target's stderr. Registry-only commands never reopen the user configuration.
+Execution commands retain separate project discovery. `Config` saves use
 `shine_core::sync_table`; directed key edits use `toml_edit`. Both preserve TOML comments. CLI runtime assembly makes selected roots
 lexically absolute before snapshot capture and planning; it does not resolve ordinary directory
 symlinks or require missing destinations to exist. RealHost metadata rejects special filesystem

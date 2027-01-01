@@ -144,11 +144,7 @@ async fn generator_gates_before_effects_and_retains_bounded_allowlisted_executio
         );
         assert!(runtime.host().operations().is_empty());
     }
-    runtime.host().queue_process_output(Ok(ProcessOutput {
-        exit_code: Some(0),
-        stdout: b"generated".to_vec(),
-        ..Default::default()
-    }));
+    runtime.host().queue_successful_output(b"generated");
     assert_eq!(
         runtime
             .run_app_generator(generator(true), &mut NullObserver)

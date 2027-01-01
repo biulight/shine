@@ -27,9 +27,7 @@ use observations::add_action_observations;
 
 use super::inspection::RecoverySnapshot;
 use super::review_path::review_path;
-use super::sys::{
-    SYS_MANIFEST_FILE, load_manifest_snapshot, load_manifest_with_host, save_manifest_with_host,
-};
+use super::sys::{SYS_MANIFEST_FILE, load_manifest_snapshot, save_manifest_with_host};
 use super::{
     CoreRuntime, FileKind, FileSystemHost, FileSystemObservationHost, PrivilegedFileSystemHost,
     SplitDnsHost, SplitDnsObservationHost, SplitDnsRequest, SysRunEntry, SysRunManifest,
@@ -190,7 +188,8 @@ pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     let journal = journal_io::parse_sys_journal(bytes)?;
     let mut paths = journal.claim_paths();
     // A historical receipt alone need not describe all the action's resources.
-    match &journal.action_ir.actions[0].kind {
+    let action = &journal.action_ir.actions[0];
+    match &action.kind {
         ActionKindV1::ReconcileSysProfileBlocks { .. } => {}
         ActionKindV1::ReconcileSysSplitDns { previous, desired } => {
             for state in previous.iter().chain(desired) {
@@ -199,8 +198,8 @@ pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
                 }
             }
         }
-        kind => {
-            let claims = super::file_claims::app_action_paths(kind);
+        _ => {
+            let claims = super::file_claims::app_action_paths(action);
             if claims.is_empty() {
                 bail!("unknown Sys recovery dependencies");
             }
@@ -496,7 +495,7 @@ where
         {
             bail!("an interrupted Sys operation must be recovered before starting another one");
         }
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         if receipt_boundary(self, &manifest, &receipt, &action.kind).await?
             != ReceiptBoundary::Previous
         {
@@ -555,7 +554,7 @@ where
         {
             bail!("an interrupted Sys operation must be recovered before starting another one");
         }
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         if !matches!(
             receipt_boundary(self, &manifest, &receipt, &action.kind).await?,
             ReceiptBoundary::Previous | ReceiptBoundary::Unchanged
@@ -601,7 +600,7 @@ where
         {
             bail!("Sys operation journal is not at its applied commit boundary");
         }
-        let manifest = load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         if !matches!(
             receipt_boundary(
                 self,

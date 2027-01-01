@@ -1,13 +1,75 @@
 //! App upgrade phases. The caller retains the operation lock across every phase.
 use super::*;
 
+impl AssessedAppFile {
+    pub(super) fn defers_manual_refresh(&self, plan: &PlanV1) -> bool {
+        self.file.generator.as_ref().is_some_and(|g| !g.auto)
+            && self
+                .file
+                .reviewed_json_keys(plan, &format!("app/{}", self.category.name))
+                .is_none_or(|review| review.adopted.is_empty())
+    }
+}
+
 struct UpgradeState<'a> {
     approved: ApprovedAppInstall<'a>,
     manifest: AppManifest,
     report: AppUpgradeLifecycleReport,
     changed: BTreeSet<String>,
 }
+
+impl UpgradeState<'_> {
+    fn mark_changed(&mut self, a: &AssessedAppFile) {
+        self.changed.insert(a.category.name.clone());
+        self.report
+            .restart_hints
+            .extend(a.file.restart_hint.clone());
+    }
+}
+
+impl AppUpgradeLifecycleReport {
+    fn record_receipt_change(&mut self, assessment: &AssessedAppFile, resource: &str) {
+        self.updated_categories
+            .push(assessment.category.name.clone());
+        self.record_file(
+            assessment,
+            resource,
+            AppFileOutcome::Installed,
+            [LifecycleEffect::ReceiptWritten],
+            None,
+        );
+    }
+
+    // The lifecycle row and file report describe the same outcome. Legacy
+    // receipt paths can differ from the source spelling in the current preset.
+    fn record_file(
+        &mut self,
+        assessment: &AssessedAppFile,
+        resource: &str,
+        outcome: AppFileOutcome,
+        effects: impl IntoIterator<Item = LifecycleEffect>,
+        diagnostic: Option<&str>,
+    ) {
+        let mut row = LifecycleOutcomeV1::new(
+            format!("app/{}", assessment.category.name),
+            Some(resource),
+            outcome.status(),
+            effects,
+        );
+        if let Some(code) = diagnostic {
+            row = row.with_diagnostic_code(code);
+        }
+        let mut file = app_file_report(assessment, outcome, None);
+        if row.effects == [LifecycleEffect::ReceiptWritten] {
+            file.restart_hint = None;
+        }
+        self.lifecycle.push(row);
+        self.files.push(file);
+    }
+}
+
 struct PreparedUpgrade {
+    lifecycle: LifecycleResultV1,
     manifest: AppManifest,
     selected_entries: Vec<AppEntry>,
     categories: Vec<AppCategory>,
@@ -31,93 +93,33 @@ where
         request: AppUpgradeRequest,
         prepared: &crate::runtime::planner::PreparedAppPlan,
         approval: &PlanApprovalV1,
-        action_irs: Vec<ActionIrV1>,
+        actions: AppActions,
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppUpgradeLifecycleReport> {
-        let approved = ApprovedAppInstall {
-            plan: &prepared.plan,
-            approval,
-            action_irs,
-        };
+        let AppActions {
+            files: action_irs,
+            changed,
+        } = actions;
         let PreparedUpgrade {
+            lifecycle,
             manifest,
             selected_entries,
             categories,
             mut assessments,
-        } = self
-            .prepare_app_upgrade(&request, prepared, observer)
-            .await?;
-        let additional_admin_count = approved
-            .action_irs
-            .iter()
-            .filter(|ir| {
-                ir.actions.iter().any(|action| {
-                    matches!(
-                        action.kind,
-                        ActionKindV1::RemoveManagedFile {
-                            requires_admin: true,
-                            ..
-                        } | ActionKindV1::RemoveManagedFileWithBackup {
-                            requires_admin: true,
-                            ..
-                        }
-                    ) || matches!(
-                        action.kind,
-                        ActionKindV1::RelocateManagedFile {
-                            previous_requires_admin: true,
-                            desired_requires_admin: false,
-                            previous_present: true,
-                            ..
-                        }
-                    )
-                })
-            })
-            .count();
-        let generated_relocation_admin_count = selected_entries
-            .iter()
-            .filter(|entry| {
-                entry.requires_admin
-                    && assessments.get(&entry.logical_source()).is_some_and(|assessment| {
-                        assessment.file.generator.is_some()
-                            && !assessment.file.requires_admin
-                            && approved.plan.steps.iter().any(|step| {
-                                step.target == format!("app/{}", assessment.category.name)
-                                    && step.resource.as_deref()
-                                        == Some(
-                                            format!(
-                                                "relocation-source:{}",
-                                                assessment.file.source_rel.display()
-                                            )
-                                            .as_str(),
-                                        )
-                                    && step.kind == Some(crate::plan::PlanStepKindV1::AppGeneratedRelocationSourceRemoval)
-                            })
-                    })
-            })
-            .count();
-        let admin_count = assessments
-            .values()
-            .filter(|assessment| {
-                assessment.file.requires_admin
-                    && assessment.content.bytes().is_some()
-                    && !assessment.unchanged_privileged_copy(approved.plan)
-                    && !manifest
-                        .find_by_source(&assessment.file.logical_source(&assessment.category.name))
-                        .is_some_and(|entry| {
-                            assessment.file.has_unchanged_personal_ownership(entry)
-                        })
-            })
-            .count()
-            + additional_admin_count
-            + generated_relocation_admin_count;
-        if admin_count > 0
-            && !self.context.running_as_admin
-            && !interaction.authorize_admin(admin_count).await?
+        } = match self
+            .prepare_app_upgrade(&request, prepared, &action_irs, observer, interaction)
+            .await
         {
-            bail!("administrator permission was not granted");
-        }
-
+            Ok(upgrade) => upgrade,
+            // Secret files commit independently before ordinary file assessment.
+            Err(error) if !changed.is_empty() => {
+                return Err(self
+                    .upgrade_failure(error, prepared, &changed, &BTreeSet::new())
+                    .await);
+            }
+            Err(error) => return Err(error),
+        };
         let report = AppUpgradeLifecycleReport {
             files: Vec::new(),
             updated_categories: Vec::new(),
@@ -125,53 +127,90 @@ where
             failed: 0,
             user_modified: 0,
             restart_hints: BTreeSet::new(),
-            lifecycle: LifecycleResultV1::new(LifecycleOperation::Upgrade, false),
+            lifecycle,
         };
-        let changed = self
-            .secret_changes
-            .lock()
-            .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))?
-            .clone();
-        // A permission-bearing template still takes the reviewed path on a
-        // byte-identical upgrade. Do not rewrite its unchanged file receipts.
-        let original_manifest = manifest.clone();
         let mut state = UpgradeState {
-            approved,
+            approved: ApprovedAppInstall {
+                replace_managed: false,
+                reviewed_targets: &prepared.reviewed_targets,
+                plan: &prepared.plan,
+                approval,
+                action_irs,
+            },
             manifest,
             report,
             changed,
         };
-        for entry in selected_entries {
-            self.upgrade_installed_app_file(
-                entry,
-                &mut assessments,
-                &request,
-                &mut state,
-                interaction,
-            )
-            .await?;
+        let apply = async {
+            // If all old sources retire, establish a new receipt before pruning
+            // the last one. Claimed destinations still need their owner's removal.
+            if request.prune_stale {
+                let mut retiring = prepared
+                    .plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.kind == Some(PlanStepKindV1::AppStalePrune))
+                    .filter_map(|s| s.target.strip_prefix("app/"))
+                    .collect::<BTreeSet<_>>();
+                for entry in &selected_entries {
+                    if assessments.contains_key(&entry.logical_source())
+                        && let Some(id) = entry.inventory_category()
+                    {
+                        retiring.remove(id);
+                    }
+                }
+                if !retiring.is_empty() {
+                    let (free, pending) = assessments.into_iter().partition(|(_, a)| {
+                        retiring.contains(a.category.name.as_str())
+                            && !state.manifest.claims_path(&a.destination)
+                    });
+                    self.install_added_app_files(free, &mut state).await?;
+                    assessments = pending;
+                }
+            }
+            for entry in selected_entries {
+                self.upgrade_installed_app_file(
+                    entry,
+                    &mut assessments,
+                    &request,
+                    &mut state,
+                    interaction,
+                )
+                .await?;
+            }
+            self.install_added_app_files(assessments, &mut state)
+                .await?;
+            if !state.approved.action_irs.is_empty() {
+                bail!("approved App update actions were not consumed by lifecycle execution");
+            }
+            Ok(())
         }
-
-        self.install_added_app_files(assessments, &mut state)
-            .await?;
+        .await;
         let UpgradeState {
             approved,
-            manifest,
             mut report,
             changed,
+            ..
         } = state;
-        if !approved.action_irs.is_empty() {
-            bail!("approved App update actions were not consumed by lifecycle execution");
-        }
-        if manifest != original_manifest || !changed.is_empty() {
-            save_manifest(&self.io(), &self.context.shine_dir, &manifest).await?;
+        // Receipt-only changes are durable but do not request a reload.
+        let mut updated = changed.clone();
+        updated.extend(report.updated_categories);
+        if let Err(error) = apply {
+            return Err(self
+                .upgrade_failure(error, prepared, &updated, &report.restart_hints)
+                .await);
         }
         // A changed receipt alone gives no execution authority. Only dispatch
         // a category's hook list if each indexed hook was reviewed for execution.
-        let categories = categories
+        let categories: Vec<_> = categories
             .into_iter()
+            .filter(|c| changed.contains(&c.name) && !c.post_upgrade.is_empty())
             .filter(|category| {
                 let target = format!("app/{}", category.name);
+                // A durable sibling does not make a partial category ready to reload.
+                if report.lifecycle.app_target_failed(&target) {
+                    return false;
+                }
                 (0..category.post_upgrade.len()).all(|index| {
                     let resource = format!("hook:{index}");
                     approved.plan.steps.iter().any(|step| {
@@ -186,7 +225,7 @@ where
             .run_app_hooks(
                 AppHookRequest {
                     categories,
-                    changed: changed.clone(),
+                    changed,
                     phase: AppHookPhase::PostUpgrade,
                     show_success: request.show_hook_success,
                 },
@@ -194,36 +233,148 @@ where
             )
             .await;
         report.lifecycle.outcomes.extend(hooks.outcomes);
-        report.updated_categories = changed.into_iter().collect();
+        report.updated_categories = updated.into_iter().collect();
         Ok(report)
+    }
+
+    // Publish at the resource boundary. A later action may fail before the batch ends.
+    async fn publish_upgrade_receipt(
+        &self,
+        state: &mut UpgradeState<'_>,
+        assessment: &AssessedAppFile,
+        transaction: Option<crate::runtime::AppOperationExecutionV1>,
+    ) -> Result<()> {
+        if transaction.is_some() {
+            self.save_app_operation_receipt(&state.manifest).await?;
+        } else {
+            state
+                .manifest
+                .save(&self.io(), &self.context.shine_dir)
+                .await?;
+        }
+        // The receipt is durable even if journal cleanup now fails.
+        state.mark_changed(assessment);
+        if let Some(execution) = transaction {
+            self.commit_app_managed_file_operation(&execution).await?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn app_partial_failure(
+        mut error: anyhow::Error,
+        plan: &PlanV1,
+        changed: &BTreeSet<String>,
+        restart_hints: &BTreeSet<String>,
+    ) -> anyhow::Error {
+        // The next transaction can fail after earlier receipts are durable.
+        // Never run or retry a hook against an interrupted batch.
+        if !changed.is_empty() {
+            let targets = changed
+                .iter()
+                .map(|id| format!("app/{}", id.escape_debug()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut detail =
+                format!("App changes started for {targets}. Completed changes remain in place.");
+            if plan.steps.iter().any(|step| {
+                step.action == PlanActionV1::Execute
+                    && step.resource.as_deref() == Some("hook:0")
+                    && step
+                        .target
+                        .strip_prefix("app/")
+                        .is_some_and(|id| changed.contains(id))
+            }) {
+                detail.push_str(if plan.operation == crate::plan::PlanOperationV1::Install {
+                    " Pending post-install hooks did not run."
+                } else {
+                    " Pending post-upgrade hooks did not run."
+                });
+            }
+            for hint in restart_hints {
+                detail.push_str(&format!("\n  ! {}", hint.escape_debug()));
+            }
+            error = error.context(detail);
+        }
+        error
+    }
+
+    pub(in crate::runtime) async fn upgrade_failure(
+        &self,
+        mut error: anyhow::Error,
+        prepared: &crate::runtime::planner::PreparedAppPlan,
+        changed: &BTreeSet<String>,
+        restart_hints: &BTreeSet<String>,
+    ) -> anyhow::Error {
+        error = Self::app_partial_failure(error, &prepared.plan, changed, restart_hints);
+        // Only a planned replacement needs reinstallation, never a retired donor.
+        if let Ok(manifest) = self.inspect_app_manifest().await
+            && let Ok(secrets) = self.observed_secret_store().await
+        {
+            let installed = manifest.installed_categories(&secrets);
+            for id in prepared.installed_categories.difference(&installed) {
+                let target = format!("app/{id}");
+                if let Ok(Some(category)) = self.parse_app_category(id)
+                    && category.files.iter().any(|file| {
+                        prepared.plan.steps.iter().any(|step| {
+                            step.target == target
+                                && step.action == PlanActionV1::Create
+                                && step.resource.as_deref() == file.source_rel.to_str()
+                        })
+                    })
+                {
+                    error = error.context(format!(
+                        "If app/{} still has no installation record after any pending recovery, preview `shine app install <category> --dry-run` before reinstalling.",
+                        id.escape_debug()
+                    ));
+                }
+            }
+        }
+        self.app_recovery_hint(error).await
+    }
+
+    pub(in crate::runtime) async fn app_recovery_hint(
+        &self,
+        mut error: anyhow::Error,
+    ) -> anyhow::Error {
+        let journal = self
+            .context
+            .shine_dir
+            .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
+        if self.host.metadata(&journal).await.is_ok()
+            || self.secret_journal().await.is_ok_and(|j| j.is_some())
+        {
+            error = error.context(APP_RECOVERY_HINT);
+        }
+        error
     }
 
     async fn prepare_app_upgrade(
         &self,
         request: &AppUpgradeRequest,
         prepared: &crate::runtime::planner::PreparedAppPlan,
+        action_irs: &[ActionIrV1],
         observer: &mut impl RuntimeObserver,
+        interaction: &mut impl RuntimeInteraction,
     ) -> Result<PreparedUpgrade> {
-        let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
-        let selected_entries = manifest
+        let manifest = self.inspect_app_manifest().await?;
+        let selected_entries: Vec<_> = manifest
             .effective_entries(request.category.as_deref())
             .into_iter()
+            .filter(|entry| {
+                app_source_parts(&entry.source)
+                    .is_none_or(|(id, _)| prepared.installed_categories.contains(id))
+            })
             .cloned()
             .collect();
+        let mut lifecycle = LifecycleResultV1::new(LifecycleOperation::Upgrade, false);
         let mut categories = Vec::new();
         for category in &prepared.installed_categories {
-            let prefix = format!("app/{category}/");
-            if !self
-                .presets
-                .paths()
-                .any(|logical| logical.starts_with(&prefix))
-            {
+            let Some(loaded) = self.parse_app_category(category)? else {
                 continue;
-            }
-            let mut loaded = self.app_categories(Some(category))?;
-            categories.append(&mut loaded);
+            };
+            categories.push(loaded);
             if !self.context.is_external_presets {
-                let _ = self
+                let outcome = self
                     .reconcile_app_cache(
                         AppCacheRequest {
                             prefix: format!("app/{category}"),
@@ -235,6 +386,9 @@ where
                         Some(&prepared.plan),
                     )
                     .await?;
+                if outcome.status == LifecycleStatus::Changed {
+                    lifecycle.push(outcome);
+                }
             }
         }
         for category in &mut categories {
@@ -263,7 +417,77 @@ where
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let additional_admin_count = action_irs
+            .iter()
+            .filter(|ir| {
+                ir.actions.iter().any(|action| {
+                    matches!(
+                        action.kind,
+                        ActionKindV1::RemoveManagedFile {
+                            requires_admin: true,
+                            ..
+                        } | ActionKindV1::RemoveManagedFileWithBackup {
+                            requires_admin: true,
+                            ..
+                        } | ActionKindV1::RelocateManagedFile {
+                            previous_requires_admin: true,
+                            desired_requires_admin: false,
+                            previous_present: true,
+                            ..
+                        }
+                    )
+                })
+            })
+            .count();
+        let generated_relocation_admin_count = selected_entries
+            .iter()
+            .filter(|entry| entry.requires_admin)
+            .filter_map(|entry| assessments.get(&entry.logical_source()))
+            .filter(|a| a.file.generator.is_some() && !a.file.requires_admin)
+            .filter(|a| {
+                let target = format!("app/{}", a.category.name);
+                let source = format!("relocation-source:{}", a.file.source_rel.display());
+                prepared.plan.steps.iter().any(|step| {
+                    step.target == target
+                        && step.resource.as_deref() == Some(&source)
+                        && step.kind == Some(PlanStepKindV1::AppGeneratedRelocationSourceRemoval)
+                })
+            })
+            .count();
+        let admin_count = assessments
+            .values()
+            .filter(|assessment| {
+                assessment.file.requires_admin
+                    && assessment.content.bytes().is_some()
+                    && !assessment.defers_manual_refresh(&prepared.plan)
+                    && !assessment.unchanged_by_plan(&prepared.plan)
+                    && !manifest
+                        .find_by_source(&assessment.file.logical_source(&assessment.category.name))
+                        .is_some_and(|entry| {
+                            assessment.file.has_unchanged_personal_ownership(entry)
+                        })
+            })
+            .count()
+            + additional_admin_count
+            + generated_relocation_admin_count;
+        if admin_count > 0
+            && !prepared
+                .plan
+                .permissions
+                .required
+                .contains(&PermissionV1::Administrator)
+        {
+            bail!("App permissions changed after approval. Review the upgrade again.");
+        }
+        if admin_count > 0
+            && !self.context.running_as_admin
+            && !interaction.authorize_admin(admin_count).await?
+        {
+            bail!(crate::runtime::AdminAuthorizationDenied);
+        }
+
         Ok(PreparedUpgrade {
+            lifecycle,
             manifest,
             selected_entries,
             categories,
@@ -282,7 +506,7 @@ where
             approved,
             manifest,
             report,
-            changed,
+            ..
         } = state;
 
         let Some((category_name, file_rel)) = app_source_parts(&entry.source) else {
@@ -304,71 +528,72 @@ where
                 .prune_stale_app_file(entry, request, state, interaction)
                 .await;
         };
-        if entry.destination != assessment.destination
-            && assessment.file.has_unchanged_personal_ownership(&entry)
-        {
-            let resource = assessment.file.source_rel.display().to_string();
-            let target = format!("app/{category_name}");
-            let approved_move = approved.plan.steps.iter().any(|step| {
-                step.target == target
-                    && step.resource.as_deref() == Some(resource.as_str())
-                    && step.kind == Some(crate::plan::PlanStepKindV1::AppPersonalReceiptRelocation)
-            });
-            if approved_move {
-                match self.host.metadata(&assessment.destination).await {
-                    Err(error)
-                        if error.is_not_found()
-                            && !manifest.claims_path(&assessment.destination) => {}
-                    Err(error) if !error.is_not_found() => {
-                        return Err(
-                            error.into_anyhow("checking personal JSON relocation destination")
-                        );
-                    }
-                    _ => bail!("personal JSON relocation destination is occupied"),
+        let target = format!("app/{category_name}");
+        let kind = assessment.file.update_kind(approved.plan, &target);
+        if matches!(
+            kind,
+            Some(
+                PlanStepKindV1::AppPersonalReceiptRelocation
+                    | PlanStepKindV1::AppPersonalReceiptUpdate
+            )
+        ) {
+            let relocating = entry.destination != assessment.destination;
+            let present = self
+                .copy_destination_metadata(&assessment.destination)
+                .await?
+                .is_some();
+            let receipt = if let Some(review) =
+                assessment.file.reviewed_json_keys(approved.plan, &target)
+                && !review.newly_personal.is_empty()
+            {
+                // No generator input. Add exceptions to the previous receipt without
+                // accepting any other change in the declared managed set.
+                let current = self
+                    .host
+                    .read(&entry.destination)
+                    .await
+                    .map_err(|e| e.into_anyhow("checking personal JSON settings"))?;
+                review.validate_destination(Some(&current))?;
+                let mut receipt = entry.clone();
+                let AppInstallStrategy::JsonMerge { personal_keys, .. } =
+                    &mut receipt.install_strategy
+                else {
+                    bail!("personal settings require a JSON receipt");
+                };
+                personal_keys.extend(review.newly_personal.iter().cloned());
+                receipt
+            } else {
+                if present || (relocating && manifest.claims_path(&assessment.destination)) {
+                    bail!("personal JSON destination is occupied");
                 }
-                manifest.upsert(app_entry(&assessment, entry.content_hash, None));
-                changed.insert(category_name.to_owned());
-                report.lifecycle.push(LifecycleOutcomeV1::new(
-                    target,
-                    Some(resource),
-                    LifecycleStatus::Changed,
-                    [LifecycleEffect::ReceiptWritten],
-                ));
-                report.files.push(app_upgrade_file_report(
-                    &assessment,
-                    AppFileOutcome::Installed,
-                ));
-                return Ok(());
+                let hash = if relocating {
+                    entry.content_hash
+                } else {
+                    desired_app_hash(&assessment.file, b"{}")?
+                };
+                AppEntry {
+                    uses_env: entry.uses_env,
+                    ..app_entry(&assessment, hash, entry.backup.clone())
+                }
+            };
+            if self.inspect_app_manifest().await?.entries != manifest.entries {
+                bail!("App installation records changed. Review the upgrade again.");
             }
-        }
-        if assessment
-            .file
-            .keeps_personal_file(&entry, &assessment.destination)
-            || assessment.unchanged_privileged_copy(approved.plan)
-        {
-            report.skipped += 1;
-            report.lifecycle.push(LifecycleOutcomeV1::new(
-                format!("app/{category_name}"),
-                Some(file_rel.to_string()),
-                LifecycleStatus::Unchanged,
-                [],
-            ));
-            report.files.push(app_upgrade_file_report(
-                &assessment,
-                AppFileOutcome::Unchanged,
-            ));
+            manifest.upsert(receipt);
+            manifest.save(&self.io(), &self.context.shine_dir).await?;
+            report.record_receipt_change(&assessment, file_rel);
             return Ok(());
         }
         if assessment
             .file
-            .generator
-            .as_ref()
-            .is_some_and(|generator| !generator.auto)
-            && !assessment
-                .file
-                .reviewed_json_keys(approved.plan, &format!("app/{category_name}"))
-                .is_some_and(|r| !r.adopted.is_empty())
+            .keeps_personal_file(&entry, &assessment.destination)
+            || assessment.unchanged_by_plan(approved.plan)
         {
+            report.skipped += 1;
+            report.record_file(&assessment, file_rel, AppFileOutcome::Unchanged, [], None);
+            return Ok(());
+        }
+        if assessment.defers_manual_refresh(approved.plan) {
             report.skipped += 1;
             report.lifecycle.push(
                 LifecycleOutcomeV1::new(
@@ -384,44 +609,74 @@ where
         let record_modified = |report: &mut AppUpgradeLifecycleReport| {
             report.user_modified += 1;
             report.skipped += 1;
-            report.lifecycle.push(LifecycleOutcomeV1::new(
-                format!("app/{category_name}"),
-                Some(file_rel.to_string()),
-                LifecycleStatus::Preserved,
-                [LifecycleEffect::UserResourcePreserved],
-            ));
-            report.files.push(app_upgrade_file_report(
+            report.record_file(
                 &assessment,
+                file_rel,
                 AppFileOutcome::UserModified,
-            ));
+                [LifecycleEffect::UserResourcePreserved],
+                None,
+            );
         };
         let content = match &assessment.content {
-            AppContentAssessment::Ready(content) => content.as_slice(),
+            AppContentAssessment::Ready(content) | AppContentAssessment::Generated(content) => {
+                content.as_slice()
+            }
             AppContentAssessment::NotEvaluated => {
-                // Upgrade assessment skips files the approved plan preserves.
-                record_modified(report);
+                if assessment
+                    .file
+                    .plan_steps(approved.plan, &target)
+                    .any(|s| s.diagnostic_codes == ["app_generator_trigger_missing"])
+                {
+                    report.skipped += 1;
+                    report.record_file(
+                        &assessment,
+                        file_rel,
+                        AppFileOutcome::GeneratorPreserved(
+                            "generator input missing, skipped update".into(),
+                        ),
+                        [LifecycleEffect::ManagedResourcePreserved],
+                        Some("app_generator_trigger_missing"),
+                    );
+                } else {
+                    record_modified(report);
+                }
                 return Ok(());
             }
             AppContentAssessment::TrustRequired { error }
             | AppContentAssessment::EvaluationFailed { error } => {
                 report.failed += 1;
-                report.lifecycle.push(
-                    LifecycleOutcomeV1::new(
-                        format!("app/{category_name}"),
-                        Some(file_rel.to_string()),
-                        LifecycleStatus::Failed,
-                        [LifecycleEffect::ManagedResourcePreserved],
-                    )
-                    .with_diagnostic_code("app_generator_unavailable"),
-                );
-                report.files.push(app_upgrade_file_report(
+                report.record_file(
                     &assessment,
+                    file_rel,
                     AppFileOutcome::GeneratorFailed(error.clone()),
-                ));
+                    [LifecycleEffect::ManagedResourcePreserved],
+                    Some("app_generator_unavailable"),
+                );
                 return Ok(());
             }
         };
-        let desired_hash = desired_app_hash(&assessment.file, content)?;
+        let record_failure =
+            |report: &mut AppUpgradeLifecycleReport, error: anyhow::Error, effects: Vec<_>| {
+                report.failed += 1;
+                report.record_file(
+                    &assessment,
+                    file_rel,
+                    AppFileOutcome::Failed(format!("{error:#}")),
+                    effects,
+                    Some("app_upgrade_failed"),
+                );
+            };
+        let desired_hash = match desired_app_hash(&assessment.file, content) {
+            Ok(hash) => hash,
+            Err(error)
+                if assessment.file.generator.is_some()
+                    && entry.destination == assessment.destination =>
+            {
+                record_failure(report, error, vec![]);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let desired_destination = assessment.destination.clone();
         let relocated = desired_destination != entry.destination;
         if relocated
@@ -441,6 +696,16 @@ where
             );
             return Ok(());
         }
+        let recreation = kind == Some(&PlanStepKindV1::AppFileRecreation);
+        if (recreation || kind == Some(&PlanStepKindV1::AppGeneratedFileUpdate))
+            && self
+                .copy_destination_metadata(&desired_destination)
+                .await?
+                .is_none()
+                != recreation
+        {
+            bail!("App update destination presence changed after approval");
+        }
         let current_hash = if relocated && entry.install_strategy.has_only_personal_keys() {
             None
         } else {
@@ -450,93 +715,61 @@ where
             record_modified(report);
             return Ok(());
         }
+        let mut effects = Vec::new();
+        if !recreation
+            && self
+                .update_matching_app_receipt(
+                    approved,
+                    manifest,
+                    &assessment,
+                    &entry,
+                    desired_hash,
+                    &mut effects,
+                )
+                .await?
+        {
+            report.record_receipt_change(&assessment, file_rel);
+            return Ok(());
+        }
         if !relocated
             && entry.install_strategy == assessment.file.install_strategy
             && current_hash == Some(entry.content_hash)
             && desired_hash == entry.content_hash
         {
             report.skipped += 1;
-            report.lifecycle.push(LifecycleOutcomeV1::new(
-                format!("app/{category_name}"),
-                Some(file_rel.to_string()),
-                LifecycleStatus::Unchanged,
-                [],
-            ));
-            report.files.push(app_upgrade_file_report(
-                &assessment,
-                AppFileOutcome::Unchanged,
-            ));
+            report.record_file(&assessment, file_rel, AppFileOutcome::Unchanged, [], None);
             return Ok(());
         }
-        let target = format!("app/{category_name}");
-        let resource = assessment.file.source_rel.display().to_string();
-        self.prepare_generated_json_adoption(approved, &assessment, manifest, content)
-            .await?;
-        let action_index = approved.action_irs.iter().position(|ir| {
-                matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
-            });
         let mut completion = FileUpgradeCompletion::Unjournaled;
-        let installed = if let Some(index) = action_index {
-            let action_ir = approved.action_irs.remove(index);
-            let is_json = matches!(
-                action_ir.actions.as_slice(),
-                [action] if matches!(action.kind, crate::action::ActionKindV1::MergeManagedJson { .. })
-            );
-            let is_relocation = matches!(
-                action_ir.actions.as_slice(),
-                [action] if matches!(
-                    action.kind,
-                    crate::action::ActionKindV1::RelocateManagedFile { .. }
-                        | crate::action::ActionKindV1::RelocateManagedJson { .. }
-                )
-            );
-            let execution = if is_relocation {
-                if matches!(
-                    action_ir.actions.as_slice(),
-                    [action] if matches!(
-                        action.kind,
-                        crate::action::ActionKindV1::RelocateManagedJson { .. }
-                    )
-                ) {
-                    self.execute_app_managed_json_relocation_approved(
-                        approved.plan,
-                        approved.approval,
-                        action_ir,
-                        content,
-                    )
-                    .await?
-                } else {
-                    self.execute_app_managed_file_relocation_approved(
-                        approved.plan,
-                        approved.approval,
-                        action_ir,
-                        content,
-                    )
-                    .await?
-                }
-            } else if is_json {
-                self.execute_app_managed_json_merge_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                    content,
-                )
-                .await?
-            } else {
-                self.execute_app_managed_file_update_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                    content,
-                )
-                .await?
-            };
-            completion = if is_relocation {
-                FileUpgradeCompletion::JournaledRelocation(execution)
-            } else {
-                FileUpgradeCompletion::JournaledUpdate(execution)
+        let mut payload = Cow::Borrowed(content);
+        let installed = if let Some(ir) = self
+            .take_app_file_action(approved, &assessment, manifest, desired_hash, &mut payload)
+            .await?
+        {
+            use FileUpgradeCompletion::{JournaledRelocation, JournaledUpdate};
+            let (plan, approval) = (approved.plan, approved.approval);
+            completion = match ir.actions[0].kind {
+                ActionKindV1::RelocateManagedJson { .. } => JournaledRelocation(
+                    self.execute_app_managed_json_relocation_approved(plan, approval, ir, content)
+                        .await?,
+                ),
+                ActionKindV1::RelocateManagedFile { .. } => JournaledRelocation(
+                    self.execute_app_managed_file_relocation_approved(plan, approval, ir, content)
+                        .await?,
+                ),
+                _ => JournaledUpdate(self.execute_app_file_write(approved, ir, &payload).await?),
             };
             Ok(InstallOutcome::Installed { hash: desired_hash })
+        } else if recreation {
+            self.recreate_unchanged_app_file(
+                manifest,
+                &assessment,
+                &entry,
+                content,
+                desired_hash,
+                &mut effects,
+            )
+            .await?
         } else {
             if relocated && assessment.file.generator.is_none() {
                 bail!("static App relocation requires an approved relocation action");
@@ -563,20 +796,7 @@ where
             Ok(InstallOutcome::AlreadyManaged) => desired_hash,
             Ok(InstallOutcome::DryRun) => unreachable!(),
             Err(error) => {
-                report.failed += 1;
-                report.lifecycle.push(
-                    LifecycleOutcomeV1::new(
-                        format!("app/{category_name}"),
-                        Some(file_rel.to_string()),
-                        LifecycleStatus::Failed,
-                        [],
-                    )
-                    .with_diagnostic_code("app_upgrade_failed"),
-                );
-                report.files.push(app_upgrade_file_report(
-                    &assessment,
-                    AppFileOutcome::Failed(format!("{error:#}")),
-                ));
+                record_failure(report, error, effects);
                 return Ok(());
             }
         };
@@ -617,44 +837,39 @@ where
                 }
             }
         }
-        manifest.upsert(app_entry(
-            &assessment,
-            hash,
-            if relocated {
+        let transaction = match completion {
+            FileUpgradeCompletion::Unjournaled => None,
+            FileUpgradeCompletion::JournaledUpdate(execution)
+            | FileUpgradeCompletion::JournaledRelocation(execution) => Some(execution),
+        };
+        if resource_written {
+            effects.insert(0, LifecycleEffect::ResourceWritten);
+        }
+        if (recreation && transaction.is_none())
+            || effects.contains(&LifecycleEffect::ReceiptWritten)
+        {
+            state.mark_changed(&assessment);
+        } else {
+            let backup = if relocated {
                 None
             } else {
                 entry.backup.clone()
-            },
-        ));
-        match completion {
-            FileUpgradeCompletion::Unjournaled => {}
-            FileUpgradeCompletion::JournaledUpdate(execution)
-            | FileUpgradeCompletion::JournaledRelocation(execution) => {
-                self.persist_app_operation(manifest, &execution).await?;
-            }
+            };
+            manifest.upsert(app_entry(&assessment, hash, backup));
+            self.publish_upgrade_receipt(state, &assessment, transaction)
+                .await?;
+            effects.push(LifecycleEffect::ReceiptWritten);
         }
-        changed.insert(category_name.to_string());
-        if let Some(hint) = &assessment.file.restart_hint {
-            report.restart_hints.insert(hint.clone());
-        }
-        let mut effects = Vec::new();
-        if resource_written {
-            effects.push(LifecycleEffect::ResourceWritten);
-        }
-        effects.push(LifecycleEffect::ReceiptWritten);
         if relocated {
             effects.push(LifecycleEffect::ResourceRemoved);
         }
-        report.lifecycle.push(LifecycleOutcomeV1::new(
-            format!("app/{category_name}"),
-            Some(file_rel.to_string()),
-            LifecycleStatus::Changed,
-            effects,
-        ));
-        report.files.push(app_upgrade_file_report(
+        state.report.record_file(
             &assessment,
+            file_rel,
             AppFileOutcome::Installed,
-        ));
+            effects,
+            None,
+        );
         Ok(())
     }
     async fn install_added_app_files(
@@ -662,15 +877,15 @@ where
         assessments: BTreeMap<String, AssessedAppFile>,
         state: &mut UpgradeState<'_>,
     ) -> Result<()> {
-        let UpgradeState {
-            manifest,
-            report,
-            changed,
-            ..
-        } = state;
         // Newly introduced files are installed only within already-installed
         // categories and never for manual-refresh generators.
         for (source, assessment) in assessments {
+            let UpgradeState {
+                approved,
+                manifest,
+                report,
+                ..
+            } = state;
             if assessment
                 .file
                 .generator
@@ -681,77 +896,111 @@ where
             {
                 continue;
             }
-            if assessment.file.install_strategy.is_copy()
-                && self.host.metadata(&assessment.destination).await.is_ok()
-            {
-                report.skipped += 1;
-                report.lifecycle.push(
-                    LifecycleOutcomeV1::new(
-                        format!("app/{}", assessment.category.name),
-                        Some(assessment.file.source_rel.display().to_string()),
-                        LifecycleStatus::Conflict,
-                        [],
-                    )
-                    .with_diagnostic_code("app_destination_occupied"),
-                );
-                continue;
+            let file = &assessment.file;
+            let admin_json = file.requires_admin && !file.install_strategy.is_copy();
+            if admin_json {
+                self.verify_action_inputs().await?;
             }
+            match self.host.metadata(&assessment.destination).await {
+                Ok(_) => bail!("App creation destination is occupied after Plan approval"),
+                Err(error) if !error.is_not_found() => {
+                    return Err(error.into_anyhow("checking new App file destination"));
+                }
+                Err(_) => {}
+            }
+            let resource = assessment.file.source_rel.display().to_string();
             let Some(content) = assessment.content.bytes() else {
                 report.failed += 1;
+                report.record_file(
+                    &assessment,
+                    &resource,
+                    AppFileOutcome::Failed("New App content unavailable".into()),
+                    [],
+                    Some("app_install_failed"),
+                );
                 continue;
             };
-            match self
-                .install_app_content(
-                    &assessment.file,
+            let target = format!("app/{}", assessment.category.name);
+            let inspect_json = |status: &str| {
+                format!(
+                    "Administrator JSON {} was {status}. Check the destination and back up personal settings before previewing `shine app install <category> --dry-run`.",
+                    assessment.destination.display().to_string().escape_debug()
+                )
+            };
+            let (hash, creation) = if !admin_json {
+                let hash = desired_app_hash(file, content)?;
+                let mut payload = Cow::Borrowed(content);
+                let ir = self
+                    .take_app_file_action(approved, &assessment, manifest, hash, &mut payload)
+                    .await?
+                    .context("missing approved App file creation")?;
+                let execution = self.execute_app_file_write(approved, ir, &payload).await?;
+                (hash, Some(execution))
+            } else {
+                let AppInstallStrategy::JsonMerge { managed_keys, .. } = &file.install_strategy
+                else {
+                    unreachable!()
+                };
+                match install_json_merge(
+                    &self.io(),
                     content,
                     &assessment.destination,
                     None,
-                    false,
-                    true,
+                    managed_keys,
                 )
                 .await
-            {
-                Ok(InstallOutcome::Installed { hash })
-                | Ok(InstallOutcome::BackedUpAndInstalled { hash, .. }) => {
-                    manifest.upsert(app_entry(&assessment, hash, None));
-                    changed.insert(assessment.category.name.clone());
-                    if let Some(hint) = &assessment.file.restart_hint {
-                        report.restart_hints.insert(hint.clone());
+                .with_context(|| inspect_json("not confirmed written"))
+                {
+                    Ok(
+                        InstallOutcome::Installed { hash }
+                        | InstallOutcome::BackedUpAndInstalled { hash, .. },
+                    ) => (hash, None),
+                    Ok(InstallOutcome::AlreadyManaged | InstallOutcome::DryRun) => {
+                        report.skipped += 1;
+                        continue;
                     }
-                    report.lifecycle.push(LifecycleOutcomeV1::new(
-                        format!("app/{}", assessment.category.name),
-                        Some(assessment.file.source_rel.display().to_string()),
-                        LifecycleStatus::Changed,
-                        [
-                            LifecycleEffect::ResourceWritten,
-                            LifecycleEffect::ReceiptWritten,
-                        ],
-                    ));
-                    report.files.push(app_upgrade_file_report(
-                        &assessment,
-                        AppFileOutcome::Installed,
-                    ));
-                }
-                Ok(InstallOutcome::AlreadyManaged | InstallOutcome::DryRun) => {
-                    report.skipped += 1;
-                }
-                Err(error) => {
-                    report.failed += 1;
-                    report.lifecycle.push(
-                        LifecycleOutcomeV1::new(
-                            format!("app/{}", assessment.category.name),
-                            Some(assessment.file.source_rel.display().to_string()),
-                            LifecycleStatus::Failed,
+                    Err(error)
+                        if state.changed.contains(&assessment.category.name)
+                            || approved.plan.steps.iter().any(|s| {
+                                s.target == target && s.kind == Some(PlanStepKindV1::AppStalePrune)
+                            }) =>
+                    {
+                        return Err(error.context("failed to install new App file during upgrade"));
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        report.record_file(
+                            &assessment,
+                            &resource,
+                            AppFileOutcome::Failed(format!("{error:#}")),
                             [],
-                        )
-                        .with_diagnostic_code("app_install_failed"),
-                    );
-                    report.files.push(app_upgrade_file_report(
-                        &assessment,
-                        AppFileOutcome::Failed(format!("{error:#}")),
-                    ));
+                            Some("app_install_failed"),
+                        );
+                        continue;
+                    }
                 }
+            };
+            manifest.upsert(app_entry(&assessment, hash, None));
+            let published = self
+                .publish_upgrade_receipt(state, &assessment, creation)
+                .await;
+            if admin_json {
+                published.with_context(|| {
+                    inspect_json("written but its installation record was not confirmed")
+                })?;
+            } else {
+                published?;
             }
+            state.report.record_file(
+                &assessment,
+                &resource,
+                AppFileOutcome::Installed,
+                [
+                    LifecycleEffect::ResourceWritten,
+                    LifecycleEffect::ReceiptWritten,
+                ],
+                None,
+            );
         }
         Ok(())
     }
@@ -787,37 +1036,30 @@ where
             return Ok(());
         }
         let target = format!("app/{category_name}");
-        let resource = file_rel.to_string();
-        let action_index = approved.action_irs.iter().position(|ir| {
-                    matches!(ir.actions.as_slice(), [action] if action.target == target && action.resource == resource)
-                });
-        let approved_remove = approved.plan.steps.iter().any(|step| {
-            step.target == target
-                && step.resource.as_deref() == Some(resource.as_str())
-                && step.action == crate::plan::PlanActionV1::Remove
-                && step.kind == Some(crate::plan::PlanStepKindV1::AppStalePrune)
+        let mut steps = approved
+            .plan
+            .steps
+            .iter()
+            .filter(|step| step.target == target && step.resource.as_deref() == Some(file_rel));
+        let remove = steps.clone().any(|step| {
+            step.action == PlanActionV1::Remove && step.kind == Some(PlanStepKindV1::AppStalePrune)
         });
         let mut journal_execution = None;
-        let outcome = if let Some(index) = action_index {
-            let action_ir = approved.action_irs.remove(index);
-            let is_json = matches!(
-                action_ir.actions.as_slice(),
-                [action] if matches!(action.kind, ActionKindV1::RemoveManagedJson { .. })
-            );
-            let execution = if is_json {
-                self.execute_app_managed_json_removal_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                )
-                .await?
+        let outcome = if !remove {
+            // A missing managed key is a user edit, not a missing destination.
+            if !steps.any(|step| step.action == PlanActionV1::Preserve) {
+                bail!("stale App resource has no matching approved step");
+            }
+            UninstallOutcome::UserModified
+        } else if let Some(ir) = approved.take_action(&target, file_rel) {
+            let (plan, approval) = (approved.plan, approved.approval);
+            let execution = if matches!(ir.actions[0].kind, ActionKindV1::RemoveManagedJson { .. })
+            {
+                self.execute_app_managed_json_removal_approved(plan, approval, ir)
+                    .await?
             } else {
-                self.execute_app_managed_file_removal_approved(
-                    approved.plan,
-                    approved.approval,
-                    action_ir,
-                )
-                .await?
+                self.execute_app_managed_file_removal_approved(plan, approval, ir)
+                    .await?
             };
             let outcome = match execution.backup.clone() {
                 Some(backup) => UninstallOutcome::RestoredBackup { backup },
@@ -825,9 +1067,9 @@ where
             };
             journal_execution = Some(execution);
             outcome
-        } else if approved_remove && entry.install_strategy.has_only_personal_keys() {
+        } else if entry.install_strategy.has_only_personal_keys() {
             UninstallOutcome::NotFound
-        } else if approved_remove {
+        } else {
             match self.host.metadata(&entry.destination).await {
                 Err(error) if error.is_not_found() && entry.backup.is_none() => {
                     UninstallOutcome::NotFound
@@ -841,9 +1083,6 @@ where
                     );
                 }
             }
-        } else {
-            self.uninstall_app_entry(self.action_io(), &entry, false, false)
-                .await?
         };
         let (effects, remove, file_outcome) = match outcome {
             UninstallOutcome::Removed => (
@@ -881,7 +1120,14 @@ where
         if remove {
             manifest.remove_by_source(&entry.source);
             if let Some(execution) = journal_execution {
-                self.persist_app_operation(manifest, &execution).await?;
+                if let Err(error) = self.persist_app_operation(manifest, &execution).await {
+                    if self.app_removal_committed(&execution).await {
+                        changed.insert(category_name.to_string());
+                    }
+                    return Err(error);
+                }
+            } else {
+                manifest.save(&self.io(), &self.context.shine_dir).await?;
             }
             changed.insert(category_name.to_string());
         } else {
@@ -901,7 +1147,7 @@ where
                 destination: entry.destination,
                 transforms: Vec::new(),
                 backup: entry.backup,
-                uninstall_strategy: None,
+                uninstall_strategy: Some(entry.install_strategy),
                 restart_hint: None,
             }
             .finish(file_outcome),

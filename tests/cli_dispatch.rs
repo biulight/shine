@@ -5,8 +5,31 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "support/output.rs"]
+mod output;
 #[path = "support/state_upgrade.rs"]
 mod state_upgrade;
+#[cfg(windows)]
+#[path = "support/windows_tools.rs"]
+mod windows_tools;
+
+use output::{assert_failed_with, assert_stderr_contains};
+
+#[track_caller]
+fn assert_stdout_contains(output: &Output, needle: &str) {
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(needle),
+        "expected stdout to contain {needle:?}\n{output:?}"
+    );
+}
+
+fn combined_output(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
 
 // A prerelease build cannot use its own version in the stable update cache.
 const CACHED_STABLE_VERSION: &str = "2.14.2";
@@ -19,6 +42,17 @@ impl Fixture {
             fs::create_dir_all(root.join(path)).unwrap();
         }
         Self(root)
+    }
+    fn with_empty_state() -> (Self, PathBuf) {
+        let fixture = Self::new();
+        let state = fixture.0.join("state");
+        fs::create_dir(&state).unwrap();
+        (fixture, state)
+    }
+    fn with_cached_version() -> Self {
+        let fixture = Self::new();
+        fixture.cache_stable_version("state");
+        fixture
     }
     fn for_migration() -> Self {
         let f = Self::new();
@@ -58,6 +92,16 @@ impl Fixture {
             .unwrap()
     }
 
+    #[track_caller]
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    #[track_caller]
+    fn run_in(&self, cwd: &std::path::Path, args: &[&str]) -> Output {
+        self.command().current_dir(cwd).args(args).output().unwrap()
+    }
+
     fn run_no_color(&self, args: &[&str]) -> Output {
         self.command()
             .env("NO_COLOR", "1")
@@ -83,6 +127,8 @@ impl Fixture {
     }
 
     fn configure(&self, mut command: Command) -> Command {
+        #[cfg(windows)]
+        windows_tools::isolate_path(&mut command);
         // Keep the real host's temporary operation lock shared only within this fixture.
         let temp = self.0.join("tmp");
         // macOS Sys profiles require Zsh even when the test runner uses Bash.
@@ -170,8 +216,7 @@ fn upgrade_tree_state(root: &std::path::Path) -> UpgradeTreeState {
 
 #[test]
 fn project_discovery_never_skips_a_broken_nearest_config() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let cwd = f.0.join("nested/child");
     fs::create_dir_all(&cwd).unwrap();
     let nearest = f.0.join("nested/shine.config.toml");
@@ -183,7 +228,7 @@ fn project_discovery_never_skips_a_broken_nearest_config() {
     fs::create_dir_all(f.0.join("source/app/stage-parent")).unwrap();
     fs::create_dir_all(f.0.join("state/presets/app/stage-user")).unwrap();
     let words = ["app", "install", "sta"];
-    let run = |args: &[&str]| f.command().current_dir(&cwd).args(args).output().unwrap();
+    let run = |args: &[&str]| f.run_in(&cwd, args);
     assert_eq!(run(&["env", "get", "TOKEN"]).stdout, b"PARENT_CANARY\n");
     assert!(complete_words_in(&f, &cwd, &words).contains(&"stage-user".to_owned()));
 
@@ -243,9 +288,7 @@ fn f16_read_only_env_accepts_search_only_runtime() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     let config = state.join("config.toml");
     let original = "[env]\nSEARCH_ONLY='visible'\n";
     fs::write(&config, original).unwrap();
@@ -273,8 +316,7 @@ fn f16_read_only_env_accepts_search_only_runtime() {
 
 #[test]
 fn user_lifecycle_ignores_project_sources_and_values_but_execution_still_requires_them() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     fs::write(
         state.join("config.toml"),
@@ -312,10 +354,7 @@ fn user_lifecycle_ignores_project_sources_and_values_but_execution_still_require
     f.run_expect_code(&["update", "app/demo"], 0);
     assert_eq!(upgrade_tree_state(&f.0), before);
     let review = f.run_expect_code(&["upgrade", "app/demo", "--full-plan", "--verbose"], 0);
-    assert!(
-        String::from_utf8_lossy(&review.stdout).contains("PROFILE"),
-        "{review:?}"
-    );
+    assert_stdout_contains(&review, "PROFILE");
     assert_eq!(upgrade_tree_state(&f.0), before);
     f.run_expect_code(&["app", "uninstall", "demo", "--yes"], 0);
     assert!(!installed.exists());
@@ -464,10 +503,7 @@ fn f16_export_checks_the_entire_inventory_before_initialization() {
     fs::write(f.0.join("manual/state/config-write.lock"), "collision").unwrap();
     let before = upgrade_tree_state(&f.0);
     let out = f.run_expect_code(&["preset", "export", ".", "--force"], 1);
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("reserved"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "reserved");
     assert_eq!(upgrade_tree_state(&f.0), before);
 }
 
@@ -491,9 +527,7 @@ fn exporting_to_a_parent_cannot_publish_into_the_reserved_overlay() {
 
 #[test]
 fn export_cannot_occupy_a_future_mirror_with_a_file() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     fs::create_dir(f.0.join("manual")).unwrap();
     fs::write(state.join("config.toml"), "presets_overlay_dir='../manual'").unwrap();
     let name = if cfg!(any(windows, target_os = "macos")) {
@@ -504,10 +538,7 @@ fn export_cannot_occupy_a_future_mirror_with_a_file() {
     fs::write(f.0.join("manual").join(name), "file").unwrap();
     let before = upgrade_tree_state(&state);
     let output = f.run_expect_code(&["preset", "export", "state"], 1);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("read-only"),
-        "{output:?}"
-    );
+    assert_stderr_contains(&output, "read-only");
     assert_eq!(upgrade_tree_state(&state), before);
 }
 
@@ -573,16 +604,8 @@ fn user_overlay_writes_recheck_only_the_user_source_and_protect_detached_mirrors
 #[test]
 fn concurrent_first_shell_lists_leave_the_runtime_untouched() {
     use std::sync::Barrier;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
-    let cache = serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    });
-    fs::write(state.join("update-check.json"), cache.to_string()).unwrap();
+    let fixture = Fixture::with_cached_version();
 
     let before = upgrade_tree_state(&fixture.0);
     let start = Barrier::new(8);
@@ -643,6 +666,21 @@ fn user_commands_ignore_broken_project_inputs_without_initializing_on_reads() {
     }
 }
 
+fn remove_lifecycle_locks(state: &std::path::Path) {
+    for domain in ["app", "shell", "sys"] {
+        let lock = state.join(format!("{domain}-lifecycle.lock"));
+        if lock.exists() {
+            fs::remove_file(lock).unwrap();
+        }
+    }
+}
+
+#[track_caller]
+fn assert_occurrences(text: &str, needle: &str, expected: usize) {
+    let count = text.matches(needle).count();
+    assert_eq!(count, expected, "{needle:?} in {text}");
+}
+
 #[test]
 fn converged_upgrade_does_not_initialize_an_empty_configuration() {
     let fixture = Fixture::new();
@@ -654,12 +692,53 @@ fn converged_upgrade_does_not_initialize_an_empty_configuration() {
     ] {
         let output = fixture.run_no_color(&args);
         assert!(output.status.success(), "{args:?}: {output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade."),
-            "{output:?}"
-        );
+        assert_stdout_contains(&output, "Nothing to upgrade.");
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(upgrade_tree_state(&fixture.0), before, "{args:?}");
+    }
+}
+
+#[test]
+fn converged_upgrade_warns_once_for_an_old_schema_without_migrating() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.0.join("state")).unwrap();
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=2\nallow_sys_code=true\n",
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&f.0);
+    let out = f.run_expect_code(&["upgrade"], 0);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Nothing to upgrade."));
+    for warning in [
+        "Runtime config schema is behind: 2 -> 3",
+        "allow_app_hooks/allow_sys_code are retired",
+    ] {
+        assert_occurrences(&err, warning, 1);
+    }
+    assert!(err.contains("shine state migrate --dry-run"), "{err}");
+    assert_eq!(upgrade_tree_state(&f.0), before);
+}
+
+#[test]
+fn missing_upgrade_targets_never_suggest_skipping_admin_based_on_their_names() {
+    let f = Fixture::with_cached_version();
+    fs::create_dir_all(f.0.join("state/presets")).unwrap();
+    for (target, expected) in [
+        ("app/sudo-test", "preset category not found"),
+        ("shell/sudo", "preset category not found"),
+        ("app/administrator", "preset category not found"),
+        ("sys/sudo", "unknown sys item"),
+    ] {
+        let out = f.run_expect_code(&["upgrade", target], 1);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expected)
+                && err.contains(target.split_once('/').unwrap().1)
+                && !err.contains("--skip-admin"),
+            "{target}: {err}"
+        );
     }
 }
 
@@ -695,16 +774,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     }
     // No-op planning must not depend on the advisory version gate or recreate
     // any lifecycle lock that only an executing operation needs.
-    for lock in [
-        "app-lifecycle.lock",
-        "shell-lifecycle.lock",
-        "sys-lifecycle.lock",
-    ] {
-        let path = state.join(lock);
-        if path.exists() {
-            fs::remove_file(path).unwrap();
-        }
-    }
+    remove_lifecycle_locks(&state);
     let mut next_patch = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     next_patch.patch += 1;
     next_patch.pre = semver::Prerelease::EMPTY;
@@ -740,10 +810,7 @@ fn converged_upgrade_is_read_only_for_all_domains_and_output_modes() {
     let before = upgrade_tree_state(&fixture.0);
     let output = fixture.run_no_color(&["upgrade", "--yes"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade."),
-        "{output:?}"
-    );
+    assert_stdout_contains(&output, "Nothing to upgrade.");
     assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
@@ -819,10 +886,7 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     fs::write(preset.join("shine.toml"), &metadata).unwrap();
     fs::write(preset.join(script), "# Never executed\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    fixture.cache_stable_version("state");
     for args in [
         vec!["trust", "grant", "shell/demo/tool", "--yes"],
         vec!["shell", "install", "demo", "--yes"],
@@ -839,22 +903,14 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     .unwrap();
     // The reviewed version includes metadata even if the script bytes match.
     for args in [&["upgrade", "demo"][..], &["upgrade", "demo", "--yes"]] {
-        let denied = fixture.run_no_color(args);
-        assert_eq!(denied.status.code(), Some(1), "{denied:?}");
-        assert!(
-            String::from_utf8_lossy(&denied.stdout).contains("shell_external_code_not_allowed"),
-            "{denied:?}"
-        );
+        let denied = fixture.run_expect_code(args, 1);
+        assert_stdout_contains(&denied, "shell_external_code_not_allowed");
     }
     assert_eq!(fs::read(state.join("trust.toml")).unwrap(), trust);
     fixture.run_expect_code(&["trust", "grant", "shell/demo/tool", "--yes"], 0);
     let trust = fs::read(state.join("trust.toml")).unwrap();
-    let denied = fixture.run_no_color(&["upgrade", "demo"]);
-    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
-    assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
-        "{denied:?}"
-    );
+    let denied = fixture.run_expect_code(&["upgrade", "demo"], 1);
+    assert_stderr_contains(&denied, "approval requires");
     assert_eq!(
         fs::read(state.join("installed/shell/demo/shine.toml")).unwrap(),
         metadata.as_bytes()
@@ -892,12 +948,8 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     let current_profile = fs::read(&profile).unwrap();
     fs::write(&profile, "outdated profile\n").unwrap();
     let receipt = fs::read(state.join("shell-manifest.toml")).unwrap();
-    let denied = fixture.run_no_color(&["upgrade", "demo"]);
-    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
-    assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
-        "{denied:?}"
-    );
+    let denied = fixture.run_expect_code(&["upgrade", "demo"], 1);
+    assert_stderr_contains(&denied, "approval requires");
     assert!(!String::from_utf8_lossy(&denied.stdout).contains("Nothing to upgrade."));
     assert_eq!(fs::read(&profile).unwrap(), b"outdated profile\n");
     assert_eq!(
@@ -911,12 +963,8 @@ fn snapshot_only_upgrade_still_requires_approval_and_preserves_trust() {
     // Changed code still needs a matching grant with --yes; snapshot-only
     // convergence cannot be used to bypass the external-code boundary.
     fs::write(preset.join(script), "# Changed code\n").unwrap();
-    let blocked = fixture.run_no_color(&["upgrade", "demo", "--yes"]);
-    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stdout).contains("shell_external_code_not_allowed"),
-        "{blocked:?}"
-    );
+    let blocked = fixture.run_expect_code(&["upgrade", "demo", "--yes"], 1);
+    assert_stdout_contains(&blocked, "shell_external_code_not_allowed");
     assert!(!String::from_utf8_lossy(&blocked.stdout).contains("Nothing to upgrade."));
     assert_eq!(
         fs::read(state.join("installed/shell/demo").join(script)).unwrap(),
@@ -1103,8 +1151,7 @@ fn stage2_uninstall_preserves_historical_user_sources_without_receipts() {
 
 #[test]
 fn stage2_broker_checks_legacy_identity_without_direct_mappings() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     fs::write(f.0.join("state/shine.env.toml"), "BROKEN_CANARY=[").unwrap();
     let user = toml::Value::try_from(f.0.join("identity-not-created")).unwrap();
     fs::write(
@@ -1122,11 +1169,7 @@ fn stage2_broker_checks_legacy_identity_without_direct_mappings() {
                 cmd.arg("--trust-remote-session");
             }
             let out = cmd.arg("fixture.invalid").output().unwrap();
-            assert!(
-                !out.status.success()
-                    && String::from_utf8_lossy(&out.stderr).contains("legacy project identity"),
-                "{out:?}"
-            );
+            assert_failed_with(&out, "legacy project identity");
             assert!(!f.0.join("state/run/ssh").exists());
         }
     }
@@ -1144,14 +1187,7 @@ fn env_list_checks_the_selected_catalog_before_printing_values() {
     fs::create_dir(&project).unwrap();
     fs::write(project.join("shine.config.toml"), "").unwrap();
     let catalog = overlay.join("env.toml");
-    let run = |cwd: &std::path::Path| {
-        fixture
-            .command()
-            .current_dir(cwd)
-            .args(["env", "list"])
-            .output()
-            .unwrap()
-    };
+    let run = |cwd: &std::path::Path| fixture.run_in(cwd, &["env", "list"]);
     for cwd in [&project, &fixture.0] {
         fs::write(
             &catalog,
@@ -1235,14 +1271,7 @@ fn env_list_requires_only_the_user_selected_explicit_base_at_the_state_default_p
         format!("presets_dir = {:?}\n", presets.to_str().unwrap()),
     )
     .unwrap();
-    let list = || {
-        fixture
-            .command()
-            .current_dir(&project)
-            .args(["env", "list"])
-            .output()
-            .unwrap()
-    };
+    let list = || fixture.run_in(&project, &["env", "list"]);
     assert!(list().status.success());
     assert!(fixture.run_no_color(&["env", "list"]).status.success());
     assert!(!presets.exists());
@@ -1433,10 +1462,7 @@ fn inactive_mirror_rejects_migration_backup_alias_before_source_edits() {
     let before = upgrade_tree_state(&f.0.join("app"));
     f.run_expect_code(&["preset", "migrate", "app/demo", "--dry-run"], 0);
     let out = f.run_expect_code(&["preset", "migrate", "app/demo", "--yes"], 1);
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "read-only");
     assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
     assert_eq!(upgrade_tree_state(&f.0.join("app")), before);
 }
@@ -1611,11 +1637,7 @@ fn migration_candidate_uses_the_exact_category_for_its_source_layer() {
 fn migration_requires_configured_roots_before_preview_and_apply() {
     let f = Fixture::new();
     let state = f.0.join("state");
-    let first_use = f
-        .command()
-        .args(["preset", "migrate", "--dry-run", "--format", "json"])
-        .output()
-        .unwrap();
+    let first_use = f.run(&["preset", "migrate", "--dry-run", "--format", "json"]);
     assert!(first_use.status.success(), "{first_use:?}");
     assert!(!state.exists());
     let base = state.join("presets/app/demo");
@@ -1629,11 +1651,7 @@ fn migration_requires_configured_roots_before_preview_and_apply() {
     )
     .unwrap();
     for mode in ["--dry-run", "--yes"] {
-        let result = f
-            .command()
-            .args(["preset", "migrate", mode])
-            .output()
-            .unwrap();
+        let result = f.run(&["preset", "migrate", mode]);
         assert!(!result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stderr).contains("missing-overlay"));
         assert_eq!(fs::read(base.join("shine.toml")).unwrap(), legacy);
@@ -1677,33 +1695,24 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
         "presets_dir='../overlay'\npresets_overlay_git=false\nschema_version='unused'\n",
     )
     .unwrap();
-    let preview = f
-        .command()
-        .current_dir(&child)
-        .args(["preset", "migrate", "--dry-run", "--format", "json"])
-        .output()
-        .unwrap();
+    let preview = f.run_in(
+        &child,
+        &["preset", "migrate", "--dry-run", "--format", "json"],
+    );
     assert!(preview.status.success(), "{preview:?}");
 
     fs::write(&project, "malformed = [").unwrap();
-    let ignored = f
-        .command()
-        .current_dir(&child)
-        .args(["preset", "migrate", "--dry-run", "--format", "json"])
-        .output()
-        .unwrap();
+    let ignored = f.run_in(
+        &child,
+        &["preset", "migrate", "--dry-run", "--format", "json"],
+    );
     assert_eq!(ignored.stdout, preview.stdout);
     {
         let path = &global;
         fs::write(path, "presets_dir = [ 'PRIVATE_CONFIG_MARKER'\n").unwrap();
         let before = upgrade_tree_state(&f.0);
         for mode in ["--dry-run", "--yes"] {
-            let output = f
-                .command()
-                .current_dir(&child)
-                .args(["preset", "migrate", mode, "--format", "json"])
-                .output()
-                .unwrap();
+            let output = f.run_in(&child, &["preset", "migrate", mode, "--format", "json"]);
             assert!(!output.status.success(), "{output:?}");
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -1719,27 +1728,16 @@ fn preset_migration_rejects_invalid_source_config_before_preview_or_apply() {
         fs::remove_file(path).unwrap();
     }
     fs::create_dir(&global).unwrap();
-    let output = f
-        .command()
-        .current_dir(&child)
-        .args(["preset", "migrate", "--yes"])
-        .output()
-        .unwrap();
+    let output = f.run_in(&child, &["preset", "migrate", "--yes"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
 }
 
 #[test]
 fn structured_env_tables_allow_global_upgrade_of_another_category() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let f = Fixture::new();
     let installed = write_app_fixture(&f, "demo", "demo", &["prefs"]);
-    let cache = serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    });
-    fs::write(f.0.join("state/update-check.json"), cache.to_string()).unwrap();
+    f.cache_stable_version("state");
     f.run_expect_code(&["install", "app/demo", "--yes"], 0);
     fs::write(installed.with_file_name("prefs"), "updated").unwrap();
 
@@ -1858,11 +1856,7 @@ fn structured_env_migration_is_explicit_backup_first_and_idempotent() {
             .args(args)
             .output()
             .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let text = combined_output(&output);
         assert!(!output.status.success(), "{text}");
         assert!(text.contains("shine preset migrate --dry-run"), "{text}");
     }
@@ -2154,9 +2148,7 @@ fn mixed_line_ending_migration_fails_without_initialization_or_source_writes() {
 
 #[test]
 fn broker_lookup_errors_encode_names_without_repairing_or_creating_policies() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
     let name = "missing\nFORGED\r\t\u{1b}";
     for args in [
@@ -2177,8 +2169,7 @@ fn broker_lookup_errors_encode_names_without_repairing_or_creating_policies() {
             "not-executed",
         ],
     ] {
-        let out = f.run_no_color(&args);
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let out = f.run_expect_code(&args, 1);
         assert!(out.stdout.is_empty());
         let text = String::from_utf8(out.stderr).unwrap();
         assert_eq!(
@@ -2270,10 +2261,7 @@ fn broker_policy_skips_missing_sources_but_rejects_unreadable_layers() {
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         if code != 0 {
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("dev.toml"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "dev.toml");
         }
     };
 
@@ -2348,14 +2336,9 @@ async fn broker_describe_rejects_fifo_without_waiting_for_a_writer() {
 
 #[test]
 fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    f.cache_stable_version("state");
     let bad = f.0.join("missing\nFORGED\r\t\u{1b}");
     for cwd in [true, false] {
         let mut manifest = cli::task::manifest::TaskManifest::default();
@@ -2370,8 +2353,7 @@ fn task_failure_diagnostics_encode_operands_without_changing_registry_or_exit() 
         );
         let original = toml::to_string(&manifest).unwrap();
         fs::write(state.join("tasks.toml"), &original).unwrap();
-        let out = f.run_no_color(&["task", "run", "demo"]);
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let out = f.run_expect_code(&["task", "run", "demo"], 1);
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8(out.stderr).unwrap();
         // The preceding command preview remains literal shell code; inspect only the failure diagnostic.
@@ -2414,10 +2396,7 @@ fn verbose_pull_non_repository_notice_encodes_selected_path() {
     let state = f.0.join("state");
     fs::create_dir_all(state.join("presets")).unwrap();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    f.cache_stable_version("state");
     let out = f.run_no_color(&["update", "--pull", "--verbose"]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
@@ -2471,10 +2450,7 @@ fn sys_bootstrap_preview_encodes_data_without_executing_or_mutating_inputs() {
         }
         let out = command.output().unwrap();
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("trust"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "trust");
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
         assert!(
@@ -2626,10 +2602,7 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
     fs::create_dir_all(&preset).unwrap();
     fs::create_dir_all(&destination).unwrap();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    f.cache_stable_version("state");
     let metadata = format!(
         "metadata_schema_version=2\ndest={}\n[[files]]\nsource='config.txt'\nrestart_hint=\"Restart\\nFORGED=hint\\r\\t\\u001b\"\n",
         toml::Value::String(destination.to_str().unwrap().into())
@@ -2710,13 +2683,9 @@ fn app_lifecycle_display_preserves_raw_destinations_backups_and_exit_policy() {
 
 #[test]
 fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"),serde_json::to_vec(&serde_json::json!({
-        "latest_version":CACHED_STABLE_VERSION,"checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    f.cache_stable_version("state");
     let names = ["ascii", "任务", "e\u{301}", "old\nFORGED=name\r\t\u{1b}"];
     let mut manifest = cli::task::manifest::TaskManifest::default();
     for name in names {
@@ -2799,7 +2768,7 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
         vec!["task", "delete", names[3]],
         vec!["task", "save", names[3], "--", "never-start"],
     ] {
-        let out = f.command().args(args).output().unwrap();
+        let out = f.run(&args);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(!stderr.contains(['\r', '\t', '\u{1b}']), "{stderr:?}");
@@ -2813,14 +2782,9 @@ fn stored_task_names_encode_controls_align_columns_and_retain_lookup_identity() 
 #[cfg(windows)]
 #[test]
 fn task_command_displays_round_trip_through_native_powershell_without_changing_execution() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version":CACHED_STABLE_VERSION,
-        "checked_at_unix_secs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    f.cache_stable_version("state");
     let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let saved = f
@@ -2840,15 +2804,11 @@ fn task_command_displays_round_trip_through_native_powershell_without_changing_e
     let display = text.lines().nth(1).unwrap();
     let before = fs::read(state.join("tasks.toml")).unwrap();
     for args in [vec!["task", "info", "literal"], vec!["task", "list"]] {
-        let out = f.command().args(args).output().unwrap();
+        let out = f.run(&args);
         assert!(out.status.success(), "{out:?}");
         assert!(String::from_utf8(out.stdout).unwrap().contains(display));
     }
-    let direct = f
-        .command()
-        .args(["task", "run", "literal"])
-        .output()
-        .unwrap();
+    let direct = f.run(&["task", "run", "literal"]);
     assert_eq!(direct.status.code(), Some(17), "{direct:?}");
     assert_eq!(direct.stdout, b"it's:$literal:`tick");
     assert!(String::from_utf8(direct.stderr).unwrap().contains(display));
@@ -2882,10 +2842,7 @@ fn f16_migration_rejects_a_control_file_before_cache_cleanup() {
         &["state", "migrate", "--workspace", "state/config-write.lock"],
         1,
     );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("reserved"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "reserved");
     assert_eq!(upgrade_tree_state(&state), before);
 }
 
@@ -2915,10 +2872,7 @@ fn state_migration_rejects_mirror_edits_before_any_cleanup() {
     ];
     for args in [args.to_vec(), [&args[..], &["--dry-run"]].concat()] {
         let out = f.run_expect_code(&args, 1);
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("read-only"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "read-only");
         assert_eq!(upgrade_tree_state(&state), before);
     }
 }
@@ -2943,10 +2897,7 @@ fn f16_migration_rejects_shared_config_lock_before_cleanup() {
         &["state", "migrate"],
     ] {
         let output = f.run_expect_code(args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("multiple links"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "multiple links");
         assert_eq!(upgrade_tree_state(&f.0), before);
     }
     fs::remove_file(alias).unwrap();
@@ -2999,10 +2950,7 @@ fn local_identity_init_rejects_mirrors_before_creating_directories_or_keygen() {
             command.arg("--force");
         }
         let out = command.output().unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("read-only"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "read-only");
         assert!(!f.0.join("state/overlay").exists());
     }
 }
@@ -3191,9 +3139,7 @@ fn state_migration_rejects_invalid_recipients_before_any_file_changes() {
                 "gpg_recipients entries must be strings",
             ),
         ] {
-            let fixture = Fixture::new();
-            let state = fixture.0.join("state");
-            fs::create_dir_all(&state).unwrap();
+            let (fixture, state) = Fixture::with_empty_state();
             fs::write(
                 state.join("config.toml"),
                 format!("schema_version={schema}\ngpg_key_id='global'\n"),
@@ -3309,13 +3255,8 @@ fn runtime_migration_notices_encode_paths_without_changing_preview_or_apply_scop
 
 #[test]
 fn personal_tasks_ignore_unrelated_project_environment() {
-    let f = Fixture::new();
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
     fs::write(f.0.join("shine.config.toml"), "").unwrap();
     fs::write(f.0.join("shine.env.toml"), "broken = [").unwrap();
     let command = if cfg!(windows) {
@@ -3355,10 +3296,7 @@ fn config_dir_preserves_trailing_space_for_reads_and_writes() {
             format!("schema_version=3\n[env]\nROOT_NAME='{name}'\n"),
         )
         .unwrap();
-        fs::write(path.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": CACHED_STABLE_VERSION,
-            "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-        })).unwrap()).unwrap();
+        f.cache_stable_version(dir);
     }
     let plain_registry = f.0.join("state/tasks.toml");
     let before = fs::read(&plain_registry).unwrap();
@@ -3391,14 +3329,9 @@ fn config_dir_preserves_trailing_space_for_reads_and_writes() {
 
 #[test]
 fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing_contents() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    fixture.cache_stable_version("state");
     for contents in [
         "[tasks.demo]\ncommand='TASK_DOCUMENT_CANARY'\n",
         "[tasks.demo]\ncommand=['TASK_DOCUMENT_CANARY'] invalid\n",
@@ -3415,7 +3348,7 @@ fn task_registry_parse_failures_stop_reads_writes_and_execution_without_exposing
             vec!["task", "save", "new", "--", "never-start"],
             vec!["task", "delete", "demo"],
         ] {
-            let out = fixture.command().args(&args).output().unwrap();
+            let out = fixture.run(&args);
             assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
             assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
             let error = String::from_utf8(out.stderr).unwrap();
@@ -3457,8 +3390,7 @@ fn completions_generate_registration_for_each_shell() {
 fn bash_completion_install_registers_and_completes_in_a_fresh_shell() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let install = f
         .command()
         .env_remove("COMPLETE")
@@ -3657,10 +3589,7 @@ fn managed_overlay_info_encodes_fields_and_reports_directory_presence() {
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("saved"),
-        "{failed:?}"
-    );
+    assert_stderr_contains(&failed, "saved");
     let text = String::from_utf8(failed.stdout).unwrap();
     assert_eq!(text.lines().count(), 3, "{text:?}");
     assert!(!text.contains(['\r', '\t', '\u{1b}']), "{text:?}");
@@ -3948,17 +3877,33 @@ fn preset_scaffolding_ignores_runtime_config_and_creates_no_state() {
     .unwrap();
     let before = upgrade_tree_state(&fixture.0);
     let export = fixture.run_expect_code(&["preset", "export", "blocked"], 1);
-    assert!(
-        String::from_utf8_lossy(&export.stderr).contains("config.toml"),
-        "{export:?}"
-    );
+    assert_stderr_contains(&export, "config.toml");
     assert_eq!(upgrade_tree_state(&fixture.0), before);
+}
+
+#[cfg(unix)]
+fn limit_file_size(command: &mut Command, bytes: libc::rlim_t) {
+    use std::os::unix::process::CommandExt;
+    // Limit only the CLI child so a partial write fails with an I/O error.
+    unsafe {
+        command.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn preset_new_write_failure_preserves_both_existing_and_absent_templates() {
-    use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     let work = fixture.0.join("work");
     fs::create_dir(&work).unwrap();
@@ -3971,27 +3916,10 @@ fn preset_new_write_failure_preserves_both_existing_and_absent_templates() {
             fs::write(&path, original).unwrap();
             command.arg("--force");
         }
-        // Limit only the CLI child so a partial write fails with an I/O error.
-        unsafe {
-            command.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: 128,
-                    rlim_max: 128,
-                };
-                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
-                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        limit_file_size(&mut command, 128);
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("shine.toml"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "shine.toml");
         assert_eq!(fs::read_dir(&work).unwrap().count(), usize::from(force));
         if force {
             assert_eq!(fs::read(&path).unwrap(), original);
@@ -4001,9 +3929,7 @@ fn preset_new_write_failure_preserves_both_existing_and_absent_templates() {
 
 #[test]
 fn preset_new_encodes_paths_preserving_template_and_force_policy() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     for kind in ["app", "shell", "sys"] {
         let work = fixture.0.join(format!(
@@ -4045,12 +3971,7 @@ fn preset_new_encodes_paths_preserving_template_and_force_policy() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         }
-        let refused = fixture
-            .command()
-            .current_dir(&work)
-            .args(["preset", "new", kind])
-            .output()
-            .unwrap();
+        let refused = fixture.run_in(&work, &["preset", "new", kind]);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(refused.stdout.is_empty(), "{refused:?}");
         let error = String::from_utf8(refused.stderr).unwrap();
@@ -4102,12 +4023,7 @@ fn preset_new_rejects_dangling_metadata_links_for_every_kind() {
         let referent = fixture.0.join(format!("{kind}-unrelated.toml"));
         std::os::unix::fs::symlink(&referent, &path).unwrap();
 
-        let output = fixture
-            .command()
-            .current_dir(&work)
-            .args(["preset", "new", kind])
-            .output()
-            .unwrap();
+        let output = fixture.run_in(&work, &["preset", "new", kind]);
 
         assert_eq!(output.status.code(), Some(1), "{kind}: {output:?}");
         assert!(output.stdout.is_empty(), "{kind}: {output:?}");
@@ -4123,9 +4039,7 @@ fn preset_new_rejects_dangling_metadata_links_for_every_kind() {
 
 #[test]
 fn task_run_rejects_missing_or_empty_saved_program_before_appending_arguments() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(
         state.join("tasks.toml"),
         "[tasks.missing]\ncommand = []\n[tasks.empty]\ncommand = ['']\n",
@@ -4246,8 +4160,7 @@ fn relative_config_dir_keeps_nested_tasks_in_selected_registry_after_cwd_change(
 
 #[test]
 fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     for (dir, name) in [("", "outer"), ("work", "inner")] {
         let root = f.0.join(dir);
         let category = root.join("source/app").join(name);
@@ -4298,8 +4211,7 @@ fn nested_task_keeps_preset_override_but_discovers_project_in_task_cwd() {
 #[cfg(unix)]
 #[test]
 fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let cwd = f.0.join("project ");
     for (dir, name) in [("project ", "selected"), ("project", "neighbor")] {
         let category = f.0.join(dir).join("app").join(name);
@@ -4308,10 +4220,9 @@ fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
     }
     fs::write(cwd.join("shine.config.toml"), "").unwrap();
     fs::create_dir(cwd.join("child")).unwrap();
-    let saved = f
-        .command()
-        .current_dir(&cwd)
-        .args([
+    let saved = f.run_in(
+        &cwd,
+        &[
             "task",
             "save",
             "nested",
@@ -4321,9 +4232,8 @@ fn dot_preset_override_preserves_whitespace_in_the_calling_directory() {
             env!("CARGO_BIN_EXE_shine"),
             "app",
             "list",
-        ])
-        .output()
-        .unwrap();
+        ],
+    );
     assert!(saved.status.success(), "{saved:?}");
     for value in [".", "./", " . "] {
         let command = || {
@@ -4383,10 +4293,7 @@ fn tilde_overrides_reject_lossy_home_only_when_expanded() {
         *words.last_mut().unwrap() = "demo";
         let out = cmd.args(&words).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{key}: {out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(key),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, key);
     }
     for value in ["state", f.0.join("state").to_str().unwrap()] {
         let out = command()
@@ -4411,10 +4318,7 @@ fn invalid_path_overrides_never_fall_back_to_another_registry_or_source() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(key),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, key);
         assert!(!f.0.join("home/.shine").exists());
         assert!(!f.0.join("state").exists());
     }
@@ -4453,8 +4357,7 @@ fn default_registry_aliases_preserve_task_identity_without_initializing_presets(
 #[cfg(unix)]
 #[test]
 fn task_propagates_child_signal_as_exit_code() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     f.run_expect_code(
         &[
             "task",
@@ -4472,9 +4375,7 @@ fn task_propagates_child_signal_as_exit_code() {
 
 #[test]
 fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     let cwd = fixture.0.join("work\nFORGED=cwd\r\t\u{1b}");
     let mut manifest = cli::task::manifest::TaskManifest::default();
@@ -4482,8 +4383,7 @@ fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
     let original = toml::to_string(&manifest).unwrap();
     fs::write(state.join("tasks.toml"), &original).unwrap();
     let encoded = "work\\nFORGED=cwd\\r\\t\\u{1b}";
-    let info = fixture.run_no_color(&["task", "info", "probe"]);
-    assert_eq!(info.status.code(), Some(0), "{info:?}");
+    let info = fixture.run_expect_code(&["task", "info", "probe"], 0);
     assert!(info.stderr.is_empty(), "{info:?}");
     let text = String::from_utf8(info.stdout).unwrap();
     assert!(text.contains(encoded), "{text:?}");
@@ -4513,8 +4413,7 @@ fn task_cwd_display_escapes_controls_while_child_output_and_exit_stay_raw() {
         let manifest: cli::task::manifest::TaskManifest =
             toml::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
         assert_eq!(manifest.get("probe").unwrap().cwd.as_ref(), Some(&cwd));
-        let run = fixture.run_no_color(&["task", "run", "probe"]);
-        assert_eq!(run.status.code(), Some(7), "{run:?}");
+        let run = fixture.run_expect_code(&["task", "run", "probe"], 7);
         let expected = format!("{}\n", cwd.display()).into_bytes();
         assert_eq!(run.stdout, expected);
         let stderr = String::from_utf8(run.stderr).unwrap();
@@ -4640,9 +4539,7 @@ fn preset_links_reject_unrepresentable_operands_before_alias_selection_or_creati
     for args in [vec!["preset", "link"], vec!["preset", "overlay", "link"]] {
         for create in [false, true] {
             for alias_exists in [true, false] {
-                let fixture = Fixture::new();
-                let state = fixture.0.join("state");
-                fs::create_dir_all(&state).unwrap();
+                let (fixture, state) = Fixture::with_empty_state();
                 let config = state.join("config.toml");
                 let before = b"schema_version = 3\n# unrelated setting\n[env]\nKEY = 'unchanged'\n";
                 fs::write(&config, before).unwrap();
@@ -4663,10 +4560,7 @@ fn preset_links_reject_unrepresentable_operands_before_alias_selection_or_creati
                     Some(1),
                     "{args:?} create={create} alias={alias_exists}: {result:?}"
                 );
-                assert!(
-                    String::from_utf8_lossy(&result.stderr).contains("not valid UTF-8"),
-                    "{result:?}"
-                );
+                assert_stderr_contains(&result, "not valid UTF-8");
                 assert!(
                     !String::from_utf8_lossy(&result.stdout).contains("Preset Source"),
                     "{result:?}"
@@ -4751,9 +4645,7 @@ fn preset_links_keep_utf8_expansion_create_modes_and_noop_persistence() {
             "snapshot",
         ),
     ] {
-        let fixture = Fixture::new();
-        let state = fixture.0.join("state");
-        fs::create_dir_all(&state).unwrap();
+        let (fixture, state) = Fixture::with_empty_state();
         let config = state.join("config.toml");
         fs::write(
             &config,
@@ -4798,10 +4690,7 @@ fn preset_links_keep_utf8_expansion_create_modes_and_noop_persistence() {
         );
         let result = run("$HOME/$SHINE_LINK_LEAF");
         assert_eq!(result.status.code(), Some(0), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("already linked"),
-            "{result:?}"
-        );
+        assert_stdout_contains(&result, "already linked");
         assert!(
             !String::from_utf8_lossy(&result.stdout).contains(['\r', '\t', '\u{1b}']),
             "{result:?}"
@@ -4837,10 +4726,7 @@ fn preset_links_reject_existing_non_utf8_sources_and_canonical_symlink_targets()
                 .output()
                 .unwrap();
             assert_eq!(result.status.code(), Some(1), "{result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("not valid UTF-8"),
-                "{result:?}"
-            );
+            assert_stderr_contains(&result, "not valid UTF-8");
             assert_eq!(fs::read(&config).unwrap(), before);
             assert_eq!(fs::read(raw.join("marker")).unwrap(), b"original");
             assert_eq!(fs::read_link(&linked).unwrap(), raw);
@@ -5668,10 +5554,7 @@ fn trust_list_and_revoke_escape_display_without_changing_stored_target_identity(
         if code == 0 {
             assert!(result.stderr.is_empty(), "{result:?}");
         } else {
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("trust target must be"),
-                "{result:?}"
-            );
+            assert_stderr_contains(&result, "trust target must be");
         }
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(!text.contains('\x1b'), "{text:?}");
@@ -6688,10 +6571,7 @@ fn preset_pull_preserves_selected_path_and_exit_contract() {
         .unwrap();
         // The implicit base aliases the selected manual overlay.
         std::os::unix::fs::symlink(&selected, state.join("presets")).unwrap();
-        fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+        fixture.cache_stable_version("state");
         let pull = || fixture.run_no_color(&["preset", "pull"]);
         fs::write(selected.join("preset.txt"), "user changes\n").unwrap();
 
@@ -6743,10 +6623,7 @@ fn shell_query_fixture() -> Fixture {
     fs::create_dir_all(&category).unwrap();
     fs::write(category.join("hello.sh"), "# Hello from good\n").unwrap();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    fixture.cache_stable_version("state");
     fixture
 }
 
@@ -6865,12 +6742,7 @@ fn invalid_nearest_workspace_never_selects_parent_for_completion_or_migration() 
         let before = upgrade_tree_state(&f.0);
         let words = ["env", "run", "--file-group", ""];
         assert!(complete_words_in(&f, &child, &words).is_empty());
-        let result = f
-            .command()
-            .current_dir(&child)
-            .args(["state", "migrate", "--dry-run"])
-            .output()
-            .unwrap();
+        let result = f.run_in(&child, &["state", "migrate", "--dry-run"]);
         assert!(
             !result.status.success() && result.stdout.is_empty(),
             "{result:?}"
@@ -6890,8 +6762,7 @@ fn invalid_nearest_workspace_never_selects_parent_for_completion_or_migration() 
 
 #[test]
 fn registry_only_commands_do_not_consult_runtime_schema() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     fs::write(f.0.join("state/config.toml"), "schema_version=0").unwrap();
     let before = upgrade_tree_state(&f.0);
     let warning = "Runtime config schema is behind";
@@ -7021,10 +6892,7 @@ fn invalid_managed_overlay_stops_source_discovery_but_not_receipt_completion() {
         assert!(complete_words(&f, &words).is_empty());
         assert!(complete_words(&f, &["app", "install", "fore"]).is_empty());
         let output = f.run_expect_code(&["preset", "migrate", "--dry-run"], 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("managed overlay"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "managed overlay");
         for verb in ["update", "upgrade", "uninstall"] {
             assert_eq!(
                 complete_words(&f, &[verb, "shell/"]),
@@ -7320,10 +7188,7 @@ fn shell_query_skips_uninstalled_template_content() {
     write_shell_query_receipts(&fixture, &[("optional", "optional")]);
     let output = shell_query(&fixture, &["update", "shell/optional/optional"]);
     assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("UNSET_OPTIONAL_INPUT"),
-        "{output:?}"
-    );
+    assert_stderr_contains(&output, "UNSET_OPTIONAL_INPUT");
 }
 
 #[test]
@@ -7332,27 +7197,18 @@ fn shell_query_resolves_unique_available_shorthand() {
     for target in ["good", "hello", "good/hello", "shell/good/hello"] {
         let output = shell_query(&fixture, &["info", target]);
         assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Hello from good"),
-            "{output:?}"
-        );
+        assert_stdout_contains(&output, "Hello from good");
     }
     let app = fixture.0.join("state/presets/app/good");
     fs::create_dir_all(&app).unwrap();
     fs::write(app.join("config.txt"), "demo").unwrap();
     let output = shell_query(&fixture, &["info", "good"]);
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("ambiguous"),
-        "{output:?}"
-    );
+    assert_stderr_contains(&output, "ambiguous");
     fs::write(app.join("shine.toml"), "dest = [").unwrap();
     let invalid = shell_query(&fixture, &["info", "good"]);
     assert!(!invalid.status.success());
-    assert!(
-        String::from_utf8_lossy(&invalid.stderr).contains("parse"),
-        "{invalid:?}"
-    );
+    assert_stderr_contains(&invalid, "parse");
 }
 
 #[test]
@@ -7485,9 +7341,7 @@ fn uninstall_completion_combines_available_and_installed_targets_in_command_synt
 fn uninstall_completion_includes_categories_owned_only_by_private_app_receipts() {
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let state = state.canonicalize().unwrap();
     let receipt = state.join("app-secret-manifest.json");
     let store = serde_json::json!({"version": 2, "entries": [{
@@ -7611,12 +7465,8 @@ fn external_overlay_completion_matches_catalog_without_loading_trust_or_writing_
     fs::write(state.join("config.toml"), &config).unwrap();
     // Keep the catalog comparison offline; completion itself must not recreate this cache.
     let cache = state.join("update-check.json");
-    fs::write(&cache, serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
-    let catalog = fixture.run_no_color(&["shell", "list"]);
-    assert_eq!(catalog.status.code(), Some(0), "{catalog:?}");
+    fixture.cache_stable_version("state");
+    let catalog = fixture.run_expect_code(&["shell", "list"], 0);
     assert!(catalog.stderr.is_empty(), "{catalog:?}");
     let text = String::from_utf8(catalog.stdout).unwrap();
     assert!(text.contains("base") && text.contains("extra"), "{text}");
@@ -7691,8 +7541,7 @@ fn app_generator_notes_keep_stderr_and_hook_notes_keep_stdout() {
     ] {
         let contents = format!("schema_version = 3\n[env]\nENABLE = '{value}'\n");
         fs::write(&config, &contents).unwrap();
-        let output = fixture.run_no_color(&args);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let output = fixture.run_expect_code(&args, 0);
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             "     GENERATOR_STDERR_NOTE\n     second line\n"
@@ -7710,12 +7559,25 @@ fn app_generator_notes_keep_stderr_and_hook_notes_keep_stdout() {
     }
     // A no-op refresh still renders the note without changing content or receipts.
     let manifest = fs::read(state.join("app-manifest.toml")).unwrap();
-    let noop = fixture.run_no_color(&["app", "refresh", "demo", "--yes"]);
-    assert_eq!(noop.status.code(), Some(0), "{noop:?}");
+    let noop = fixture.run_expect_code(&["app", "refresh", "demo", "--yes"], 0);
     assert!(String::from_utf8_lossy(&noop.stdout).contains("Already up to date"));
     assert_eq!(
         String::from_utf8_lossy(&noop.stderr),
         "     GENERATOR_STDERR_NOTE\n     second line\n"
+    );
+    assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), manifest);
+    assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"3");
+
+    fs::write(&config, "schema_version = 3\n").unwrap();
+    let skipped = fixture.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&skipped.stderr).trim(),
+        "! app/demo/config.txt: generator input missing, skipped update"
+    );
+    let stdout = String::from_utf8_lossy(&skipped.stdout);
+    assert!(
+        !stdout.contains("HOOK_STDOUT_NOTE") && !stdout.contains("user-modified"),
+        "{stdout}"
     );
     assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), manifest);
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"3");
@@ -7743,14 +7605,12 @@ fn shell_install_preview_labels_candidates_without_changing_conflict_policy() {
         "demo-run"
     });
     fs::write(&launcher, "foreign launcher\n").unwrap();
-    let trusted = fixture.run_no_color(&["trust", "grant", "shell/demo/demo-run", "--yes"]);
-    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    fixture.run_expect_code(&["trust", "grant", "shell/demo/demo-run", "--yes"], 0);
     let trust = fs::read(state.join("trust.toml")).unwrap();
     for flags in [vec![], vec!["--replace-managed"], vec!["--verbose"]] {
         let mut args = vec!["shell", "install", "demo", "--dry-run"];
         args.extend(flags);
-        let output = fixture.run_no_color(&args);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let output = fixture.run_expect_code(&args, 0);
         assert!(output.stderr.is_empty(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -7779,12 +7639,8 @@ fn shell_install_preview_labels_candidates_without_changing_conflict_policy() {
         assert_eq!(top.stdout, direct.stdout, "{target}");
         assert_eq!(top.stderr, direct.stderr, "{target}");
     }
-    let blocked = fixture.run_no_color(&["shell", "install", "demo", "--yes"]);
-    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stderr).contains("ownership conflict"),
-        "{blocked:?}"
-    );
+    let blocked = fixture.run_expect_code(&["shell", "install", "demo", "--yes"], 1);
+    assert_stderr_contains(&blocked, "ownership conflict");
     assert_eq!(fs::read_to_string(&launcher).unwrap(), "foreign launcher\n");
     assert_eq!(
         fs::read_to_string(state.join("config.toml")).unwrap(),
@@ -7840,10 +7696,7 @@ fn preset_lint_text_counts_preserve_json_and_warning_exits() {
             assert_eq!(text.status.code(), Some(expected_exit), "{text:?}");
             assert_eq!(json.status.code(), text.status.code(), "{json:?}");
             assert!(text.stderr.is_empty() && json.stderr.is_empty());
-            assert!(
-                String::from_utf8_lossy(&text.stdout).contains(expected),
-                "{text:?}"
-            );
+            assert_stdout_contains(&text, expected);
             let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
             assert_eq!(
                 report["summary"],
@@ -8027,8 +7880,7 @@ fn seed_legacy(f: &Fixture, id: &str, name: &str) {
 }
 
 fn sys_managed_fixture(second_target: &str, second_fields: &str) -> Fixture {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     for os in ["macos", "windows", "ubuntu"] {
         let dir = f.0.join("state/presets/sys").join(os);
         fs::create_dir_all(&dir).unwrap();
@@ -8059,10 +7911,7 @@ fn app_install_rejects_another_apps_parent_directory_alias_before_backup() {
     let manifest = f.0.join("state/app-manifest.toml");
     let before = fs::read(&manifest).unwrap();
     let rejected = f.run_expect_code(&["install", "app/two", "--yes"], 1);
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("alias"),
-        "{rejected:?}"
-    );
+    assert_stderr_contains(&rejected, "alias");
     assert_eq!(fs::read(&manifest).unwrap(), before);
     assert_eq!(fs::read(home.join("real/data")).unwrap(), b"managed");
     assert!(!home.join("real/data.shine.bak").exists());
@@ -8082,10 +7931,7 @@ fn app_install_reserves_the_rollback_sibling_in_both_install_orders() {
         let before = fs::read(&manifest).unwrap();
         for flag in ["--dry-run", "--yes"] {
             let rejected = f.run_expect_code(&["install", "app/two", flag], 1);
-            assert!(
-                String::from_utf8_lossy(&rejected.stderr).contains("rollback"),
-                "{rejected:?}"
-            );
+            assert_stderr_contains(&rejected, "rollback");
         }
         assert_eq!(fs::read(manifest).unwrap(), before);
         assert!(!f.0.join("home/demo").join(second).exists());
@@ -8111,10 +7957,7 @@ fn app_and_sys_exclude_each_others_destinations_backups_and_rollbacks() {
             let state = f.0.join("state/sys-manifest.toml");
             let receipt = fs::read(&state).unwrap();
             let out = f.run_expect_code(&app, 1);
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("overlapping"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "overlapping");
             assert_eq!(fs::read(&state).unwrap(), receipt);
             assert_eq!(fs::read(&dest).unwrap(), b"same bytes");
             assert_eq!(fs::read(dir.join("data.shine.bak")).unwrap(), b"original");
@@ -8188,6 +8031,10 @@ fn sys_uninstall_uses_recorded_file_after_required_inputs_or_mode_change() {
 }
 
 fn sys_output_fixture() -> Fixture {
+    sys_output_for_domain("test.invalid")
+}
+
+fn sys_output_for_domain(domain: &str) -> Fixture {
     let mut fixture = Fixture::new();
     fixture.0 = fs::canonicalize(&fixture.0).unwrap();
     let state = fixture.0.join("state");
@@ -8229,17 +8076,13 @@ permissions = {{schema_version=1, administrator=true, environment=[{{name='DOMAI
 domain_env = 'DOMAIN'
 servers_env = 'SERVERS'
 "#)).unwrap();
-        fs::write(preset.join("managed.txt"), "managed fixture\n").unwrap();
     }
     fs::write(
         state.join("config.toml"),
-        "schema_version = 3\n[env]\nDOMAIN='test.invalid'\nSERVERS='10.0.0.1'\n",
+        format!("schema_version = 3\n[env]\nDOMAIN='{domain}'\nSERVERS='10.0.0.1'\n"),
     )
     .unwrap();
-    fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-    })).unwrap()).unwrap();
+    fixture.cache_stable_version("state");
     fixture
 }
 
@@ -8273,7 +8116,6 @@ async fn sys_shell_selection_fixture() -> (Fixture, String) {
     }
     metadata.push_str("[[items]]\nid = 'managed'\nlabel = 'Managed retained'\nmode = 'managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\npermissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n[profiles.recommended]\nitems = ['shared', 'zsh-only', 'plain']\n[profiles.zsh]\nitems = ['zsh-only']\n");
     fs::write(preset.join("shine.toml"), metadata).unwrap();
-    fs::write(preset.join("managed.txt"), "fixture\n").unwrap();
     fs::write(fixture.0.join("home/.present"), "already installed\n").unwrap();
     for domain in ["app", "shell"] {
         fs::create_dir_all(fixture.0.join("state/presets").join(domain)).unwrap();
@@ -8482,17 +8324,16 @@ fn sys_retired_driver_is_never_delivered_and_other_domains_can_upgrade() {
         &["upgrade", "--yes"],
     ] {
         let out = f.run_expect_code(args, 0);
-        let msg = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let msg = combined_output(&out);
         assert!(
             msg.contains("managed-file")
                 && !msg.contains("SECRET_SENTINEL")
                 && !msg.contains("shine sys enable one"),
             "{args:?}: {msg}"
         );
+        if args[0] == "upgrade" {
+            assert_occurrences(&msg, "Sys managed-file was removed", 1);
+        }
         if args.contains(&"info") {
             assert!(
                 msg.contains("User modified") && msg.contains("shared"),
@@ -8636,10 +8477,7 @@ async fn sys_schema_three_retries_without_losing_or_duplicating_backups() {
         assert_eq!(fs::read(&active).unwrap(), b"original personal bytes");
         fs::copy(dir.join("macos-sys.owner.json"), &writer).unwrap();
         let failure = fail_sys_write(&f, &f.0.join(file), &["state", "migrate", "--yes"]);
-        assert!(
-            String::from_utf8_lossy(&failure.stdout).contains("macos-sys.post.sh.bak."),
-            "{failure:?}"
-        );
+        assert_stdout_contains(&failure, "macos-sys.post.sh.bak.");
         assert!(fs::read_to_string(&config).unwrap().contains("=2"));
         f.run_expect_code(&["state", "migrate", "--yes"], 0);
         let backups: Vec<_> = fs::read_dir(dir)
@@ -8697,16 +8535,10 @@ async fn sys_query_only_full_catalog_parses_foreign_manifests() {
         &["info", "sys/managed"],
     ] {
         let out = fixture.run_expect_code(args, 0);
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains("Managed retained"),
-            "{out:?}"
-        );
+        assert_stdout_contains(&out, "Managed retained");
     }
     let out = fixture.run_expect_code(&["sys", "list", "--all"], 1);
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("TOML parse error"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "TOML parse error");
 }
 
 #[tokio::test]
@@ -8801,8 +8633,6 @@ async fn sys_query_completion_matches_current_os_and_subcommand() {
 #[tokio::test]
 async fn sys_upgrade_rejects_uninstalled_unknown_and_bootstrap_targets_without_writes() {
     let (fixture, os) = sys_shell_selection_fixture().await;
-    let dest = fixture.0.join("home/.config/managed.txt");
-    let state = fixture.0.join("state/sys-manifest.toml");
     let before = upgrade_tree_state(&fixture.0);
     for (args, reason) in [
         (
@@ -8818,9 +8648,8 @@ async fn sys_upgrade_rejects_uninstalled_unknown_and_bootstrap_targets_without_w
             String::from_utf8_lossy(&out.stderr).contains(reason),
             "{args:?} {out:?}"
         );
-        assert!(!dest.exists() && !state.exists());
+        assert_eq!(upgrade_tree_state(&fixture.0), before, "{args:?}");
     }
-    assert_eq!(upgrade_tree_state(&fixture.0), before);
     write_app_fixture(&fixture, "sys", "app", &["other"]);
     fixture.run_expect_code(&["app", "install", "sys", "--yes"], 0);
     write_sys_query_records(
@@ -8852,8 +8681,10 @@ async fn sys_upgrade_rejects_uninstalled_unknown_and_bootstrap_targets_without_w
         .unwrap()
         .replace("id = 'managed'", "id = '-custom'");
     fs::write(metadata, preset).unwrap();
+    let before = upgrade_tree_state(&fixture.0);
     let out = fixture.run_expect_code(&["upgrade", "sys/-custom", "--yes"], 1);
     assert!(String::from_utf8_lossy(&out.stderr).contains("shine sys enable -- -custom"));
+    assert_eq!(upgrade_tree_state(&fixture.0), before);
 }
 
 #[cfg(unix)]
@@ -9012,10 +8843,7 @@ async fn sys_recover_suggests_init_only_after_successful_profile_rollback() {
             .output();
         assert!(flag("nouchg"));
         let interrupted = interrupted.unwrap();
-        assert!(
-            String::from_utf8_lossy(&interrupted.stderr).contains("failed to write sys manifest"),
-            "{interrupted:?}"
-        );
+        assert_stderr_contains(&interrupted, "failed to write sys manifest");
         let denied = fixture.run_expect_code(&["sys", "recover"], 1);
         assert!(!String::from_utf8_lossy(&denied.stderr).contains("shine sys refresh"));
         let recovered = fixture.run_expect_code(&["sys", "recover", "--yes"], 0);
@@ -9224,10 +9052,7 @@ async fn sys_shell_selection_empty_batch_does_not_write_or_mask_invalid_selectio
                 .output()
                 .unwrap();
             assert!(!out.status.success(), "{args:?}: {out:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(error),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, error);
         }
     }
     assert!(!fixture.0.join("state/sys-manifest.toml").exists());
@@ -9299,8 +9124,7 @@ async fn sys_info_encodes_recorded_detail_preserving_failed_status_and_bytes() {
     });
     let original = toml::to_string(&manifest).unwrap();
     fs::write(state.join("sys-manifest.toml"), &original).unwrap();
-    let output = fixture.run_no_color(&["sys", "info", "--", "--help"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = fixture.run_expect_code(&["sys", "info", "--", "--help"], 0);
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Last Status    failed"), "{text:?}");
@@ -9383,16 +9207,72 @@ fn sys_catalog_descriptions_encode_controls_without_changing_query_state() {
     }
 }
 
+#[cfg(windows)]
+const SYS_POWERSHELL_CACHE: &str = "home/AppData/Local/Microsoft/Windows/PowerShell";
+
+fn sys_output_state(fixture: &Fixture) -> UpgradeTreeState {
+    let state = upgrade_tree_state(&fixture.0);
+    #[cfg(windows)]
+    {
+        let mut state = state;
+        // The read-only NRPT query starts system PowerShell, which writes a
+        // startup cache and transient files in this isolated user's TEMP.
+        let dir = std::path::Path::new(SYS_POWERSHELL_CACHE);
+        let cache = dir.join("StartupProfileData-NonInteractive");
+        if state.remove(&cache).is_some() {
+            assert!(
+                fs::symlink_metadata(fixture.0.join(cache))
+                    .unwrap()
+                    .is_file()
+            );
+        }
+        for path in [dir, std::path::Path::new("tmp")] {
+            assert!(fs::symlink_metadata(fixture.0.join(path)).unwrap().is_dir());
+            state.get_mut(path).unwrap().1 = std::time::UNIX_EPOCH;
+        }
+        state
+    }
+    #[cfg(not(windows))]
+    state
+}
+
+fn sys_output_baseline(fixture: &Fixture) -> impl Fn() + '_ {
+    #[cfg(windows)]
+    fs::create_dir_all(fixture.0.join(SYS_POWERSHELL_CACHE)).unwrap();
+    let before = sys_output_state(fixture);
+    move || assert_eq!(sys_output_state(fixture), before)
+}
+
+#[cfg(windows)]
+#[test]
+fn sys_output_cache_exception_still_detects_other_files_and_receipt_changes() {
+    let fixture = sys_output_fixture();
+    let cache = fixture.0.join(SYS_POWERSHELL_CACHE);
+    fs::create_dir_all(&cache).unwrap();
+    let receipt = fixture.0.join("state/sys-manifest.toml");
+    fs::write(&receipt, "before").unwrap();
+    let before = sys_output_state(&fixture);
+    fs::write(cache.join("StartupProfileData-NonInteractive"), "cache").unwrap();
+    assert_eq!(sys_output_state(&fixture), before);
+    fs::write(cache.join("unexpected"), "persistent").unwrap();
+    assert_ne!(sys_output_state(&fixture), before);
+    fs::remove_file(cache.join("unexpected")).unwrap();
+    assert_eq!(sys_output_state(&fixture), before);
+    fs::write(receipt, "after").unwrap();
+    assert_ne!(sys_output_state(&fixture), before);
+}
+
 #[test]
 fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
     let fixture = sys_output_fixture();
+    let unchanged = sys_output_baseline(&fixture);
     for (id, action) in [
         ("--help", "bootstrap"),
         ("--version", "enable"),
         ("plain", "enable"),
     ] {
-        let info = fixture.run_no_color(&["sys", "info", "--", id]);
-        assert_eq!(info.status.code(), Some(0), "{info:?}");
+        let info = fixture.run_expect_code(&["sys", "info", "--", id], 0);
+        unchanged();
         let text = String::from_utf8(info.stdout).unwrap();
         let hint = text
             .split_once("Next: run `")
@@ -9442,8 +9322,9 @@ fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
             .env("NO_COLOR", "1")
             .output()
             .unwrap();
-        let direct = fixture.run_no_color(&["sys", action, "--dry-run", "--", id]);
-        assert_eq!(direct.status.code(), Some(0), "{direct:?}");
+        unchanged();
+        let direct = fixture.run_expect_code(&["sys", action, "--dry-run", "--", id], 0);
+        unchanged();
         assert_eq!(copied.status.code(), direct.status.code(), "{copied:?}");
         assert_eq!(
             String::from_utf8_lossy(&copied.stdout)
@@ -9455,20 +9336,22 @@ fn sys_output_hints_preserve_leading_hyphen_ids_through_shell_and_clap() {
         );
         assert_eq!(copied.stderr, direct.stderr);
     }
-    let listed = fixture.command().args(["sys", "list"]).output().unwrap();
+    let listed = fixture.run(&["sys", "list"]);
     let text = String::from_utf8(listed.stdout).unwrap();
     assert!(
         text.contains("Run: shine sys enable -- --version"),
         "{text}"
     );
     assert!(text.contains("Run: shine sys enable plain"), "{text}");
-    assert!(!fixture.0.join("state/sys-manifest.toml").exists());
-    assert!(!fixture.0.join("home/.config/managed.txt").exists());
+    unchanged();
 }
 
 #[test]
 fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
     let fixture = sys_output_fixture();
+    // The non-preview enable command initializes bin before requesting approval.
+    fs::create_dir(fixture.0.join("state/bin")).unwrap();
+    let unchanged = sys_output_baseline(&fixture);
     let raw = "Managed\n\r\t\u{1b}[2J中文é";
     let displayed = r"Managed\n\r\t\u{1b}[2J中文é";
     for args in [
@@ -9476,8 +9359,8 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
         vec!["sys", "info", "--", "--version"],
         vec!["sys", "enable", "--dry-run", "--", "--version"],
     ] {
-        let output = fixture.run_no_color(&args);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let output = fixture.run_expect_code(&args, 0);
+        unchanged();
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(displayed), "{text}");
         assert!(
@@ -9485,20 +9368,15 @@ fn sys_output_labels_escape_controls_without_changing_receipts_or_approval() {
             "{text:?}"
         );
     }
-    let denied = fixture.run_no_color(&["sys", "enable", "--", "--version"]);
-    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    let denied = fixture.run_expect_code(&["sys", "enable", "--", "--version"], 1);
     assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
-    let receipt = fixture.0.join("state/sys-manifest.toml");
-    assert!(!receipt.exists());
-    let destination = fixture.0.join("home/.config/managed.txt");
-    assert!(!destination.exists());
+    unchanged();
 }
 
 #[test]
 fn sys_output_detection_preserves_literal_argv_in_the_native_shell() {
     let fixture = sys_output_fixture();
-    let output = fixture.run_no_color(&["sys", "info", "--", "--help"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = fixture.run_expect_code(&["sys", "info", "--", "--help"], 0);
     let text = String::from_utf8(output.stdout).unwrap();
     let detection = text
         .lines()
@@ -9553,12 +9431,7 @@ fn lint_validation_hints_recheck_the_original_input_without_changing_json() {
         fs::create_dir_all(&bad).unwrap();
         fs::write(bad.join("shine.toml"), "[[files]\n").unwrap();
     }
-    let default = fixture
-        .command()
-        .current_dir(&good)
-        .args(["preset", "validate"])
-        .output()
-        .unwrap();
+    let default = fixture.run_in(&good, &["preset", "validate"]);
     assert_eq!(default.status.code(), Some(0), "{default:?}");
     for (path, missing) in [
         ("../bad space", false),
@@ -9566,14 +9439,8 @@ fn lint_validation_hints_recheck_the_original_input_without_changing_json() {
         ("-missing", true),
         ("../missing space", true),
     ] {
-        let run = |format| {
-            fixture
-                .command()
-                .current_dir(&good)
-                .args(["preset", "lint", "--format", format, "--", path])
-                .output()
-                .unwrap()
-        };
+        let run =
+            |format| fixture.run_in(&good, &["preset", "lint", "--format", format, "--", path]);
         let text = run("text");
         let json = run("json");
         for output in [&text, &json] {
@@ -9615,12 +9482,7 @@ fn lint_validation_hints_recheck_the_original_input_without_changing_json() {
             .current_dir(&good)
             .output()
             .unwrap();
-        let explicit = fixture
-            .command()
-            .current_dir(&good)
-            .args(["preset", "validate", "--", path])
-            .output()
-            .unwrap();
+        let explicit = fixture.run_in(&good, &["preset", "validate", "--", path]);
         assert_eq!(hinted.status.code(), Some(1), "{hinted:?}");
         // PowerShell may re-emit native stdout with CRLF line endings.
         assert_eq!(
@@ -9766,22 +9628,14 @@ fn broker_policy_list_escapes_controls_without_changing_stored_values() {
         assert!(added.stderr.is_empty(), "{added:?}");
         let policy = fixture.0.join("state/ssh-secret-broker.toml");
         let before = fs::read(&policy).unwrap();
-        let listed = fixture
-            .command()
-            .args(["env", "broker", "policy", "list"])
-            .output()
-            .unwrap();
+        let listed = fixture.run(&["env", "broker", "policy", "list"]);
         assert_eq!(listed.status.code(), Some(0), "{listed:?}");
         assert!(listed.stderr.is_empty(), "{listed:?}");
         let text = String::from_utf8(listed.stdout).unwrap();
         assert_eq!(text.trim_end_matches('\n'), row.trim_end_matches('\n'));
         assert_eq!(text.lines().count(), 1);
         assert!(!text.contains(['\r', '\t', '\u{1b}']));
-        let info = fixture
-            .command()
-            .args(["env", "broker", "policy", "info", "review"])
-            .output()
-            .unwrap();
+        let info = fixture.run(&["env", "broker", "policy", "info", "review"]);
         assert_eq!(info.status.code(), Some(0), "{info:?}");
         assert!(info.stderr.is_empty(), "{info:?}");
         let decoded: toml::Value =
@@ -10120,10 +9974,7 @@ fn dotenv_export_distinguishes_missing_and_invalid_layers() {
     fs::write(&destination, "previous export").unwrap();
     for flags in [&["--dry-run"][..], &[]] {
         let output = fixture.run_expect_code(&[export.as_slice(), flags].concat(), 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("override.toml"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "override.toml");
         assert_eq!(fs::read_to_string(&destination).unwrap(), "previous export");
     }
 }
@@ -10142,10 +9993,7 @@ fn dotenv_import_preflights_every_forced_target() {
         ]
         .concat();
         let output = fixture.run_expect_code(&args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("shine.workspace.toml"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "shine.workspace.toml");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(fs::read_to_string(&source).unwrap(), "hand edited");
     }
@@ -10319,10 +10167,7 @@ fn dotenv_import_ignores_unrelated_project_config() {
     // still needs the damaged project sidecar and must not return a value.
     let lookup = fixture.run_expect_code(&["env", "get", "SERVICE"], 1);
     assert!(lookup.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&lookup.stderr).contains("shine.env.toml"),
-        "{lookup:?}"
-    );
+    assert_stderr_contains(&lookup, "shine.env.toml");
     assert!(!fixture.0.join("state").exists());
 }
 
@@ -10466,9 +10311,7 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
     use shine_core::install::{backup_path, hash_content};
 
     for domain in ["app", "sys"] {
-        let fixture = Fixture::new();
-        let state = fixture.0.join("state");
-        fs::create_dir(&state).unwrap();
+        let (fixture, state) = Fixture::with_empty_state();
         fs::write(fixture.0.join("shine.config.toml"), "[broken").unwrap();
         fs::write(fixture.0.join("shine.env.toml"), "[broken").unwrap();
         let destination = fixture.0.join("home/managed");
@@ -10536,11 +10379,7 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
                     fs::rename(&other, &state).unwrap();
                 },
             );
-            assert!(
-                !refused.status.success()
-                    && String::from_utf8_lossy(&refused.stderr).contains("retry"),
-                "{refused:?}"
-            );
+            assert_failed_with(&refused, "retry");
             assert_eq!(runtime_swap::files(&old), runtime_swap::files(&state));
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
             assert_eq!(fs::read(&destination).unwrap(), published);
@@ -10551,19 +10390,13 @@ fn stage45_recovery_restores_app_and_sys_backups_with_fresh_consent_in_a_broken_
         }
         let restored = fixture.run_no_color(&[domain, "recover", "--yes"]);
         assert!(restored.status.success(), "{domain}: {restored:?}");
-        assert!(
-            String::from_utf8_lossy(&restored.stdout).contains("rolled back 1"),
-            "{restored:?}"
-        );
+        assert_stdout_contains(&restored, "rolled back 1");
         assert_eq!(fs::read(&destination).unwrap(), original);
         assert!(!path.exists() && !backup.exists());
         // Replaying the original evidence now finds the already restored state.
         fs::write(&path, &bytes).unwrap();
         let retry = fixture.run_expect_code(&[domain, "recover", "--yes"], 0);
-        assert!(
-            String::from_utf8_lossy(&retry.stdout).contains("only the operation journal"),
-            "{retry:?}"
-        );
+        assert_stdout_contains(&retry, "only the operation journal");
         assert_eq!(fs::read(&destination).unwrap(), original);
         assert!(!path.exists() && !backup.exists());
     }
@@ -10668,10 +10501,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
         };
         let denied = run(&["shell", "recover"]);
         assert!(!denied.status.success(), "{denied:?}");
-        assert!(
-            String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
-            "{denied:?}"
-        );
+        assert_stderr_contains(&denied, "approval requires");
         assert_eq!(fs::read_to_string(&journal_path).unwrap(), journal);
         assert_eq!(fs::read(&destination).unwrap(), b"new content\n");
         assert_eq!(fs::read(&rollback).unwrap(), b"old content\n");
@@ -10706,10 +10536,7 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
             fs::write(&journal_path, &journal).unwrap();
             let output = run(&["shell", "recover", "--yes"]);
             assert!(output.status.success(), "{output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("only the operation journal"),
-                "{output:?}"
-            );
+            assert_stdout_contains(&output, "only the operation journal");
             assert_eq!(fs::read(&destination).unwrap(), b"new content\n");
             assert!(!journal_path.exists());
         }
@@ -10719,21 +10546,13 @@ async fn shell_recovery_reports_rollback_and_committed_cleanup_without_reversing
 #[test]
 fn schema_and_invalid_validation_do_not_initialize_state() {
     let fixture = Fixture::new();
-    let output = fixture
-        .command()
-        .args(["preset", "schema", "--format", "json"])
-        .output()
-        .unwrap();
+    let output = fixture.run(&["preset", "schema", "--format", "json"]);
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
     assert!(!fixture.0.join("state").exists());
     fs::create_dir_all(fixture.0.join("app/broken")).unwrap();
     fs::write(fixture.0.join("app/broken/shine.toml"), "invalid = [").unwrap();
-    let output = fixture
-        .command()
-        .args(["preset", "validate", "app/broken", "--format", "json"])
-        .output()
-        .unwrap();
+    let output = fixture.run(&["preset", "validate", "app/broken", "--format", "json"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
     assert!(!fixture.0.join("state").exists());
@@ -10785,10 +10604,7 @@ fn app_mutation_requires_consent_and_preserves_modified_files() {
     };
     let rejected = run(&["app", "install", "demo"]);
     assert!(!rejected.status.success(), "{rejected:?}");
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("approval requires"),
-        "{rejected:?}"
-    );
+    assert_stderr_contains(&rejected, "approval requires");
     assert!(!destination.exists());
     assert!(!state.join("app-manifest.toml").exists());
     let installed = run(&["app", "install", "demo", "--yes"]);
@@ -10822,6 +10638,158 @@ fn write_app_fixture(fixture: &Fixture, category: &str, dest: &str, files: &[&st
     path
 }
 
+#[cfg(unix)]
+fn interrupted_app_write(f: &Fixture, args: &[&str]) -> Output {
+    let mut cmd = f.command();
+    limit_file_size(&mut cmd, 64 * 1024);
+    let out = cmd.args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let errno = format!("os error {}", libc::EFBIG);
+    assert!(combined_output(&out).contains(&errno), "{out:?}");
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_same_hash_repair_leaves_copy_absent_for_retry() {
+    let f = Fixture::with_cached_version();
+    let meta = write_app_fixture(&f, "demo", "demo", &["data"]);
+    let content = vec![b'x'; 128 * 1024];
+    fs::write(meta.with_file_name("data"), &content).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let receipt = app_receipts(&f);
+    let dest = &receipt.entries[0].destination;
+    let interrupted = |operation: &str| {
+        fs::remove_file(dest).unwrap();
+        interrupted_app_write(&f, &[operation, "app/demo", "--yes"])
+    };
+    let upgrade = ["upgrade", "app/demo", "--yes"];
+    for operation in ["upgrade", "install"] {
+        interrupted(operation);
+        assert_eq!(
+            fs::symlink_metadata(dest).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 0);
+        assert_eq!(app_receipts(&f), receipt);
+        f.run_expect_code(&upgrade, 0);
+        assert_eq!(fs::read(dest).unwrap(), content);
+        assert_eq!(app_receipts(&f), receipt);
+    }
+
+    // A different hash needs its new receipt before a later creation can fail.
+    write_app_fixture(&f, "demo", "demo", &["data", "later"]);
+    fs::write(meta.with_file_name("later"), &content).unwrap();
+    assert_stderr_contains(&interrupted("install"), "shine app recover");
+    let committed = app_receipts(&f);
+    assert_eq!(
+        committed.entries[0].content_hash,
+        shine_core::install::hash_content(b"managed")
+    );
+    f.run_expect_code(&["app", "recover", "--yes"], 0);
+    assert_eq!(app_receipts(&f), committed);
+    f.run_expect_code(&upgrade, 0);
+    assert_eq!(fs::read(dest).unwrap(), b"managed");
+    assert_eq!(fs::read(dest.with_file_name("later")).unwrap(), content);
+    assert_stdout_contains(
+        &f.run_expect_code(&["app", "info", "demo"], 0),
+        "2 up to date",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_reinstall_preserves_edits_and_recovers_generated_fallback() {
+    for (generated, same_hash) in [(false, true), (false, false), (true, false)] {
+        let f = Fixture::with_cached_version();
+        let meta = write_app_fixture(&f, "demo", "demo", &["data"]);
+        let next = vec![b'x'; 128 * 1024];
+        if same_hash {
+            fs::write(meta.with_file_name("data"), &next).unwrap();
+        }
+        if generated {
+            add_auto_gate(&meta);
+        }
+        let mut args = vec!["install", "app/demo", "--yes"];
+        f.run_expect_code(&args, 0);
+        let receipt = app_receipts(&f);
+        let dest = &receipt.entries[0].destination;
+        if !generated {
+            fs::write(dest, "edited").unwrap();
+            args.push("--replace-managed");
+        }
+        let old = fs::read(dest).unwrap();
+        fs::write(meta.with_file_name("data"), &next).unwrap();
+        let out = interrupted_app_write(&f, &args);
+        let rollback = shine_core::action::managed_file_rollback_path(dest);
+        if !same_hash {
+            assert_stderr_contains(&out, "shine app recover");
+            assert!(!dest.try_exists().unwrap());
+            assert_eq!(fs::read(&rollback).unwrap(), old);
+            assert_eq!(app_receipts(&f), receipt);
+            f.run_expect_code(&["app", "recover", "--yes"], 0);
+        }
+        assert!(!rollback.try_exists().unwrap());
+        assert_eq!(fs::read(dest).unwrap(), old);
+        assert_eq!(app_receipts(&f), receipt);
+        f.run_expect_code(&args, 0);
+        assert_eq!(fs::read(dest).unwrap(), next);
+        assert_eq!(
+            app_receipts(&f).entries[0].content_hash,
+            shine_core::install::hash_content(&next)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_json_to_copy_repair_keeps_identical_bytes_absent_until_retry() {
+    let f = Fixture::with_cached_version();
+    configure_app_json_keys(&f, &["a"]);
+    let source = f.0.join("state/presets/app/demo/data");
+    fs::write(&source, format!(r#"{{"a":"{}"}}"#, "x".repeat(128 * 1024))).unwrap();
+    let install = ["install", "app/demo", "--yes"];
+    f.run_expect_code(&install, 0);
+    let receipt = app_receipts(&f);
+    let entry = &receipt.entries[0];
+    let content = fs::read(&entry.destination).unwrap();
+    assert_eq!(
+        entry.content_hash,
+        shine_core::install::hash_content(&content)
+    );
+    fs::remove_file(&entry.destination).unwrap();
+    write_app_fixture(&f, "demo", "demo", &["data"]);
+    fs::write(source, &content).unwrap();
+    for op in ["install", "upgrade"] {
+        let output = interrupted_app_write(&f, &[op, "app/demo", "--yes"]);
+        assert_stderr_contains(&output, "shine app recover");
+        assert!(!entry.destination.try_exists().unwrap());
+        assert_eq!(app_receipts(&f), receipt);
+        f.run_expect_code(&["app", "recover", "--yes"], 0);
+        assert!(!entry.destination.try_exists().unwrap());
+        assert_eq!(app_receipts(&f), receipt);
+    }
+    f.run_expect_code(&install, 0);
+    assert_eq!(fs::read(&entry.destination).unwrap(), content);
+    assert!(app_receipts(&f).entries[0].install_strategy.is_copy());
+}
+
+fn app_receipts(f: &Fixture) -> shine_core::install::AppManifest {
+    toml::from_slice(&fs::read(f.0.join("state/app-manifest.toml")).unwrap()).unwrap()
+}
+
+const ADMIN_FILE: &str =
+    "requires_admin=true\n[permissions]\nschema_version=1\nadministrator=true\n";
+
+fn assert_app_receipt_kept(
+    before: &shine_core::install::AppManifest,
+    after: &shine_core::install::AppManifest,
+    source: &str,
+) {
+    let expected = before.find_by_source(source).unwrap();
+    assert_eq!(after.find_by_source(source), Some(expected));
+}
+
 fn stage41_sources(f: &Fixture) -> PathBuf {
     f.cache_stable_version("state");
     write_app_fixture(f, "demo", "demo", &["demo.conf"]);
@@ -10844,21 +10812,13 @@ fn stage41_capture_preserves_conflicting_paths_before_opening_payloads() {
     fs::write(overlay.join("app/demo"), "not a directory").unwrap();
     let install = || f.run_with_presets(&sources, &["install", "app/demo", "--yes"]);
     let output = install();
-    assert!(
-        !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("also a directory"),
-        "{output:?}"
-    );
+    assert_failed_with(&output, "also a directory");
     #[cfg(unix)]
     {
         fs::remove_file(overlay.join("app/demo")).unwrap();
         fs::write(sources.join(r"app\demo\demo.conf"), "alias").unwrap();
         let output = install();
-        assert!(
-            !output.status.success()
-                && String::from_utf8_lossy(&output.stderr).contains("same logical path"),
-            "{output:?}"
-        );
+        assert_failed_with(&output, "same logical path");
     }
     assert!(!f.0.join("home/demo/demo.conf").exists());
     assert!(!f.0.join("state/app-manifest.toml").exists());
@@ -11012,11 +10972,7 @@ fn stage41_unreadable_project_does_not_block_upgrade_compatibility_or_pull() {
     // Git still owns the clean-worktree precondition. The synthetic project
     // is local to this checkout and must stay outside the upstream change.
     let dirty = f.run_with_presets(&sources, &["upgrade", "--pull", "--yes"]);
-    assert!(
-        !dirty.status.success()
-            && String::from_utf8_lossy(&dirty.stderr).contains("uncommitted changes"),
-        "{dirty:?}"
-    );
+    assert_failed_with(&dirty, "uncommitted changes");
     assert_eq!(fs::read(&dest).unwrap(), b"managed");
     fs::write(sources.join(".git/info/exclude"), "/shine.config.toml\n").unwrap();
     run(&["upgrade", "--pull", "--yes"]);
@@ -11027,18 +10983,10 @@ fn stage41_unreadable_project_does_not_block_upgrade_compatibility_or_pull() {
     )
     .unwrap();
     let legacy = f.run_with_presets(&sources, &["upgrade", "app/demo", "--yes"]);
-    assert!(
-        !legacy.status.success()
-            && String::from_utf8_lossy(&legacy.stderr).contains("shine preset migrate"),
-        "{legacy:?}"
-    );
+    assert_failed_with(&legacy, "shine preset migrate");
     assert_eq!(fs::read(&dest).unwrap(), b"pulled");
     let migration = f.run_with_presets(&sources, &["preset", "migrate", "--dry-run"]);
-    assert!(
-        !migration.status.success()
-            && String::from_utf8_lossy(&migration.stderr).contains("shine.config.toml"),
-        "{migration:?}"
-    );
+    assert_failed_with(&migration, "shine.config.toml");
 }
 
 #[cfg(unix)]
@@ -11486,7 +11434,9 @@ fn configure_app_strategy(f: &Fixture, json: bool) {
     let meta = write_app_fixture(f, "demo", "demo", &["data"]);
     if json {
         let mut body = fs::read_to_string(&meta).unwrap();
-        body.push_str("install_mode='json-merge'\nmanaged_keys=['key']\n");
+        body.push_str(
+            "install_mode='json-merge'\nmanaged_keys=['key']\nrestart_hint='Restart demo'\n",
+        );
         fs::write(&meta, body).unwrap();
     }
     fs::write(meta.with_file_name("data"), b"{\n  \"key\": 1\n}\n").unwrap();
@@ -11520,10 +11470,7 @@ fn app_backup_removal_requires_both_paths_and_preserves_the_receipt_for_retry() 
                 ["uninstall", "app/demo", "--force", "--yes"]
             };
             let blocked = f.run_expect_code(&args, 1);
-            assert!(
-                String::from_utf8_lossy(&blocked.stderr).contains("Backup restoration requires"),
-                "{blocked:?}"
-            );
+            assert_stderr_contains(&blocked, "Backup restoration requires");
             assert_eq!(fs::read(&manifest).unwrap(), receipt);
             assert_eq!(fs::read(remaining).unwrap(), preserved);
             assert!(!missing.exists());
@@ -11571,7 +11518,11 @@ fn app_static_move_with_strategy_change_stops_before_writing_either_path() {
 }
 
 fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
-    let meta = write_app_fixture(f, "demo", "demo", &["data"]);
+    configure_json_category(f, "demo", keys);
+}
+
+fn configure_json_category(f: &Fixture, name: &str, keys: &[&str]) {
+    let meta = write_app_fixture(f, name, name, &["data"]);
     let base = fs::read_to_string(&meta).unwrap();
     fs::write(
         &meta,
@@ -11579,6 +11530,104 @@ fn configure_app_json_keys(f: &Fixture, keys: &[&str]) {
     )
     .unwrap();
     fs::write(meta.with_file_name("data"), br#"{"a":1,"b":2}"#).unwrap();
+}
+
+fn install_demo_with_key_a(f: &Fixture) -> PathBuf {
+    configure_app_json_keys(f, &["a"]);
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    f.0.join("home/demo/data")
+}
+
+#[test]
+fn app_json_receipt_only_changes_preview_without_artifact_hints() {
+    for operation in ["install", "upgrade"] {
+        let f = Fixture::with_cached_version();
+        let dest = install_demo_with_key_a(&f);
+        let original = br#"{ "a":1, "fontSize":19 }"#;
+        fs::write(&dest, original).unwrap();
+        configure_app_json_keys(&f, &["a", "fontSize"]);
+        let meta = f.0.join("state/presets/app/demo/shine.toml");
+        let base = fs::read_to_string(&meta).unwrap();
+        fs::write(
+            &meta,
+            format!("{base}[permissions]\nschema_version=2\nopaque_code='unrestricted'\n[artifact]\nscript='build.ts'\n"),
+        )
+        .unwrap();
+        fs::write(meta.with_file_name("build.ts"), "// manual artifact").unwrap();
+        let source = meta.with_file_name("data");
+        fs::write(&source, br#"{"a":1,"fontSize":14}"#).unwrap();
+        let run = |args: &[&str]| String::from_utf8(f.run_expect_code(args, 0).stdout).unwrap();
+        let before = app_receipts(&f);
+        if operation == "install" {
+            let preview = run(&["install", "app/demo", "--dry-run"]);
+            assert!(
+                preview.contains("would update installation record"),
+                "{preview}"
+            );
+            assert!(!preview.contains("would install"), "{preview}");
+            let diff = run(&["update", "app/demo/data", "--diff"]);
+            assert!(
+                diff.lines()
+                    .any(|line| line.contains("personal") && line.contains("fontSize")),
+                "{diff}"
+            );
+            assert_eq!(app_receipts(&f), before);
+        }
+        let apply = || run(&[operation, "app/demo", "--yes"]);
+        let out = apply();
+        assert!(!out.contains("managed files changed"), "{out}");
+        assert_ne!(app_receipts(&f), before);
+        assert_eq!(fs::read(dest).unwrap(), original);
+        fs::write(source, br#"{"a":2,"fontSize":14}"#).unwrap();
+        let out = apply();
+        assert_eq!(out.matches("managed files changed").count(), 1, "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_json_blocks_the_entire_upgrade_before_sibling_writes() {
+    let f = Fixture::with_cached_version();
+    let meta = write_app_fixture(&f, "demo", "demo", &["a", "b.json"]);
+    let json = meta.with_file_name("b.json");
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(
+        &meta,
+        format!("{base}install_mode='json-merge'\nmanaged_keys=['k']\n"),
+    )
+    .unwrap();
+    fs::write(&json, br#"{"k":1}"#).unwrap();
+    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let before = app_receipts(&f);
+    let dir = f.0.join("home/demo");
+    let link = dir.join("b.json");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("missing", &link).unwrap();
+    fs::write(meta.with_file_name("a"), "new").unwrap();
+    fs::write(&json, br#"{"k":2}"#).unwrap();
+    let info = f.run_expect_code(&["app", "info", "demo"], 0);
+    assert_stdout_contains(&info, "destination blocked");
+    for args in [
+        &["upgrade", "app/demo", "--yes"][..],
+        &["install", "app/demo", "--yes"],
+        &["install", "app/demo", "--replace-managed", "--yes"],
+        &["install", "app/demo", "--dry-run"],
+    ] {
+        let out = f.run_expect_code(args, 1);
+        assert_stderr_contains(&out, "App JSON merge blocked");
+    }
+    fs::remove_file(json).unwrap();
+    write_app_fixture(&f, "demo", "demo", &["a"]);
+    fs::write(meta.with_file_name("a"), "new").unwrap();
+    let out = f.run_expect_code(&["upgrade", "app/demo", "--prune-stale", "--yes"], 1);
+    assert_stderr_contains(&out, "App JSON merge blocked");
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"managed");
+    assert_eq!(app_receipts(&f), before);
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::Path::new("missing")
+    );
+    assert!(!dir.join("missing").exists());
 }
 
 #[test]
@@ -11620,9 +11669,7 @@ fn app_json_precision_preserves_personal_values_and_guards_edited_keys() {
 fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
     for (existing, force) in [(18, false), (14, true)] {
         let f = Fixture::new();
-        configure_app_json_keys(&f, &["a"]);
-        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-        let dest = f.0.join("home/demo/data");
+        let dest = install_demo_with_key_a(&f);
         configure_app_json_keys(&f, &["a", "b"]);
         fs::write(
             f.0.join("state/presets/app/demo/data"),
@@ -11639,10 +11686,7 @@ fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
             vec!["upgrade", "app/demo", "--yes"]
         };
         let out = f.run_expect_code(&args, 0);
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains("keep personal setting b"),
-            "{out:?}"
-        );
+        assert_stdout_contains(&out, "keep personal setting b");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("test-secret"));
         assert_eq!(
             read(),
@@ -11673,6 +11717,147 @@ fn app_json_expansion_remembers_personal_keys_even_when_values_match() {
         f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
         let expected = serde_json::json!({"b":existing,"private":"test-secret"});
         assert_eq!(read(), expected);
+    }
+}
+
+fn add_auto_gate(meta: &std::path::Path) {
+    let base = fs::read_to_string(meta).unwrap();
+    fs::write(meta.with_file_name("gen.sh"), "exit 1").unwrap();
+    fs::write(meta, format!("{base}generator={{script='gen.sh',when_env='GATE',auto=true,env=[{{source='GATE',sensitivity='plain'}}]}}\n[permissions]\nschema_version=2\nopaque_code='unrestricted'\n")).unwrap();
+}
+
+#[test]
+fn missing_auto_trigger_remembers_decline_and_rechecks_explicit_adoption() {
+    for (fallback, generated, adopt) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        if adopt && !cfg!(unix) {
+            continue;
+        }
+        let f = Fixture::with_cached_version();
+        let meta = f.0.join("state/presets/app/demo/shine.toml");
+        let configure = |keys: &[&str]| {
+            configure_app_json_keys(&f, keys);
+            add_auto_gate(&meta);
+            if !generated {
+                fs::write(meta.with_file_name("side"), b"side").unwrap();
+                fs::write(
+                    &meta,
+                    fs::read_to_string(&meta).unwrap() + "[[files]]\nsource='side'\n",
+                )
+                .unwrap();
+            }
+        };
+        configure_app_json_keys(&f, &["a"]);
+        if fallback {
+            add_auto_gate(&meta);
+        }
+        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        let mut history = app_receipts(&f);
+        assert!(!history.entries[0].uses_env, "GATE is absent at install");
+        if generated {
+            // Start the review with a prior successful generation, not the fallback.
+            history.entries[0].uses_env = true;
+            fs::write(
+                f.0.join("state/app-manifest.toml"),
+                toml::to_string(&history).unwrap(),
+            )
+            .unwrap();
+        }
+        let previous = app_receipts(&f).entries.remove(0);
+        assert_eq!(previous.uses_env, generated);
+        configure(&["a", "b"]);
+        let path = &previous.destination;
+        let original = br#"{"a":1,"b":18}"#;
+        fs::write(path, original).unwrap();
+        fs::write(meta.with_file_name("data"), br#"{"a":3,"b":2}"#).unwrap();
+        let check = f.run_expect_code(&["update", "app/demo", "--run-generators", "--diff"], 0);
+        let check = combined_output(&check);
+        assert_eq!(
+            check.contains("missing trigger input"),
+            generated,
+            "{check}"
+        );
+        if !generated {
+            assert_stdout_contains(
+                &f.run_expect_code(&["app", "info", "demo"], 0),
+                "update available",
+            );
+            assert!(
+                check.contains(r#""a": 3"#) && !check.contains(r#""b": 2"#),
+                "{check}"
+            );
+            f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
+                serde_json::json!({"a":3,"b":18})
+            );
+            fs::remove_file(path).unwrap();
+            configure(&["b"]);
+            let info = combined_output(
+                &f.run_expect_code(&["app", "info", "demo", "--run-generators"], 0),
+            );
+            assert!(
+                info.contains("only the installation record")
+                    && !info.contains("missing on disk")
+                    && !info.contains("Configure GATE")
+                    && !info.contains("shine install"),
+                "{info}"
+            );
+            assert_stderr_contains(
+                &f.run_expect_code(&["install", "app/demo", "--dry-run"], 1),
+                "shine upgrade",
+            );
+            let side = path.with_file_name("side");
+            fs::remove_file(&side).unwrap();
+            let mixed = combined_output(&f.run_expect_code(&["app", "info", "demo"], 0));
+            assert!(
+                mixed.contains("only the installation record")
+                    && mixed.contains("missing on disk")
+                    && mixed.contains("shine upgrade app/demo`")
+                    && !mixed.contains("shine install"),
+                "{mixed}"
+            );
+            f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+            assert!(!path.exists());
+            assert_eq!(fs::read(side).unwrap(), b"side");
+        } else if adopt {
+            #[cfg(unix)]
+            {
+                let mut chosen = false;
+                let (status, text, approved) =
+                    run_json_review(&f, &["upgrade", "app/demo"], true, |text| {
+                        if !chosen && text.contains("Cancel this upgrade") {
+                            chosen = true;
+                            return Some(b"j\r");
+                        }
+                        None
+                    });
+                assert!(chosen && approved && status.success(), "{text}");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
+                    serde_json::json!({"a":3,"b":2})
+                );
+            }
+        } else {
+            let args = ["upgrade", "app/demo", "--yes"];
+            assert_stdout_contains(&f.run_expect_code(&args, 0), "keep personal setting b");
+            assert_eq!(fs::read(path).unwrap(), original);
+            let mut expected = previous.clone();
+            let shine_core::install::AppInstallStrategy::JsonMerge { personal_keys, .. } =
+                &mut expected.install_strategy
+            else {
+                unreachable!()
+            };
+            personal_keys.insert("b".into());
+            assert_eq!(app_receipts(&f).entries, [expected]);
+            assert!(
+                !combined_output(&f.run_expect_code(&args, 0)).contains("keep personal setting")
+            );
+        }
     }
 }
 
@@ -11774,15 +11959,13 @@ fn app_json_upgrade_terminal_keeps_adopts_or_cancels_before_applying() {
         ("fontSize", true, 18, b"j\r", None),
     ] {
         let f = Fixture::new();
-        configure_app_json_keys(&f, &["a"]);
-        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+        let destination = install_demo_with_key_a(&f);
         configure_app_json_keys(&f, &["a", key]);
         fs::write(
             f.0.join("state/presets/app/demo/data"),
             serde_json::json!({"a":2,(key):14}).to_string(),
         )
         .unwrap();
-        let destination = f.0.join("home/demo/data");
         fs::write(
             &destination,
             serde_json::json!({"a":1,(key):current}).to_string(),
@@ -11825,6 +12008,10 @@ fn app_json_upgrade_terminal_keeps_adopts_or_cancels_before_applying() {
         let previous = fs::read(&receipt).unwrap();
         let previous_mtime = fs::metadata(&receipt).unwrap().modified().unwrap();
         let edit_during_review = expected.is_none() && selection == b"j\r";
+        let lock = f.0.join("state/app-lifecycle.lock");
+        if saved && selection == b"\r" {
+            fs::remove_file(&lock).unwrap();
+        }
         let mut args = vec!["upgrade"];
         if !global {
             args.push("app/demo");
@@ -11870,6 +12057,8 @@ fn app_json_upgrade_terminal_keeps_adopts_or_cancels_before_applying() {
             assert_eq!(approved, !saved || selection == b"j\r");
             assert_eq!(read(), serde_json::json!({"a":2,(key):size}));
             if saved && selection == b"\r" {
+                assert!(!lock.exists(), "{transcript}");
+                assert_eq!(fs::read(&receipt).unwrap(), previous);
                 assert_eq!(
                     fs::metadata(&receipt).unwrap().modified().unwrap(),
                     previous_mtime
@@ -12000,9 +12189,7 @@ fn app_json_multi_file_review_groups_choices_and_cancels_the_whole_upgrade() {
 #[test]
 fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-    let dest = f.0.join("home/demo/data");
+    let dest = install_demo_with_key_a(&f);
     fs::write(&dest, br#"{"a":1,"b":9}"#).unwrap();
     configure_app_json_keys(&f, &["a", "b"]);
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
@@ -12022,10 +12209,7 @@ fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
             vec!["upgrade", "app/demo"],
         ] {
             let out = f.run_expect_code(&args, 1);
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("saved personal"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "saved personal");
             assert_eq!(fs::read(&manifest).unwrap(), receipt);
             assert_eq!(fs::read(&dest).ok().as_deref(), current);
         }
@@ -12068,8 +12252,7 @@ fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
             }
         }
         assert_eq!(fs::read(&dest).unwrap(), source);
-        let saved: shine_core::install::AppManifest =
-            toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        let saved = app_receipts(&f);
         assert_eq!(
             saved.entries[0].install_strategy,
             shine_core::install::AppInstallStrategy::Copy
@@ -12082,20 +12265,15 @@ fn app_copy_requires_interactive_review_to_cancel_saved_personal_keys() {
 #[test]
 fn app_personal_only_receipt_preserves_absence_on_reinstall_and_upgrade() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = install_demo_with_key_a(&f);
     configure_app_json_keys(&f, &["b"]);
-    let dest = f.0.join("home/demo/data");
     fs::write(&dest, br#"{"a":1,"b":9}"#).unwrap();
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     fs::remove_file(&dest).unwrap();
     let manifest = f.0.join("state/app-manifest.toml");
     let receipt = fs::read(&manifest).unwrap();
     let info = f.run_expect_code(&["app", "info", "demo"], 0);
-    assert!(
-        String::from_utf8_lossy(&info.stdout).contains("up to date"),
-        "{info:?}"
-    );
+    assert_stdout_contains(&info, "up to date");
     let up = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     assert!(String::from_utf8_lossy(&up.stdout).contains("Nothing to upgrade"));
     f.run_expect_code(&["install", "app/demo", "--replace-managed", "--yes"], 0);
@@ -12113,9 +12291,7 @@ fn app_personal_only_receipt_preserves_absence_on_reinstall_and_upgrade() {
 fn personal_json_preview_and_relocation_skip_unused_template() {
     for keep_old_file in [false, true] {
         let f = Fixture::new();
-        configure_app_json_keys(&f, &["a"]);
-        f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-        let old = f.0.join("home/demo/data");
+        let old = install_demo_with_key_a(&f);
         fs::write(&old, br#"{"a":1,"b":9}"#).unwrap();
         configure_app_json_keys(&f, &["b"]);
         f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
@@ -12142,9 +12318,7 @@ fn personal_json_preview_and_relocation_skip_unused_template() {
         fs::write(&meta, data.replace("~/demo", "~/moved")).unwrap();
         f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
         let target = f.0.join("home/moved/data");
-        let saved: shine_core::install::AppManifest =
-            toml::from_str(&fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap())
-                .unwrap();
+        let saved = app_receipts(&f);
         assert!(saved.entries[0].destination.ends_with("moved/data"));
         assert!(!target.exists());
         assert_eq!(
@@ -12158,43 +12332,68 @@ fn personal_json_preview_and_relocation_skip_unused_template() {
 
 #[test]
 fn newly_personal_json_preview_skips_unneeded_template_before_upgrade() {
-    let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-    let dest = f.0.join("home/demo/data");
-    let current = br#"{"a":1,"b":9}"#;
-    fs::write(&dest, current).unwrap();
-    configure_app_json_keys(&f, &["b"]);
-    let meta = f.0.join("state/presets/app/demo/shine.toml");
-    fs::write(
-        &meta,
-        fs::read_to_string(&meta).unwrap() + "transforms=['template']\n",
-    )
-    .unwrap();
-    fs::write(
-        meta.with_file_name("data"),
-        br#"{"b":"@@UNCONFIGURED_SETTING@@"}"#,
-    )
-    .unwrap();
-    for args in [
-        vec!["app", "info", "demo"],
-        vec!["update", "app/demo"],
-        vec!["update", "app/demo", "--run-generators"],
-    ] {
-        f.run_expect_code(&args, 0);
-        assert_eq!(fs::read(&dest).unwrap(), current);
+    for auto in [false, true] {
+        let f = Fixture::new();
+        let dest = install_demo_with_key_a(&f);
+        let current = br#"{"a":1,"b":9}"#;
+        fs::write(&dest, current).unwrap();
+        configure_app_json_keys(&f, &["b"]);
+        let meta = f.0.join("state/presets/app/demo/shine.toml");
+        fs::write(
+            &meta,
+            fs::read_to_string(&meta).unwrap() + "transforms=['template']\n",
+        )
+        .unwrap();
+        fs::write(
+            meta.with_file_name("data"),
+            br#"{"b":"@@UNCONFIGURED_SETTING@@"}"#,
+        )
+        .unwrap();
+        if auto {
+            add_auto_gate(&meta);
+            let base = fs::read_to_string(&meta).unwrap();
+            fs::write(
+                &meta,
+                base.replace(r#"managed_keys=["b"]"#, r#"managed_keys=["a","b"]"#),
+            )
+            .unwrap();
+            fs::write(&dest, br#"{"a":9,"b":18}"#).unwrap();
+            assert_stdout_contains(
+                &f.run_expect_code(&["app", "info", "demo"], 0),
+                "user modified",
+            );
+            assert_stdout_contains(
+                &f.run_expect_code(&["update", "app/demo", "--run-generators"], 0),
+                "Local changes preserved",
+            );
+            fs::write(&dest, current).unwrap();
+            fs::write(&meta, base).unwrap();
+        }
+        for args in [
+            vec!["app", "info", "demo"],
+            vec!["update", "app/demo"],
+            vec!["update", "app/demo", "--run-generators"],
+        ] {
+            f.run_expect_code(&args, 0);
+            assert_eq!(fs::read(&dest).unwrap(), current);
+        }
+        f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+        let object: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!(object, serde_json::json!({"a":1,"b":9}));
+        assert_eq!(
+            app_receipts(&f).entries[0].install_strategy,
+            shine_core::install::AppInstallStrategy::JsonMerge {
+                managed_keys: vec![],
+                personal_keys: std::collections::BTreeSet::from(["b".into()])
+            }
+        );
     }
-    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
-    let object: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
-    assert_eq!(object["b"], 9);
 }
 
 #[test]
 fn json_merge_diff_uses_only_owned_keys_without_saved_exceptions() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-    let dest = f.0.join("home/demo/data");
+    let dest = install_demo_with_key_a(&f);
     fs::write(&dest, b"{\n  \"a\": 1,\n  \"mine\": true\n}\n").unwrap();
     fs::write(
         f.0.join("state/presets/app/demo/data"),
@@ -12217,8 +12416,7 @@ fn json_merge_diff_uses_only_owned_keys_without_saved_exceptions() {
 #[test]
 fn app_move_preview_matches_occupied_and_modified_upgrade_decisions() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let old = install_demo_with_key_a(&f);
     let meta = f.0.join("state/presets/app/demo/shine.toml");
     fs::write(
         &meta,
@@ -12227,7 +12425,6 @@ fn app_move_preview_matches_occupied_and_modified_upgrade_decisions() {
             .replace("~/demo", "~/next"),
     )
     .unwrap();
-    let old = f.0.join("home/demo/data");
     let new = f.0.join("home/next/data");
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::write(&new, b"occupied").unwrap();
@@ -12250,12 +12447,12 @@ fn app_move_preview_matches_occupied_and_modified_upgrade_decisions() {
 #[test]
 fn app_json_relocation_only_writes_the_side_with_owned_keys() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
-    let old = f.0.join("home/demo/data");
-    fs::write(&old, br#"{"a":1,"b":9}"#).unwrap();
+    let old = install_demo_with_key_a(&f);
+    let original = br#"{"a":1,"b":9}"#;
+    fs::write(&old, original).unwrap();
     configure_app_json_keys(&f, &["a", "b"]);
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(&old).unwrap(), original);
     let meta = f.0.join("state/presets/app/demo/shine.toml");
     configure_app_json_keys(&f, &["b"]);
     fs::write(
@@ -12274,7 +12471,10 @@ fn app_json_relocation_only_writes_the_side_with_owned_keys() {
     f.run_expect_code(&["app", "info", "demo"], 0);
     let preview = f.run_expect_code(&["update", "app/demo", "--diff"], 0);
     let diff = String::from_utf8(preview.stdout).unwrap();
-    assert!(diff.contains("-  \"a\": 1,"), "{diff}");
+    assert!(
+        diff.contains(r#"-{"a":1,"b":9}"#) && diff.contains("+  \"b\": 9"),
+        "{diff}"
+    );
     assert!(
         diff.contains("No file written at") && diff.contains("second"),
         "{diff}"
@@ -12316,15 +12516,11 @@ fn app_json_relocation_only_writes_the_side_with_owned_keys() {
 #[test]
 fn app_json_only_personal_keys_uninstall_leaves_exact_file() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = install_demo_with_key_a(&f);
     configure_app_json_keys(&f, &["b"]);
-    let dest = f.0.join("home/demo/data");
     fs::write(&dest, br#"{"a":1,"b":null}"#).unwrap();
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
-    let receipt: shine_core::install::AppManifest =
-        toml::from_str(&fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap()).unwrap();
-    assert_eq!(receipt.schema_version, 3);
+    assert_eq!(app_receipts(&f).schema_version, 3);
     let edited = b"{   \"b\": null }";
     fs::write(&dest, edited).unwrap();
     f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
@@ -12334,10 +12530,8 @@ fn app_json_only_personal_keys_uninstall_leaves_exact_file() {
 #[test]
 fn app_json_expansion_installs_absent_keys() {
     let f = Fixture::new();
-    configure_app_json_keys(&f, &["a"]);
-    f.run_expect_code(&["install", "app/demo", "--yes"], 0);
+    let dest = install_demo_with_key_a(&f);
     configure_app_json_keys(&f, &["a", "b"]);
-    let dest = f.0.join("home/demo/data");
     fs::write(&dest, br#"{"a":1,"user":true}"#).unwrap();
     f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
     let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&dest).unwrap()).unwrap();
@@ -12382,10 +12576,7 @@ fn app_json_key_reordering_preserves_existing_receipt_and_converges() {
     let receipt = fs::read(&manifest).unwrap();
     configure_app_json_keys(&f, &["a", "b"]);
     let output = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("Nothing to upgrade"),
-        "{output:?}"
-    );
+    assert_stdout_contains(&output, "Nothing to upgrade");
     assert_eq!(fs::read(&manifest).unwrap(), receipt);
 }
 
@@ -12405,10 +12596,7 @@ fn app_strategy_switch_to_copy_preserves_unowned_json_even_with_replace_managed(
         vec!["install", "app/demo", "--replace-managed", "--yes"],
     ] {
         let output = f.run_expect_code(&args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("only selected JSON keys"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "only selected JSON keys");
         assert_eq!(fs::read(&dest).unwrap(), mixed);
         assert_eq!(fs::read(&manifest).unwrap(), before);
     }
@@ -12435,10 +12623,7 @@ fn app_strategy_switch_to_json_preserves_copy_backup_until_uninstall() {
         vec!["install", "app/demo", "--yes", "--replace-managed"],
     ] {
         let output = f.run_expect_code(&args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("restore its original backup"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "restore its original backup");
         assert_eq!(fs::read(&dest).unwrap(), installed);
         assert_eq!(fs::read(&manifest).unwrap(), before);
         assert_eq!(
@@ -12467,10 +12652,7 @@ fn app_strategy_legacy_json_receipt_keeps_its_backup_on_removal() {
     let before = fs::read(&dest).unwrap();
     let assert_preserved = |args: &[&str]| {
         let output = f.run_expect_code(args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("also claims a whole-file backup"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "also claims a whole-file backup");
         assert_eq!(fs::read_to_string(&manifest).unwrap(), legacy);
         assert_eq!(fs::read(&dest).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), b"original");
@@ -12489,15 +12671,16 @@ fn app_strategy_only_change_updates_receipt_on_upgrade_and_reinstall() {
         configure_app_strategy(&f, false);
         f.run_expect_code(&["install", "app/demo", "--yes"], 0);
         configure_app_strategy(&f, true);
-        f.run_expect_code(&[command, "app/demo", "--yes"], 0);
+        let switched = f.run_expect_code(&[command, "app/demo", "--yes"], 0);
+        assert!(
+            !combined_output(&switched).contains("Restart demo"),
+            "{switched:?}"
+        );
         let manifest = f.0.join("state/app-manifest.toml");
         let receipt = fs::read_to_string(&manifest).unwrap();
         assert!(receipt.contains("json-merge"), "{command}: {receipt}");
         let retry = f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
-        assert!(
-            String::from_utf8_lossy(&retry.stdout).contains("Nothing to upgrade"),
-            "{retry:?}"
-        );
+        assert_stdout_contains(&retry, "Nothing to upgrade");
         let dest = f.0.join("home/demo/data");
         fs::write(&dest, br#"{"key":1,"user":2}"#).unwrap();
         f.run_expect_code(&["uninstall", "app/demo", "--yes"], 0);
@@ -12626,14 +12809,19 @@ fn stale_prune_cannot_offer_a_destination_that_will_restore_a_backup() {
     );
 }
 
-#[test]
-fn targeted_prune_keeps_destinations_owned_outside_its_scope_blocked() {
+fn apps_sharing_destination_root() -> Fixture {
     let fixture = Fixture::new();
     write_app_fixture(&fixture, "a", "shared", &["data"]);
     write_app_fixture(&fixture, "b", "shared", &["keep"]);
     for target in ["app/a", "app/b"] {
         fixture.run_expect_code(&["install", target, "--yes"], 0);
     }
+    fixture
+}
+
+#[test]
+fn targeted_prune_keeps_destinations_owned_outside_its_scope_blocked() {
+    let fixture = apps_sharing_destination_root();
     write_app_fixture(&fixture, "a", "new-a", &["data"]);
     write_app_fixture(&fixture, "b", "shared", &["keep", "data"]);
     let receipt = fixture.0.join("state/app-manifest.toml");
@@ -12648,6 +12836,129 @@ fn targeted_prune_keeps_destinations_owned_outside_its_scope_blocked() {
         fs::read(fixture.0.join("home/shared/data")).unwrap(),
         b"managed"
     );
+}
+
+#[test]
+fn skip_admin_defers_unsupported_json_transfer_without_approving_it() {
+    let f = apps_sharing_destination_root();
+    let notes = stage_app_upgrade(&f, "notes");
+    fs::rename(f.0.join("state/presets/app/a"), f.0.join("retired")).unwrap();
+    let b = write_app_fixture(&f, "b", "shared", &["keep", "data"]);
+    let plain = fs::read_to_string(&b).unwrap();
+    fs::write(
+        &b,
+        format!("{plain}install_mode='json-merge'\nmanaged_keys=['mine']\n{ADMIN_FILE}"),
+    )
+    .unwrap();
+    fs::write(b.with_file_name("data"), br#"{"mine":1}"#).unwrap();
+    let original = app_receipts(&f);
+    let denied = f.run_expect_code(&["upgrade", "--prune-stale", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("cannot take over a retiring path"));
+    assert_eq!(app_receipts(&f), original);
+    let args = ["upgrade", "--prune-stale", "--skip-admin", "--yes"];
+    let rollback = notes.with_file_name("content.shine.rollback");
+    fs::write(&rollback, b"local").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    f.run_expect_code(&args, 1);
+    assert_eq!(upgrade_tree_state(&f.0), before);
+    fs::remove_file(rollback).unwrap();
+    // Exercise both formal review and the converged preview.
+    let mut first = None;
+    for _ in 0..2 {
+        let out = f.run_expect_code(&args, 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        for notice in [
+            "Skip app/a ",
+            "Skip app/b ",
+            "cannot take over a retiring path",
+        ] {
+            assert_occurrences(&text, notice, 1);
+        }
+        assert_eq!(fs::read(&notes).unwrap(), b"updated");
+        assert_eq!(fs::read(f.0.join("home/shared/data")).unwrap(), b"managed");
+        let current = app_receipts(&f);
+        assert_app_receipt_kept(&original, &current, "app/a/data");
+        if let Some(previous) = first.replace(current.clone()) {
+            assert_eq!(current, previous);
+        }
+    }
+}
+
+#[test]
+fn skip_admin_defers_both_sides_of_a_privileged_destination_transfer() {
+    let f = apps_sharing_destination_root();
+    let protected = stage_protected_app_upgrade(&f);
+    let notes = stage_app_upgrade(&f, "notes");
+    fs::rename(f.0.join("state/presets/app/a"), f.0.join("retired")).unwrap();
+    let b = write_app_fixture(&f, "b", "shared", &["keep", "data"]);
+    fs::write(b.with_file_name("data"), b"new owner").unwrap();
+    let plain = fs::read_to_string(&b).unwrap();
+    fs::write(&b, format!("{plain}{ADMIN_FILE}")).unwrap();
+
+    let path = f.0.join("home/shared/data");
+    let original = app_receipts(&f);
+    let args = ["upgrade", "--prune-stale", "--skip-admin", "--yes"];
+    fs::write(&path, b"user edit").unwrap();
+    let before = upgrade_tree_state(&f.0);
+    let denied = f.run_expect_code(&args, 1);
+    let err = String::from_utf8_lossy(&denied.stderr);
+    for detail in ["app/b", "data", "app_destination_occupied"] {
+        assert!(err.contains(detail), "{err}");
+    }
+    assert_eq!(upgrade_tree_state(&f.0), before);
+
+    fs::write(&path, b"managed").unwrap();
+    let out = f.run_expect_code(&args, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("cannot take over a retiring path"));
+    let reason = "administrator required for this category or a linked transfer";
+    for category in ["a", "b"] {
+        assert_occurrences(&text, &format!("Skip app/{category} ({reason})"), 1);
+    }
+    let deferred = app_receipts(&f);
+    assert_eq!(fs::read(notes).unwrap(), b"updated");
+    assert_eq!(fs::read(&path).unwrap(), b"managed");
+    assert_app_receipt_kept(&original, &deferred, "app/a/data");
+    assert!(deferred.find_by_source("app/b/data").is_none());
+
+    fs::write(b, plain).unwrap();
+    f.run_expect_code(&args, 0);
+    let after = app_receipts(&f);
+    assert_eq!(fs::read(&path).unwrap(), b"new owner");
+    let owner = after.find_by_source("app/b/data").unwrap();
+    assert!(owner.destination.ends_with("shared/data"));
+    assert!(after.find_by_source("app/a/data").is_none());
+    assert_eq!(fs::read(protected).unwrap(), b"managed");
+}
+
+#[test]
+fn bare_upgrade_reports_legacy_metadata_for_the_platform_selected_category() {
+    let f = Fixture::with_cached_version();
+    let base = f.0.join("state/presets");
+    let shell = base.join("shell/demo");
+    fs::create_dir_all(&shell).unwrap();
+    let script = if cfg!(windows) { "tool.ps1" } else { "tool.sh" };
+    fs::write(shell.join(script), "# Never executed\n").unwrap();
+    f.run_expect_code(&["trust", "grant", "shell/demo/tool", "--yes"], 0);
+    f.run_expect_code(&["shell", "install", "demo", "--yes"], 0);
+    let other = if cfg!(windows) { "macos" } else { "windows" };
+    let app = write_app_fixture(&f, "demo", "demo", &["data"]);
+    fs::write(
+        app,
+        format!("metadata_schema_version=2\ndest={{{other}='~/demo'}}\n"),
+    )
+    .unwrap();
+    let before = upgrade_tree_state(&f.0);
+    for target in ["shell/demo", "demo"] {
+        let out = f.run_expect_code(&["upgrade", target], 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_occurrences(&text, "legacy_metadata", 1);
+        assert!(
+            text.contains("shell/demo") && text.contains("Nothing to upgrade."),
+            "{text}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    }
 }
 
 #[test]
@@ -12692,10 +13003,7 @@ fn app_inspection_reports_foreign_ownership_without_showing_the_other_receipt() 
         &["update", "app/b"],
     ] {
         let out = f.run_expect_code(args, 1);
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("installed item not found"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "installed item not found");
     }
 
     // A new file in an installed category still needs a visible ownership conflict.
@@ -12740,6 +13048,13 @@ fn qualified_app_inspection_skips_unrelated_invalid_metadata() {
     f.run_expect_code(&["app", "info", "broken"], 1);
     let global = f.run_expect_code(&["list", "--available"], 1);
     assert!(String::from_utf8_lossy(&global.stderr).contains("app/broken/shine.toml"));
+    fs::write(valid.with_file_name("data"), "update").unwrap();
+    f.run_expect_code(&["upgrade", "--yes"], 1);
+    let dest = f.0.join("home/demo/data");
+    assert_eq!(fs::read(&dest).unwrap(), b"managed");
+    f.run_expect_code(&["upgrade", "app/demo", "--yes"], 0);
+    assert_eq!(fs::read(dest).unwrap(), b"update");
+    assert_eq!(fs::read(f.0.join("home/broken/other")).unwrap(), b"managed");
     fs::write(valid, "files=7").unwrap();
     f.run_expect_code(&["info", "app/demo"], 1);
 }
@@ -12790,20 +13105,14 @@ fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
     let receipt = fs::read(state.join("app-manifest.toml")).unwrap();
     let rejected = run(&["upgrade", "app/demo/one.txt"]);
     assert!(!rejected.status.success(), "{rejected:?}");
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("approval requires"),
-        "{rejected:?}"
-    );
+    assert_stderr_contains(&rejected, "approval requires");
     assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), receipt);
     assert_eq!(fs::read(destination.join("demo/one.txt")).unwrap(), b"v1");
 
     // A file suffix intentionally still selects the entire category, not one file.
     let upgraded = run(&["upgrade", "app/demo/one.txt", "--yes"]);
     assert!(upgraded.status.success(), "{upgraded:?}");
-    assert!(
-        String::from_utf8_lossy(&upgraded.stdout).contains("1 preset updated"),
-        "{upgraded:?}"
-    );
+    assert_stdout_contains(&upgraded, "1 preset updated");
     for file in ["one.txt", "two.txt"] {
         assert_eq!(
             fs::read(destination.join("demo").join(file)).unwrap(),
@@ -12817,20 +13126,14 @@ fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
     let receipt = fs::read(state.join("app-manifest.toml")).unwrap();
     let noop = run(&["upgrade", "app/demo", "--yes"]);
     assert!(noop.status.success(), "{noop:?}");
-    assert!(
-        String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."),
-        "{noop:?}"
-    );
+    assert_stdout_contains(&noop, "Nothing to upgrade.");
     assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), receipt);
 
     fs::write(destination.join("demo/one.txt"), "user edit").unwrap();
     fs::write(presets.join("app/demo/one.txt"), "v3").unwrap();
     let preserved = run(&["upgrade", "app/demo", "--yes"]);
     assert!(preserved.status.success(), "{preserved:?}");
-    assert!(
-        String::from_utf8_lossy(&preserved.stdout).contains("1 user-modified (kept)"),
-        "{preserved:?}"
-    );
+    assert_stdout_contains(&preserved, "1 user-modified (kept)");
     assert_eq!(
         fs::read(destination.join("demo/one.txt")).unwrap(),
         b"user edit"
@@ -12875,24 +13178,24 @@ fn targeted_upgrade_keeps_category_scope_consent_and_summary_contracts() {
     assert!(String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."));
     assert_eq!(upgrade_tree_state(&fixture.0), before);
 
-    for (args, error) in [
-        (vec!["upgrade", "sys/", "--yes"], "invalid system target"),
-        (
-            vec!["upgrade", "sys/demo/extra", "--yes"],
-            "invalid system target",
-        ),
-        (
-            vec!["upgrade", "sys/demo", "--prune-stale", "--yes"],
-            "applies only to app targets",
-        ),
-    ] {
-        let invalid = run(&args);
+    let reject = |args: &[&str], error: &str| {
+        let invalid = run(args);
         assert!(!invalid.status.success(), "{invalid:?}");
-        assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains(error),
-            "{invalid:?}"
-        );
+        assert_stderr_contains(&invalid, error);
         assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), receipt);
+    };
+    // An unusable trust store must not hide an invalid Sys selector or option.
+    for broken in [false, true] {
+        if broken {
+            fs::create_dir(state.join("trust.toml")).unwrap();
+        }
+        for target in ["sys/", "sys/demo/extra", "sys/bad.id"] {
+            reject(&["upgrade", target, "--yes"], "invalid system target");
+        }
+        reject(
+            &["upgrade", "sys/demo", "--prune-stale", "--yes"],
+            "applies only to app targets",
+        );
     }
 }
 
@@ -12928,14 +13231,8 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
     assert!(trusted.status.success(), "{trusted:?}");
     let installed = run(&["install", "app/demo", "--yes"]);
     assert!(installed.status.success(), "{installed:?}");
-    assert!(
-        String::from_utf8_lossy(&installed.stderr).contains("/bin/sh exited with 6"),
-        "{installed:?}"
-    );
-    assert!(
-        String::from_utf8_lossy(&installed.stdout).contains("1 installed"),
-        "{installed:?}"
-    );
+    assert_stderr_contains(&installed, "/bin/sh exited with 6");
+    assert_stdout_contains(&installed, "1 installed");
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"v1");
     let initial_receipt = fs::read(state.join("app-manifest.toml")).unwrap();
 
@@ -12943,10 +13240,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
     // Snapshot trust must be renewed for changed executable input.
     let untrusted = run(&["upgrade", "app/demo", "--yes"]);
     assert!(!untrusted.status.success(), "{untrusted:?}");
-    assert!(
-        String::from_utf8_lossy(&untrusted.stderr).contains("Plan is blocked"),
-        "{untrusted:?}"
-    );
+    assert_stderr_contains(&untrusted, "Plan is blocked");
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"v1");
     assert_eq!(
         fs::read(state.join("app-manifest.toml")).unwrap(),
@@ -12959,10 +13253,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
     let stdout = String::from_utf8_lossy(&upgraded.stdout);
     assert!(stdout.contains("1 preset updated"), "{upgraded:?}");
     assert!(stdout.contains("Restart demo"), "{upgraded:?}");
-    assert!(
-        String::from_utf8_lossy(&upgraded.stderr).contains("/bin/sh exited with 7"),
-        "{upgraded:?}"
-    );
+    assert_stderr_contains(&upgraded, "/bin/sh exited with 7");
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"v2");
     let receipt = fs::read(state.join("app-manifest.toml")).unwrap();
 
@@ -12977,10 +13268,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
         "{text}"
     );
     assert!(!text.contains("nothing changed"), "{text}");
-    assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("1 managed configuration item(s) failed"),
-        "{failed:?}"
-    );
+    assert_stderr_contains(&failed, "1 managed configuration item(s) failed");
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"v2");
     assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), receipt);
     // Install preserves the last good file on generator failure; unlike upgrade,
@@ -12992,11 +13280,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
         stdout.contains("1 skipped") && !stdout.contains("Install incomplete"),
         "{stdout}"
     );
-    assert!(
-        String::from_utf8_lossy(&preserved.stderr)
-            .contains("generator unavailable; installed copy kept"),
-        "{preserved:?}"
-    );
+    assert_stderr_contains(&preserved, "generator unavailable; installed copy kept");
     assert_eq!(fs::read(destination.join("config.txt")).unwrap(), b"v2");
     assert_eq!(fs::read(state.join("app-manifest.toml")).unwrap(), receipt);
 }
@@ -13004,8 +13288,7 @@ fn targeted_upgrade_distinguishes_nonfatal_hook_and_generator_failures() {
 #[test]
 fn top_level_uninstall_uses_receipts_after_app_source_removal() {
     for target in ["app/retired", "retired"] {
-        let fixture = Fixture::new();
-        fixture.cache_stable_version("state");
+        let fixture = Fixture::with_cached_version();
         let state = fixture.0.join("state");
         let preset = state.join("presets/app/retired");
         let destination = fixture.0.join("destination");
@@ -13074,8 +13357,7 @@ fn top_level_uninstall_uses_receipts_after_app_source_removal() {
 #[test]
 fn f17_proxy_terminal_rebind_distinguishes_newline_from_literal_escape() {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     let receipt = state.join("proxy-manifest.toml");
     fs::write(
@@ -13149,11 +13431,7 @@ fn proxy_executable_suffixes_reject_before_target_lookup_or_state_writes() {
         "missing.cmd",
         "missing.ps1",
     ] {
-        let output = fixture
-            .command()
-            .args(["env", "proxy", "install", name, "--with", "TOKEN"])
-            .output()
-            .unwrap();
+        let output = fixture.run(&["env", "proxy", "install", name, "--with", "TOKEN"]);
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -13195,11 +13473,7 @@ fn app_install_reports_file_failures_without_hiding_partial_success() {
         let script = preset.join("generate.sh");
         fs::write(&script, "#!/bin/sh\nprintf invalid-json\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let trusted = fixture
-            .command()
-            .args(["trust", "grant", "app/demo", "--yes"])
-            .output()
-            .unwrap();
+        let trusted = fixture.run(&["trust", "grant", "app/demo", "--yes"]);
         assert!(trusted.status.success(), "{trusted:?}");
         // Exercise both public spellings through normal approval and execution.
         let args = if partial {
@@ -13261,10 +13535,7 @@ fn app_preflight_rejects_file_directory_overlap_in_both_orders() {
             let before = upgrade_tree_state(&dest);
             for flag in ["--dry-run", "--yes"] {
                 let out = f.run_expect_code(&["app", "install", "demo", flag], 1);
-                assert!(
-                    String::from_utf8_lossy(&out.stderr).contains("required as a directory"),
-                    "{out:?}"
-                );
+                assert_stderr_contains(&out, "required as a directory");
                 assert_eq!(upgrade_tree_state(&dest), before);
                 assert!(!f.0.join("state/app-manifest.toml").exists());
                 assert!(!f.0.join("state/app-operation-journal.toml").exists());
@@ -13359,10 +13630,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
         let preset = state.join("presets/app/demo");
         fs::create_dir_all(&preset).unwrap();
         fs::create_dir_all(state.join("bin")).unwrap();
-        fs::write(state.join("update-check.json"), serde_json::to_vec(&serde_json::json!({
-            "latest_version": CACHED_STABLE_VERSION,
-            "checked_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
-        })).unwrap()).unwrap();
+        fixture.cache_stable_version("state");
         fs::create_dir_all(state.join("personal")).unwrap();
         fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
         let dest = toml::Value::String(state.to_string_lossy().into_owned()).to_string();
@@ -13371,13 +13639,7 @@ fn app_install_preview_and_apply_reject_the_same_blocked_files() {
                 "dest={dest}\n[permissions]\nschema_version=1\n[[files]]\nsource='data'\ntarget='{name}'\n"
             )).unwrap();
         };
-        let run = |flag: &str| {
-            fixture
-                .command()
-                .args(["app", "install", "demo", flag])
-                .output()
-                .unwrap()
-        };
+        let run = |flag: &str| fixture.run(&["app", "install", "demo", flag]);
         metadata(target);
         fs::write(preset.join("data"), "original").unwrap();
         match target {
@@ -13430,11 +13692,7 @@ fn app_install_preview_and_unchanged_install_keep_distinct_counts() {
     );
     fs::write(preset.join("shine.toml"), &metadata).unwrap();
     fs::write(preset.join("one.txt"), "one").unwrap();
-    let preview = fixture
-        .command()
-        .args(["app", "install", "demo", "--dry-run"])
-        .output()
-        .unwrap();
+    let preview = fixture.run(&["app", "install", "demo", "--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
     let stdout = String::from_utf8_lossy(&preview.stdout);
     assert!(
@@ -13447,18 +13705,10 @@ fn app_install_preview_and_unchanged_install_keep_distinct_counts() {
     );
     assert!(!destination.exists());
     assert!(!state.join("app-manifest.toml").exists());
-    let installed = fixture
-        .command()
-        .args(["app", "install", "demo", "--yes"])
-        .output()
-        .unwrap();
+    let installed = fixture.run(&["app", "install", "demo", "--yes"]);
     assert!(installed.status.success(), "{installed:?}");
     let receipt = fs::read(state.join("app-manifest.toml")).unwrap();
-    let unchanged = fixture
-        .command()
-        .args(["app", "install", "demo", "--yes"])
-        .output()
-        .unwrap();
+    let unchanged = fixture.run(&["app", "install", "demo", "--yes"]);
     assert!(unchanged.status.success(), "{unchanged:?}");
     let unchanged_stdout = String::from_utf8_lossy(&unchanged.stdout);
     assert!(
@@ -13471,11 +13721,7 @@ fn app_install_preview_and_unchanged_install_keep_distinct_counts() {
     )
     .unwrap();
     fs::write(preset.join("two.txt"), "two").unwrap();
-    let preview = fixture
-        .command()
-        .args(["app", "install", "demo", "--dry-run"])
-        .output()
-        .unwrap();
+    let preview = fixture.run(&["app", "install", "demo", "--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
     let stdout = String::from_utf8_lossy(&preview.stdout);
     assert!(
@@ -13541,11 +13787,7 @@ fn app_install_early_error_is_not_suppressed_as_already_reported() {
     fs::write(preset.join("config.txt"), "managed").unwrap();
     let future_receipt = b"schema_version = 999\n";
     fs::write(state.join("app-manifest.toml"), future_receipt).unwrap();
-    let output = fixture
-        .command()
-        .args(["app", "install", "demo", "--yes"])
-        .output()
-        .unwrap();
+    let output = fixture.run(&["app", "install", "demo", "--yes"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -13566,9 +13808,7 @@ fn app_install_early_error_is_not_suppressed_as_already_reported() {
 
 #[test]
 fn task_info_aligns_values_with_and_without_working_directory() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     let cwd = toml::Value::String(fixture.0.to_string_lossy().into_owned()).to_string();
     for fixed in [false, true] {
@@ -13829,35 +14069,23 @@ fn sys_profile_reports_attention_and_noop_without_changing_exit_policy() {
     fs::remove_file(startup).unwrap();
     let denied = run(&["sys", "enable", "tool"]);
     assert!(!denied.status.success(), "{denied:?}");
-    assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("approval requires"),
-        "{denied:?}"
-    );
+    assert_stderr_contains(&denied, "approval requires");
     let profile = fixture.0.join("home/.shine/profile");
     assert!(!profile.exists());
     assert!(!state.join("sys-manifest.toml").exists());
     assert!(!fixture.0.join("home/.zshrc").exists());
     let preview = run(&["sys", "enable", "tool", "--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
-    assert!(
-        String::from_utf8_lossy(&preview.stdout).contains("[dry-run] sys/tool: would enable"),
-        "{preview:?}"
-    );
+    assert_stdout_contains(&preview, "[dry-run] sys/tool: would enable");
     assert!(!profile.exists());
     assert!(!state.join("sys-manifest.toml").exists());
     assert!(!fixture.0.join("home/.zshrc").exists());
     let enabled = run(&["sys", "enable", "tool", "--yes"]);
     assert!(enabled.status.success(), "{enabled:?}");
-    assert!(
-        String::from_utf8_lossy(&enabled.stdout).contains("shell integration enabled"),
-        "{enabled:?}"
-    );
+    assert_stdout_contains(&enabled, "shell integration enabled");
     let again = run(&["sys", "enable", "tool", "--yes"]);
     assert!(again.status.success(), "{again:?}");
-    assert!(
-        String::from_utf8_lossy(&again.stdout).contains("shell integration already enabled"),
-        "{again:?}"
-    );
+    assert_stdout_contains(&again, "shell integration already enabled");
     for (action, state) in [
         ("enable", "already enabled"),
         ("disable", "already disabled"),
@@ -13889,9 +14117,7 @@ fn sys_profile_reports_attention_and_noop_without_changing_exit_policy() {
 
 #[test]
 fn theme_quiet_preserves_config_errors_and_keeps_stdout_clean() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let malformed = "TOKEN = \"PRIVATE_THEME_CONFIG_CANARY_UNCLOSED\n";
     fs::write(state.join("config.toml"), malformed).unwrap();
     let output = fixture
@@ -13902,10 +14128,7 @@ fn theme_quiet_preserves_config_errors_and_keeps_stdout_clean() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("TOML parse error"),
-        "{output:?}"
-    );
+    assert_stderr_contains(&output, "TOML parse error");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_THEME_CONFIG_CANARY"));
     assert_eq!(
         fs::read_to_string(state.join("config.toml")).unwrap(),
@@ -13947,12 +14170,7 @@ fn self_install_saves_user_destination_with_invalid_env_sidecar() {
     fs::write(fixture.0.join("shine.env.toml"), "INVALID = [").unwrap();
     let work = fixture.0.join("child");
     fs::create_dir(&work).unwrap();
-    let output = fixture
-        .command()
-        .current_dir(&work)
-        .args(["self", "install", "--dest", "installed-shine"])
-        .output()
-        .unwrap();
+    let output = fixture.run_in(&work, &["self", "install", "--dest", "installed-shine"]);
     assert!(output.status.success(), "{output:?}");
     let dest = work.join("installed-shine");
     assert!(dest.is_file());
@@ -14083,10 +14301,7 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
         let list = command().args(["shell", "list"]).output().unwrap();
         assert_eq!(list.status.code(), Some(0), "{list:?}");
         assert!(list.stderr.is_empty(), "{list:?}");
-        assert!(
-            String::from_utf8_lossy(&list.stdout).contains(selected),
-            "{list:?}"
-        );
+        assert_stdout_contains(&list, selected);
         assert_eq!(fs::read(config_path).unwrap(), saved);
         if project {
             assert_eq!(
@@ -14122,12 +14337,7 @@ fn user_preset_link_persists_snapshot_across_reload_in_a_project() {
     let project_config = project.join("shine.config.toml");
     fs::write(&project_config, "presets_dir = 'source'\n").unwrap();
     let run = |args: &[&str]| {
-        let output = fixture
-            .command()
-            .current_dir(&project)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = fixture.run_in(&project, args);
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
@@ -14168,12 +14378,7 @@ fn user_tilde_prefixed_overlay_resolves_from_config_even_in_legacy_projects() {
     .unwrap();
     fs::write(state.join("config.toml"), "presets_overlay_dir='~shared'\n").unwrap();
     for dir in [&project, &child] {
-        let output = fixture
-            .command()
-            .current_dir(dir)
-            .args(["env", "get", "MARKER"])
-            .output()
-            .unwrap();
+        let output = fixture.run_in(dir, &["env", "get", "MARKER"]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "user");
     }
@@ -14181,9 +14386,7 @@ fn user_tilde_prefixed_overlay_resolves_from_config_even_in_legacy_projects() {
 
 #[test]
 fn preset_unlink_preserves_unrelated_proxy_tables_byte_for_byte() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let path = state.join("config.toml");
     let schema = "schema_version = 3\n";
     let link = "presets_dir = 'source'\nexternal_shell_mode = 'live'\n";
@@ -14412,12 +14615,7 @@ fn overlay_unlink_preserves_project_and_source_files() {
         "# retained\ncustom = 'keep'\npresets_overlay_dir = 'local-overlay'\n",
     )
     .unwrap();
-    let output = fixture
-        .command()
-        .current_dir(&project)
-        .args(["preset", "overlay", "unlink"])
-        .output()
-        .unwrap();
+    let output = fixture.run_in(&project, &["preset", "overlay", "unlink"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -14435,29 +14633,14 @@ fn overlay_unlink_preserves_project_and_source_files() {
     assert!(project_config.contains("# retained"));
     assert!(project_config.contains("custom = 'keep'"));
     assert!(project_config.contains("presets_overlay_dir"));
-    let info = fixture
-        .command()
-        .current_dir(&project)
-        .args(["preset", "overlay", "info"])
-        .output()
-        .unwrap();
+    let info = fixture.run_in(&project, &["preset", "overlay", "info"]);
     assert!(info.status.success(), "{info:?}");
-    assert!(
-        String::from_utf8_lossy(&info.stdout).contains("No presets overlay"),
-        "{info:?}"
-    );
+    assert_stdout_contains(&info, "No presets overlay");
     assert_eq!(fs::read(global.join("marker")).unwrap(), b"global");
     assert_eq!(fs::read(local.join("marker")).unwrap(), b"project");
-    let output = fixture
-        .command()
-        .args(["preset", "overlay", "unlink"])
-        .output()
-        .unwrap();
+    let output = fixture.run(&["preset", "overlay", "unlink"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("No presets overlay"),
-        "{output:?}"
-    );
+    assert_stdout_contains(&output, "No presets overlay");
     assert_eq!(fs::read(global.join("marker")).unwrap(), b"global");
 }
 
@@ -14501,10 +14684,7 @@ fn forced_export_checks_ancestor_output_before_overwriting_an_input() {
     let target = "out";
     let failed = f.run_no_color(&["preset", "export", target, "--force"]);
     assert!(!failed.status.success(), "{failed:?}");
-    assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("would overwrite overlay input"),
-        "{failed:?}"
-    );
+    assert_stderr_contains(&failed, "would overwrite overlay input");
     assert!(!f.0.join("state/bin").exists());
     assert!(!out.join("env.toml").exists());
     assert_eq!(fs::read(overlay.join("settings.txt")).unwrap(), b"first");
@@ -14579,10 +14759,7 @@ fn preset_export_stops_before_writing_when_the_overlay_cannot_be_enumerated() {
     let run = || fixture.run_no_color(&["preset", "export", "--force"]);
     let missing = run();
     assert!(!missing.status.success(), "{missing:?}");
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("opening preset overlay"),
-        "{missing:?}"
-    );
+    assert_stderr_contains(&missing, "opening preset overlay");
     assert!(!target.exists());
 
     let nested = overlay.join("shell/proxy");
@@ -14617,10 +14794,7 @@ fn preset_export_stops_before_writing_when_the_overlay_cannot_be_enumerated() {
     #[cfg(windows)]
     drop(locked);
     assert!(!denied.status.success(), "{denied:?}");
-    assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("proxy"),
-        "{denied:?}"
-    );
+    assert_stderr_contains(&denied, "proxy");
     assert!(denied.stdout.is_empty(), "{denied:?}");
     assert_eq!(
         fs::read(target.join("env.toml")).unwrap(),
@@ -14699,9 +14873,7 @@ fn preset_export_reports_overlay_sources_and_preserves_export_semantics() {
 
 #[test]
 fn age_preflight_diagnostics_encode_fields_without_running_tools_or_exposing_plaintext() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let missing = fixture.0.join("missing\nFORGED\r\t\u{1b}");
     let config = format!(
         "schema_version=3\nage_identity={}\n[env]\nINPUT='PRIVATE_INPUT'\nCIPHER='age:Zm9v'\n",
@@ -14883,9 +15055,7 @@ fn phone_setup_notices_encode_paths_and_keep_manual_toml_and_pairing_state() {
 
 #[test]
 fn creation_preflight_errors_encode_paths_without_replacing_files_or_configuration() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let config = "schema_version=3\n";
     fs::write(state.join("config.toml"), config).unwrap();
     let blocked = fixture.0.join(if cfg!(unix) {
@@ -14977,8 +15147,7 @@ use directory_link::link_directory as mirror_directory_link;
 fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
     use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
     use std::time::{Duration, Instant};
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let caller = f.0.join("caller");
     let owner = f.0.join("owner");
     fs::create_dir(&caller).unwrap();
@@ -15070,8 +15239,7 @@ fn f09_file_group_interrupt_during_explicit_identity_review_needs_no_input() {
 #[test]
 fn f14_workspace_without_with_rechecks_caller_after_one_prompt() {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let caller = f.0.join("sub");
     fs::create_dir(&caller).unwrap();
     let project = caller.join("shine.config.toml");
@@ -15179,8 +15347,7 @@ printf 'version=1\n[values]\nKEY="synthetic"\n'
 
 #[test]
 fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     fs::write(
         f.0.join("state/config.toml"),
         "schema_version=3\n[env]\nTOKEN_SECRET='age:YQ=='\n",
@@ -15217,11 +15384,7 @@ fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption
         cmd
     };
     let out = command().output().unwrap();
-    assert!(
-        !out.status.success()
-            && String::from_utf8_lossy(&out.stderr).contains("legacy project identity settings"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "legacy project identity settings");
     // Both initially absent project files must be rediscovered after the one prompt.
     #[cfg(unix)]
     for dir in [&caller, &nested] {
@@ -15245,17 +15408,12 @@ fn f09_workspace_alias_reviews_the_nearest_real_owner_before_explicit_decryption
     }
     fs::create_dir(nested.join("shine.config.toml")).unwrap();
     let out = command().output().unwrap();
-    assert!(
-        !out.status.success()
-            && String::from_utf8_lossy(&out.stderr).contains("must be a regular file"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "must be a regular file");
 }
 
 #[test]
 fn mirror_registries_reject_before_any_lock_and_allow_readers() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     let mirror = state.join("overlay");
     let tasks = "[tasks.keep]\ncommand = ['echo', 'kept']\n";
@@ -15307,10 +15465,7 @@ fn mirror_ssh_refuses_redirected_session_before_listener_or_command() {
         .args(["ssh", "fixture.invalid"])
         .output()
         .unwrap();
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "managed mirrors");
     assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
 }
 
@@ -15336,10 +15491,7 @@ fn mirror_decryption_rejects_redirected_windows_temp_before_backend() {
         .args(["env", "secret", "decrypt", "GPG"])
         .output()
         .unwrap();
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "managed mirrors");
     assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
 }
 
@@ -15381,11 +15533,7 @@ fn mirror_decryption_rejects_redirected_tmp_before_backend_and_cleans_safe_files
     };
     for key in ["AGE", "GPG"] {
         let out = run(&alias, key);
-        assert!(
-            !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "managed mirrors");
         assert!(!marker.exists());
         assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0);
     }
@@ -15412,10 +15560,7 @@ fn self_mirror_install_rejects_before_initialization_or_lock() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "managed mirrors");
         assert!(!state.exists());
     }
     let mirror = state.join("overlay").join("sub");
@@ -15435,9 +15580,7 @@ fn self_mirror_install_rejects_before_initialization_or_lock() {
 
 #[test]
 fn self_mirror_upgrade_rejects_sync_and_running_paths_before_discovery() {
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     let config = state.join("config.toml");
     let cache = state.join("update-check.json");
     fs::write(&cache, b"keep").unwrap();
@@ -15451,10 +15594,7 @@ fn self_mirror_upgrade_rejects_sync_and_running_paths_before_discovery() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "managed mirrors");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("Checking for"));
         assert!(!state.join("self-install.lock").exists());
         assert_eq!(fs::read(&cache).unwrap(), b"keep");
@@ -15474,13 +15614,10 @@ fn self_mirror_upgrade_rejects_sync_and_running_paths_before_discovery() {
 }
 
 #[cfg(unix)]
-#[test]
-fn self_mirror_uninstall_protects_a_previously_owned_program() {
-    let f = Fixture::new();
-    let tools = uninstall_manager_path(&f);
-    let state = f.0.join("state");
+fn install_mirrored_program(f: &Fixture) -> (PathBuf, impl Fn(&str) -> Output + '_) {
+    let tools = uninstall_manager_path(f);
     let copy = f.0.join("bin/shine");
-    let run = |args: &[&str]| {
+    let run = move |args: &[&str]| {
         f.command()
             .env_remove("SUDO_USER")
             .env("PATH", &tools)
@@ -15490,16 +15627,21 @@ fn self_mirror_uninstall_protects_a_previously_owned_program() {
     };
     let install = run(&["self", "install", "--dest", copy.to_str().unwrap()]);
     assert!(install.status.success(), "{install:?}");
+    std::os::unix::fs::symlink(copy.parent().unwrap(), f.0.join("state/overlay")).unwrap();
+    (copy, move |flag| run(&["self", "uninstall", flag]))
+}
+
+#[cfg(unix)]
+#[test]
+fn self_mirror_uninstall_protects_a_previously_owned_program() {
+    let f = Fixture::new();
+    let (copy, uninstall) = install_mirrored_program(&f);
+    let state = f.0.join("state");
     let receipt = fs::read(state.join("self-installed.json")).unwrap();
     let config = fs::read(state.join("config.toml")).unwrap();
-    let mirror = state.join("overlay");
-    std::os::unix::fs::symlink(copy.parent().unwrap(), &mirror).unwrap();
-    let out = run(&["self", "uninstall", "--yes"]);
+    let out = uninstall("--yes");
     assert!(!out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("managed mirrors"),
-        "{out:?}"
-    );
+    assert_stderr_contains(&out, "managed mirrors");
     assert!(copy.is_file());
     assert_eq!(
         fs::read(state.join("self-installed.json")).unwrap(),
@@ -15507,12 +15649,12 @@ fn self_mirror_uninstall_protects_a_previously_owned_program() {
     );
     assert_eq!(fs::read(state.join("config.toml")).unwrap(), config);
     assert!(!state.join("app-lifecycle.lock").exists());
-    let dry = run(&["self", "uninstall", "--dry-run"]);
+    let dry = uninstall("--dry-run");
     assert!(dry.status.success(), "{dry:?}");
     assert!(String::from_utf8_lossy(&dry.stdout).contains("Cleanup blocked"));
     assert!(copy.exists());
-    fs::remove_file(mirror).unwrap();
-    let out = run(&["self", "uninstall", "--yes"]);
+    fs::remove_file(state.join("overlay")).unwrap();
+    let out = uninstall("--yes");
     assert!(out.status.success(), "{out:?}");
     assert!(!copy.exists());
 }
@@ -15521,22 +15663,10 @@ fn self_mirror_uninstall_protects_a_previously_owned_program() {
 #[test]
 fn self_mirror_uninstall_can_retire_an_absent_program_without_touching_the_mirror() {
     let f = Fixture::new();
-    let tools = uninstall_manager_path(&f);
+    let (copy, uninstall) = install_mirrored_program(&f);
     let state = f.0.join("state");
-    let copy = f.0.join("bin/shine");
-    let run = |args: &[&str]| {
-        f.command()
-            .env_remove("SUDO_USER")
-            .env("PATH", &tools)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let install = run(&["self", "install", "--dest", copy.to_str().unwrap()]);
-    assert!(install.status.success(), "{install:?}");
     fs::remove_file(&copy).unwrap();
-    std::os::unix::fs::symlink(copy.parent().unwrap(), state.join("overlay")).unwrap();
-    let out = run(&["self", "uninstall", "--yes"]);
+    let out = uninstall("--yes");
     assert!(out.status.success(), "{out:?}");
     assert!(!state.join("self-installed.json").exists());
     assert!(state.join("overlay").is_symlink());
@@ -15545,9 +15675,7 @@ fn self_mirror_uninstall_can_retire_an_absent_program_without_touching_the_mirro
 
 #[test]
 fn self_install_failure_notices_encode_paths_and_preserve_refusal_and_cleanup() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let config = "schema_version=3\n";
     fs::write(state.join("config.toml"), config).unwrap();
     let root = fixture.0.join(if cfg!(unix) {
@@ -15621,9 +15749,7 @@ fn self_install_failure_notices_encode_paths_and_preserve_refusal_and_cleanup() 
 
 #[test]
 fn preset_failures_escape_operands_and_preserve_source_configuration() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let config = "schema_version=3\n";
     fs::write(state.join("config.toml"), config).unwrap();
     let missing = fixture.0.join(if cfg!(unix) {
@@ -15658,8 +15784,7 @@ fn preset_failures_escape_operands_and_preserve_source_configuration() {
             assert!(!missing.exists());
         }
     }
-    let output = fixture.run_no_color(&["preset", "copy", "app/missing\nFORGED\r\t\u{1b}"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let output = fixture.run_expect_code(&["preset", "copy", "app/missing\nFORGED\r\t\u{1b}"], 1);
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "Error: built-in preset not found: app/missing\\nFORGED\\r\\t\\u{1b}\n"
@@ -15679,20 +15804,14 @@ fn preset_extraction_checks_destination_types_before_writing() {
     let gitconfig = category.join("gitconfig");
     fs::write(&gitconfig, b"local changes").unwrap();
     let copy = fixture.run_expect_code(&["preset", "copy", "app/git", "--force"], 1);
-    assert!(
-        String::from_utf8_lossy(&copy.stderr).contains("shine.toml"),
-        "{copy:?}"
-    );
+    assert_stderr_contains(&copy, "shine.toml");
     assert_eq!(fs::read(&gitconfig).unwrap(), b"local changes");
 
     let out = fixture.0.join("export");
     fs::create_dir(&out).unwrap();
     fs::write(out.join("sys"), b"existing file").unwrap();
     let export = fixture.run_expect_code(&["preset", "export", "export"], 1);
-    assert!(
-        String::from_utf8_lossy(&export.stderr).contains("sys"),
-        "{export:?}"
-    );
+    assert_stderr_contains(&export, "sys");
     assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
     assert_eq!(fs::read(out.join("sys")).unwrap(), b"existing file");
 }
@@ -15749,9 +15868,7 @@ fn preset_export_uses_overlay_executable_intent_for_new_files() {
 
 #[test]
 fn preset_copy_encodes_destination_preserving_existing_files_and_config() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     let work = fixture.0.join(if cfg!(unix) {
         "copy\nFORGED=copy\r\t\u{1b}\\literal中文"
@@ -15816,12 +15933,7 @@ fn preset_activation_hints_use_templates_and_separate_escaped_paths() {
     // Apostrophes and shell metacharacters remain legal on Windows too.
     let destination = fixture.0.join("custom presets 'quoted' $NAME");
     fs::create_dir_all(&destination).unwrap();
-    let output = fixture
-        .command()
-        .current_dir(&destination)
-        .args(["preset", "copy", "shell/proxy"])
-        .output()
-        .unwrap();
+    let output = fixture.run_in(&destination, &["preset", "copy", "shell/proxy"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -15863,7 +15975,7 @@ fn preset_activation_hints_use_templates_and_separate_escaped_paths() {
 fn task_run_help_describes_saved_and_caller_working_directories() {
     let fixture = Fixture::new();
     for args in [vec!["task", "--help"], vec!["task", "run", "--help"]] {
-        let output = fixture.command().args(&args).output().unwrap();
+        let output = fixture.run(&args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
@@ -15879,9 +15991,7 @@ fn task_run_help_describes_saved_and_caller_working_directories() {
 
 #[tokio::test]
 async fn sys_status_reports_per_item_records_without_mutating_them() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let os = cli::sys::detect_os_id().await.unwrap();
     let mut manifest = shine_core::runtime::SysRunManifest::default();
     for (index, (label, managed, status)) in [
@@ -15926,8 +16036,7 @@ async fn sys_status_reports_per_item_records_without_mutating_them() {
         let bytes = toml::to_string(&manifest).unwrap();
         let path = state.join("sys-manifest.toml");
         fs::write(&path, &bytes).unwrap();
-        let output = fixture.run_no_color(&["sys", "list"]);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let output = fixture.run_expect_code(&["sys", "list"], 0);
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(!stdout.contains("Foreign item"), "{stdout}");
@@ -16097,15 +16206,10 @@ fn blocked_plan_and_development_notice_encode_targets_without_executing() {
     .unwrap();
     for trusted in [false, true] {
         if trusted {
-            let grant = fixture
-                .command()
-                .args(["trust", "grant", &target, "--development", "--yes"])
-                .output()
-                .unwrap();
+            let grant = fixture.run(&["trust", "grant", &target, "--development", "--yes"]);
             assert!(grant.status.success(), "{grant:?}");
         }
-        let output = fixture.run_no_color(&["app", "install", category, "--yes"]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let output = fixture.run_expect_code(&["app", "install", category, "--yes"], 1);
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("security Plan is blocked; no changes were made"));
@@ -16432,11 +16536,7 @@ fn broker_policy_diffs_encode_controls_and_preserve_update_approval() {
                 "{output:?}"
             );
             if operation == "update" {
-                assert!(
-                    String::from_utf8_lossy(&output.stderr)
-                        .contains("reading policy update confirmation"),
-                    "{output:?}"
-                );
+                assert_stderr_contains(&output, "reading policy update confirmation");
             }
             assert!(text.contains("project\\u{85}\\u{9b}31m"), "{text:?}");
             assert!(!text.contains(['\u{85}', '\u{9b}', '\t']), "{text:?}");
@@ -16519,11 +16619,7 @@ fn broker_duplicate_policy_hint_preserves_policy_and_update_approval() {
     }
     assert!(!error.contains("policy update review"), "{error}");
     assert_eq!(fs::read(&policy).unwrap(), original);
-    let help = fixture
-        .command()
-        .args(["env", "broker", "policy", "update", "--help"])
-        .output()
-        .unwrap();
+    let help = fixture.run(&["env", "broker", "policy", "update", "--help"]);
     assert_eq!(help.status.code(), Some(0), "{help:?}");
     assert!(help.stderr.is_empty(), "{help:?}");
     let help = String::from_utf8_lossy(&help.stdout);
@@ -16542,14 +16638,8 @@ fn broker_duplicate_policy_hint_preserves_policy_and_update_approval() {
     // Supplying the corrected arguments does not approve a changed policy.
     let update = run("update", "changed");
     assert_eq!(update.status.code(), Some(1), "{update:?}");
-    assert!(
-        String::from_utf8_lossy(&update.stdout).contains("changed"),
-        "{update:?}"
-    );
-    assert!(
-        String::from_utf8_lossy(&update.stderr).contains("reading policy update confirmation"),
-        "{update:?}"
-    );
+    assert_stdout_contains(&update, "changed");
+    assert_stderr_contains(&update, "reading policy update confirmation");
     assert_eq!(fs::read(&policy).unwrap(), original);
 }
 
@@ -16710,10 +16800,7 @@ fn identity_generation_passes_native_path_to_failing_backend() {
         let result = command.output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("failed"),
-            "{result:?}"
-        );
+        assert_stderr_contains(&result, "failed");
         let staged = PathBuf::from(std::ffi::OsString::from_vec(fs::read(log).unwrap()));
         assert_eq!(
             staged.parent().unwrap().parent().unwrap(),
@@ -16728,9 +16815,7 @@ fn identity_generation_passes_native_path_to_failing_backend() {
 #[test]
 #[ignore = "requires real age-keygen to derive native recipients"]
 fn identity_list_derives_every_native_recipient_independently_of_comments() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let identity = fixture.0.join("native.txt");
     let keygen = |args: &[&str]| {
         let output = fixture
@@ -16851,9 +16936,7 @@ fn identity_list_reads_phone_and_secure_enclave_metadata_without_external_tools(
 
 #[test]
 fn identity_list_encodes_display_fields_preserving_source_and_config() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let name = if cfg!(unix) {
         "identity\nFORGED=path\r\t\u{1b}\\literal中文.txt"
     } else {
@@ -16867,8 +16950,7 @@ fn identity_list_encodes_display_fields_preserving_source_and_config() {
         toml::Value::String(identity.to_str().unwrap().into())
     );
     fs::write(state.join("config.toml"), &config).unwrap();
-    let output = fixture.run_no_color(&["env", "secret", "identity", "list"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = fixture.run_expect_code(&["env", "secret", "identity", "list"], 0);
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -16892,13 +16974,10 @@ fn identity_list_encodes_display_fields_preserving_source_and_config() {
 
 #[test]
 fn proxy_list_encodes_stored_fields_without_revalidating_or_mutating_rules() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let original = "schema_version = 3\n[[env_proxy]]\ncommand = \"probe\\nFORGED=command\\r\\t\\u001b\\\\literal中文\"\nwith = [\"TOKEN\\nFORGED=with\\u001b\", \"ALIAS=OTHER\"]\nenabled = false\n[[env_proxy]]\ncommand = \"normal\"\nwith = [\"TOKEN\"]\nenabled = true\n";
     fs::write(state.join("config.toml"), original).unwrap();
-    let output = fixture.run_no_color(&["env", "proxy", "list"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let output = fixture.run_expect_code(&["env", "proxy", "list"], 0);
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -17164,7 +17243,7 @@ printf 'called\n' >> "$SHINE_TEST_KEYGEN_LOG"
 fn sys_list_help_describes_live_current_os_checks() {
     let fixture = Fixture::new();
     for args in [vec!["sys", "--help"], vec!["sys", "list", "--help"]] {
-        let output = fixture.command().args(&args).output().unwrap();
+        let output = fixture.run(&args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
@@ -17369,19 +17448,13 @@ fn app_uninstall_review_uses_the_installed_strategy_after_a_preset_edit() {
         fs::write(&dest, edited).unwrap();
         let protected = run(&["app", "uninstall", "demo", "--yes"]);
         assert!(!protected.status.success(), "{protected:?}");
-        assert!(
-            String::from_utf8_lossy(&protected.stdout).contains("app_user_modified"),
-            "{protected:?}"
-        );
+        assert_stdout_contains(&protected, "app_user_modified");
         assert_eq!(fs::read_to_string(&dest).unwrap(), edited);
         assert_eq!(fs::read(&guard).unwrap(), receipts);
         fs::write(&dest, &before).unwrap();
         let preview = run(&["app", "uninstall", "demo", "--dry-run"]);
         assert!(preview.status.success(), "{preview:?}");
-        assert!(
-            String::from_utf8_lossy(&preview.stdout).contains("would remove empty App manifest"),
-            "{preview:?}"
-        );
+        assert_stdout_contains(&preview, "would remove empty App manifest");
         assert_eq!(fs::read(&guard).unwrap(), receipts);
         assert_eq!(fs::read(&dest).unwrap(), before);
         let removed = run(&["app", "uninstall", "demo", "--yes"]);
@@ -17426,10 +17499,7 @@ fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
     };
     let preview = run(&["--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
-    assert!(
-        String::from_utf8_lossy(&preview.stdout).contains("would remove empty App manifest"),
-        "{preview:?}"
-    );
+    assert_stdout_contains(&preview, "would remove empty App manifest");
     let declined = run(&[]);
     assert!(!declined.status.success(), "{declined:?}");
     assert_eq!(fs::read_to_string(&guard).unwrap(), empty);
@@ -17443,10 +17513,7 @@ fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
     fs::remove_file(journal).unwrap();
     let done = run(&["--yes"]);
     assert!(done.status.success(), "{done:?}");
-    assert!(
-        String::from_utf8_lossy(&done.stdout).contains("empty App manifest removed"),
-        "{done:?}"
-    );
+    assert_stdout_contains(&done, "empty App manifest removed");
     assert!(!guard.exists());
     assert_eq!(fs::read(&selected_cache).unwrap(), b"keep");
     assert_eq!(fs::read(&sibling).unwrap(), b"keep");
@@ -17458,9 +17525,7 @@ fn app_uninstall_category_retry_reviews_only_the_empty_manifest() {
 #[test]
 fn failed_json_removal_does_not_announce_or_delete_empty_app_manifest() {
     use shine_core::install::{AppEntry, AppInstallStrategy, AppManifest};
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     let destination = fixture.0.join("invalid.json");
     fs::write(&destination, "user edit").unwrap();
     let manifest = AppManifest {
@@ -17481,11 +17546,7 @@ fn failed_json_removal_does_not_announce_or_delete_empty_app_manifest() {
     let guard = state.join("app-manifest.toml");
     fs::write(&guard, toml::to_string_pretty(&manifest).unwrap()).unwrap();
     for flag in ["--dry-run", "--yes"] {
-        let output = fixture
-            .command()
-            .args(["app", "uninstall", "retired", "--force", flag])
-            .output()
-            .unwrap();
+        let output = fixture.run(&["app", "uninstall", "retired", "--force", flag]);
         assert!(!output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains("empty App manifest"), "{stdout}");
@@ -17775,7 +17836,7 @@ fn shell_uninstall_help_describes_inventory_and_cleanup_scope() {
         vec!["shell", "--help"],
         vec!["shell", "uninstall", "--help"],
     ] {
-        let output = fixture.command().args(&args).output().unwrap();
+        let output = fixture.run(&args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
@@ -17833,7 +17894,7 @@ fn invalid_trust_store_notices_encode_paths_without_repairing_state() {
                 fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
             }
         }
-        let out = f.command().args(["trust", "list"]).output().unwrap();
+        let out = f.run(&["trust", "list"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(out.stdout.is_empty());
         let text = String::from_utf8(out.stderr).unwrap();
@@ -17863,16 +17924,9 @@ fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
     let journal = state.join("app-operation-journal.toml");
     fs::write(&journal, "incomplete action").unwrap();
     for flag in ["--dry-run", "--yes"] {
-        let result = fixture
-            .command()
-            .args(["self", "uninstall", flag])
-            .output()
-            .unwrap();
+        let result = fixture.run(&["self", "uninstall", flag]);
         assert!(!result.status.success(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("shine app recover"),
-            "{result:?}"
-        );
+        assert_stderr_contains(&result, "shine app recover");
         assert_eq!(fs::read(&journal).unwrap(), b"incomplete action");
         assert!(!state.join("config.toml").exists());
     }
@@ -17900,10 +17954,7 @@ fn self_uninstall_preserves_a_shell_loader_owned_by_another_configuration() {
             .output()
             .unwrap();
         assert_eq!(result.status.success(), flag == "--dry-run", "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("Retain shared startup"),
-            "{result:?}"
-        );
+        assert_stdout_contains(&result, "Retain shared startup");
         assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
         assert!(!state.join("shell-operation-journal.toml").exists());
     }
@@ -17994,11 +18045,7 @@ fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
     fs::write(&journal, "interrupted").unwrap();
     drop(blocker);
     let result = child.wait_with_output().unwrap();
-    assert!(
-        !result.status.success()
-            && String::from_utf8_lossy(&result.stderr).contains("shine preset pull"),
-        "{result:?}"
-    );
+    assert_failed_with(&result, "shine preset pull");
     assert_eq!(fs::read(&user).unwrap(), original);
     assert_eq!(fs::read(&receipt).unwrap(), recorded);
     assert_eq!(fs::read(&marker).unwrap(), [9; 32]);
@@ -18394,10 +18441,7 @@ mod self_uninstall_profiles {
             drop(blocker);
             let out = child.wait_with_output().unwrap();
             assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("retry"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "retry");
             assert_eq!(runtime_swap::files(state), before);
         }
     }
@@ -18457,10 +18501,7 @@ mod self_uninstall_profiles {
                 Change::RecordedCopy => "configuration changed",
                 Change::PathCopy => "shared Shell installation changed during review",
             };
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(expected),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, expected);
             assert!(
                 script.is_file(),
                 "script removed during stale uninstall: {out:?}"
@@ -18524,21 +18565,14 @@ fn f16_windows_self_uninstall_checks_config_links_before_cleanup_and_preserves_s
     let preview = uninstall("--dry-run", false, 0);
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Cleanup blocked"));
     let failed = uninstall("--yes", false, 1);
-    assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("hard link"),
-        "{failed:?}"
-    );
+    assert_stderr_contains(&failed, "hard link");
     assert_eq!(fs::read_to_string(&alias).unwrap(), original);
     assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
     assert!(copy.exists() && state.join("self-installed.json").exists());
 
     fs::remove_file(alias).unwrap();
     let unavailable = uninstall("--yes", true, 1);
-    assert!(
-        String::from_utf8_lossy(&unavailable.stderr)
-            .contains("could not verify the legacy HTTP service"),
-        "{unavailable:?}"
-    );
+    assert_stderr_contains(&unavailable, "could not verify the legacy HTTP service");
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
     assert_eq!(fs::read(&marker).unwrap(), [7; 32]);
     assert!(copy.exists() && state.join("self-installed.json").exists());
@@ -18673,15 +18707,9 @@ fn self_uninstall_preserves_linked_startup_file_and_cleans_owned_state() {
             assert!(result.status.success(), "{result:?}");
         } else {
             // The invoking test binary has no self-install receipt.
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("managed cleanup complete"),
-                "{result:?}"
-            );
+            assert_stderr_contains(&result, "managed cleanup complete");
         }
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("Retain shared startup"),
-            "{result:?}"
-        );
+        assert_stdout_contains(&result, "Retain shared startup");
         assert_eq!(fs::read_link(&link).unwrap(), personal);
         assert_eq!(fs::read(&personal).unwrap(), b"# personal\n");
         assert_eq!(key.exists(), flag == "--dry-run");
@@ -18889,9 +18917,7 @@ fn self_uninstall_reviews_owned_copy_and_stops_before_final_cleanup_on_conflict(
 #[cfg(unix)]
 #[test]
 fn top_level_error_colors_follow_stderr_and_preserve_diagnostics() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
     let blocked = fixture.0.join("parent-file");
     fs::write(&blocked, "retain").unwrap();
@@ -19086,9 +19112,7 @@ fn sys_profile_trust_list_resolves_the_explicit_os_in_the_target() {
 #[cfg(unix)]
 #[test]
 fn completions_install_preserves_dotfile_symlinks_before_writing() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     let tracked = fixture.0.join("tracked.zshrc");
     let startup = fixture.0.join("home/.zshrc");
@@ -19110,9 +19134,7 @@ fn completions_install_preserves_dotfile_symlinks_before_writing() {
 #[cfg(unix)]
 #[test]
 fn shell_uninstall_preview_lists_both_completion_files_without_mutation() {
-    let fixture = Fixture::new();
-    let state = fixture.0.join("state");
-    fs::create_dir(&state).unwrap();
+    let (fixture, state) = Fixture::with_empty_state();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
     let run = |args: &[&str]| {
         fixture
@@ -19349,8 +19371,7 @@ fn f13_init_only_creates_the_project_env_table_and_keeps_an_existing_sidecar() {
 
 #[test]
 fn f13_project_install_and_upgrade_use_user_app_root_and_shell_mode() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     let project = f.0.join("shine.config.toml");
     let legacy = "presets_dir='missing'\nexternal_shell_mode='live'\napp_default_dest_root='wrong'\nself_install_dest='wrong/shine'\n";
@@ -19392,8 +19413,7 @@ fn f13_project_install_and_upgrade_use_user_app_root_and_shell_mode() {
 
 #[test]
 fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let file = f.0.join("state/config.toml");
     let project = f.0.join("shine.config.toml");
     for (user, old) in [
@@ -19435,8 +19455,7 @@ fn f14_unattended_identity_review_precedes_decryption_and_broker_start() {
 #[test]
 fn f08_age_reads_the_same_runtime_identities_from_two_projects() {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     let tools = f.0.join("tmp");
     let log = f.0.join("calls");
@@ -19525,8 +19544,7 @@ printf decrypted
 fn f08_review_rechecks_appearance_and_removal_of_the_runtime_default() {
     use std::os::unix::fs::PermissionsExt;
     for existed in [false, true] {
-        let f = Fixture::new();
-        f.cache_stable_version("state");
+        let f = Fixture::with_cached_version();
         let state = f.0.join("state");
         fs::create_dir(state.join("age")).unwrap();
         let default = state.join("age/identity.txt");
@@ -19792,9 +19810,7 @@ printf synthetic"#,
 #[test]
 fn f14_identity_list_shows_only_user_paths_and_rejects_piped_approval() {
     use std::io::Write;
-    let f = Fixture::new();
-    let state = f.0.join("state");
-    fs::create_dir_all(&state).unwrap();
+    let (f, state) = Fixture::with_empty_state();
     let name = "identity\nFORGED=path";
     fs::write(
         state.join(name),
@@ -19853,8 +19869,7 @@ fn f14_identity_list_shows_only_user_paths_and_rejects_piped_approval() {
 #[test]
 fn stage3_execution_rechecks_initially_absent_project_after_identity_review() {
     for listing in [true, false] {
-        let f = Fixture::new();
-        f.cache_stable_version("state");
+        let f = Fixture::with_cached_version();
         fs::write(
             f.0.join("state/config.toml"),
             "schema_version=3\nage_identity='id'\n[env]\nK='age:YQ=='\n",
@@ -19898,8 +19913,7 @@ fn stage3_execution_rechecks_initially_absent_project_after_identity_review() {
 fn stage3_workspace_cache_cannot_skip_or_retry_cancelled_identity_review() {
     use std::os::unix::fs::PermissionsExt;
     for age_source in [true, false] {
-        let f = Fixture::new();
-        f.cache_stable_version("state");
+        let f = Fixture::with_cached_version();
         let tools = f.0.join("tmp");
         let log = f.0.join("calls");
         for name in ["age", "gpg", "target"] {
@@ -19985,8 +19999,7 @@ printf "version=1\n[values]\nTOKEN='synthetic'\n"
 #[test]
 fn stage37_shared_helper_cannot_use_yes_as_code_consent() {
     for action in ["install", "upgrade"] {
-        let f = Fixture::new();
-        f.cache_stable_version("state");
+        let f = Fixture::with_cached_version();
         let state = f.0.join("state");
         let category = state.join("presets/shell/tools");
         fs::create_dir_all(&category).unwrap();
@@ -20008,20 +20021,14 @@ fn stage37_shared_helper_cannot_use_yes_as_code_consent() {
         let args = [action, "shell/tools/tool", "--yes"];
         let blocked = f.run_no_color(&args);
         assert!(!blocked.status.success(), "{action}: {blocked:?}");
-        assert!(
-            String::from_utf8_lossy(&blocked.stderr).contains("shell/tools/tool"),
-            "{blocked:?}"
-        );
+        assert_stderr_contains(&blocked, "shell/tools/tool");
         assert_eq!(fs::read(&receipt).unwrap(), before);
         assert_eq!(fs::read(&installed).unwrap(), b"old");
         f.run_expect_code(&grant, 0);
         f.run_expect_code(&args, 0);
         assert_eq!(fs::read(&installed).unwrap(), b"changed");
         let noop = f.run_expect_code(&["upgrade", "shell/tools/tool", "--yes"], 0);
-        assert!(
-            String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."),
-            "{noop:?}"
-        );
+        assert_stdout_contains(&noop, "Nothing to upgrade.");
     }
 }
 
@@ -20035,8 +20042,7 @@ fn grant_shell_pair(f: &Fixture) {
 }
 
 fn shell_pair_fixture() -> Fixture {
-    let f = Fixture::new();
-    f.cache_stable_version("state");
+    let f = Fixture::with_cached_version();
     let state = f.0.join("state");
     let category = state.join("presets/shell/tools");
     fs::create_dir_all(&category).unwrap();
@@ -20098,10 +20104,7 @@ fn stage37_cli_retries_partial_snapshot_receipts_before_declaring_convergence() 
     );
     assert_eq!(read(), complete);
     let noop = f.run_expect_code(&args, 0);
-    assert!(
-        String::from_utf8_lossy(&noop.stdout).contains("Nothing to upgrade."),
-        "{noop:?}"
-    );
+    assert_stdout_contains(&noop, "Nothing to upgrade.");
 }
 
 #[test]
@@ -20125,11 +20128,7 @@ fn stage38_cli_snapshot_sibling_without_receipt_requires_review_and_keeps_its_fi
     f.run_expect_code(&["trust", "grant", "shell/tools/a", "--yes"], 0);
     for action in ["install", "upgrade"] {
         let blocked = f.run_no_color(&[action, "shell/tools/a", "--yes"]);
-        assert!(
-            !blocked.status.success()
-                && String::from_utf8_lossy(&blocked.stderr).contains("shell/tools/b"),
-            "{blocked:?}"
-        );
+        assert_failed_with(&blocked, "shell/tools/b");
         assert_eq!(read(), mixed);
         assert!(!installed.join("helper.data").exists());
     }
@@ -20165,10 +20164,7 @@ mod stage38_parent_components {
             .unwrap();
         assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
         if !success {
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("shell/tools/b"),
-                "{result:?}"
-            );
+            assert_stderr_contains(&result, "shell/tools/b");
         }
     }
 
@@ -20462,12 +20458,10 @@ mod stage42 {
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(25);
             loop {
-                if domain != "sys" || fs::read(&self.app).unwrap_or_default() == b"app two" {
-                    match probe.try_lock() {
-                        Err(fs::TryLockError::WouldBlock) => break,
-                        Ok(()) => probe.unlock().unwrap(),
-                        Err(err) => panic!("{err}"),
-                    }
+                match probe.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Ok(()) => probe.unlock().unwrap(),
+                    Err(err) => panic!("{err}"),
                 }
                 assert!(
                     child.try_wait().unwrap().is_none() && Instant::now() < deadline,
@@ -20536,10 +20530,7 @@ mod stage42 {
             assert!(a.join("app-manifest.toml").is_file());
             assert_eq!(files(&b), before);
         } else {
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("retry"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "retry");
             assert_eq!(files(&home), targets);
             assert_eq!(files(&a), before);
             assert_eq!(files(&p.state), before);
@@ -20547,7 +20538,16 @@ mod stage42 {
             // The duplicate intentionally omits the release cache. Keep the retry local.
             p.f.cache_stable_version("state");
             p.run("beta", args);
-            assert!(p.state.join(format!("{domain}-manifest.toml")).exists());
+            let manifest = PathBuf::from(format!("{domain}-manifest.toml"));
+            let saved = fs::read(p.state.join(&manifest)).unwrap();
+            assert_ne!(before.get(&manifest), Some(&saved));
+            match domain {
+                "app" if args[0] == "upgrade" => assert_eq!(fs::read(&p.app).unwrap(), b"new one"),
+                "app" => assert_eq!(fs::read(&p.app).unwrap(), b"app one"),
+                "shell" => assert_eq!(fs::read(&p.rendered).unwrap(), b"# shell one\n"),
+                "sys" => assert!(!p.sys.try_exists().unwrap()),
+                _ => panic!("missing retry check for {args:?}"),
+            }
         }
     }
 
@@ -20595,10 +20595,7 @@ mod stage42 {
                 fs::rename(&other, &lock).unwrap();
             });
             assert!(!out.status.success(), "{domain}: {out:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("retry"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "retry");
             assert_eq!(runtime_swap::files(&p.state), before);
             drop(held);
             p.run("beta", &args);
@@ -20623,10 +20620,7 @@ mod stage42 {
             fs::read(p.state.join("shell-manifest.toml")).unwrap(),
             before
         );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("revalidate the App upgrade"),
-            "{out:?}"
-        );
+        assert_stderr_contains(&out, "revalidate the App upgrade");
         assert_eq!(fs::read(&p.app).unwrap(), b"user edit");
         assert_eq!(fs::read(&p.sys).unwrap(), b"same bytes");
     }
@@ -20668,15 +20662,16 @@ mod stage42 {
                 p.run("alpha", &["app", "info", "demo"]),
                 p.run("beta", &["app", "info", "demo"])
             );
-            for target in ["app/demo/data", "sys/plain", "shell/tools/tool"] {
-                if target == "sys/plain" {
-                    p.run("beta", &["sys", "list"]);
-                    continue;
-                } else {
-                    p.run("beta", &["update", target]);
-                }
+            for target in ["app/demo/data", "shell/tools/tool"] {
+                p.run("beta", &["update", target]);
                 p.run("beta", &["upgrade", target, "--yes"]);
             }
+            let sys = p.run("beta", &["sys", "list"]);
+            assert!(
+                sys.contains("Legacy managed-file")
+                    && sys.contains("shine sys disable --dry-run -- plain"),
+                "{sys}"
+            );
             assert_eq!(before, snapshot(), "{mode}");
             fs::write(p.f.0.join("beta/shine.env.toml"), "invalid=[").unwrap();
             assert_eq!(first, p.run("beta", &args));
@@ -20707,13 +20702,10 @@ mod stage42 {
                 assert!(p.run(project, &args).contains("Nothing to upgrade."));
                 assert_eq!(converged, snapshot());
             }
-            for target in ["app/demo", "shell/tools", "sys/plain"] {
-                if target == "sys/plain" {
-                    p.run("beta", &["sys", "disable", "plain", "--yes"]);
-                } else {
-                    p.run("beta", &["uninstall", target, "--yes"]);
-                }
+            for target in ["app/demo", "shell/tools"] {
+                p.run("beta", &["uninstall", target, "--yes"]);
             }
+            p.run("beta", &["sys", "disable", "plain", "--yes"]);
             for path in [&p.app, &p.rendered, &p.sys] {
                 assert!(!path.exists(), "{path:?}");
             }
@@ -21004,10 +20996,7 @@ mod stage42 {
                     "{missing}: {out:?}"
                 );
             }
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("--replace-managed"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "--replace-managed");
             p.run(
                 "beta",
                 &["install", "shell/tools", "--replace-managed", "--yes"],
@@ -21484,11 +21473,7 @@ fn sys_disable_preview_and_execution_preserve_modified_files_with_or_without_bac
         for flag in ["--dry-run", "--yes"] {
             let before = upgrade_tree_state(&f.0);
             let out = f.run_expect_code(&["sys", "disable", id, flag], 1);
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = combined_output(&out);
             assert!(
                 text.contains("was modified; keeping user content")
                     && !text.contains("would remove")
@@ -21544,11 +21529,7 @@ fn sys_missing_file_with_backup_never_promises_restore_or_drops_evidence() {
         let op = "disable";
         for flag in ["--dry-run", "--yes"] {
             let out = f.run_expect_code(&["sys", op, "one", flag], 1);
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = combined_output(&out);
             assert!(text.contains("backup is recorded"), "{text}");
             assert!(!original.exists());
             assert_eq!(fs::read(&backup).unwrap(), b"personal");
@@ -21560,11 +21541,7 @@ fn sys_missing_file_with_backup_never_promises_restore_or_drops_evidence() {
     fs::rename(&backup, &saved).unwrap();
     for flag in ["--dry-run", "--yes"] {
         let out = f.run_expect_code(&["sys", "disable", "one", flag], 1);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let text = combined_output(&out);
         assert!(
             text.contains("Cannot restore the recorded backup") && !text.contains("would remove"),
             "{text}"
@@ -21727,10 +21704,7 @@ fn sys_missing_config_and_unknown_recovery_evidence_cannot_be_initialized_as_cur
         &["state", "migrate"],
     ] {
         let output = f.run_expect_code(args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("shine sys recover"),
-            "{output:?}"
-        );
+        assert_stderr_contains(&output, "shine sys recover");
         assert!(!root.join("config.toml").exists());
     }
     f.run_expect_code(&["env", "set", "--global", "KEY", "value"], 0);
@@ -21742,39 +21716,520 @@ fn sys_missing_config_and_unknown_recovery_evidence_cannot_be_initialized_as_cur
     assert_eq!(fs::read_to_string(path).unwrap(), "schema_version=999\n");
 }
 
+fn stage_app_upgrade(f: &Fixture, name: &str) -> PathBuf {
+    let meta = write_app_fixture(f, name, name, &["content"]);
+    f.run_expect_code(&["install", &format!("app/{name}"), "--yes"], 0);
+    fs::write(meta.with_file_name("content"), "updated").unwrap();
+    f.0.join("home").join(name).join("content")
+}
+
+fn stage_protected_app_upgrade(f: &Fixture) -> PathBuf {
+    f.cache_stable_version("state");
+    let dest = stage_app_upgrade(f, "protected");
+    let meta = f.0.join("state/presets/app/protected/shine.toml");
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(meta, format!("{base}{ADMIN_FILE}")).unwrap();
+    dest
+}
+
+#[cfg(unix)]
+#[test]
+fn skip_admin_offers_personal_keys_only_from_selected_categories() {
+    let f = Fixture::with_cached_version();
+    let path = |name: &str| f.0.join("home").join(name).join("data");
+    for name in ["demo", "protected"] {
+        configure_json_category(&f, name, &["a"]);
+        f.run_expect_code(&["install", &format!("app/{name}"), "--yes"], 0);
+        configure_json_category(&f, name, &["a", "b"]);
+        fs::write(path(name), br#"{"a":1,"b":9}"#).unwrap();
+    }
+    f.run_expect_code(&["upgrade", "--yes"], 0);
+    let meta = f.0.join("state/presets/app/protected/shine.toml");
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(meta.with_file_name("other"), "admin").unwrap();
+    fs::write(
+        meta,
+        format!("{base}[[files]]\nsource='other'\n{ADMIN_FILE}"),
+    )
+    .unwrap();
+    let before = app_receipts(&f);
+    let args = ["upgrade", "--skip-admin", "--review-keys"];
+    let demo = f.0.join("state/presets/app/demo/shine.toml");
+    let plain = fs::read_to_string(&demo).unwrap();
+    for (adopt, admin) in [(false, false), (true, true), (true, false)] {
+        // Only adopting the saved personal key would require a privileged write.
+        if admin {
+            fs::write(&demo, format!("{plain}{ADMIN_FILE}")).unwrap();
+        }
+        let mut chosen = false;
+        let (status, text, approved) = run_json_review(&f, &args, !admin, |text| {
+            if !chosen && text.contains("Cancel this upgrade") {
+                assert!(
+                    text.contains("How should Shine handle b in app/demo / data?"),
+                    "{text}"
+                );
+                chosen = true;
+                return Some(if adopt { b"j\r" } else { b"jj\r" });
+            }
+            None
+        });
+        assert!(chosen && text.contains("Skip app/protected"), "{text}");
+        let applied = adopt && !admin;
+        assert_eq!((status.success(), approved), (applied, applied), "{text}");
+        if admin {
+            assert!(!text.contains("Apply this upgrade?"), "{text}");
+            for hint in ["Keep personal keys", "without --skip-admin"] {
+                assert!(text.contains(hint), "{text}");
+            }
+            fs::write(&demo, &plain).unwrap();
+        }
+        let after = app_receipts(&f);
+        assert_app_receipt_kept(&before, &after, "app/protected/data");
+        assert!(!f.0.join("home/protected/other").exists());
+        if !applied {
+            assert_eq!(after, before);
+        }
+        let read = |name| {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path(name)).unwrap()).unwrap()
+        };
+        assert_eq!(read("protected")["b"], 9);
+        assert_eq!(read("demo")["b"], if applied { 2 } else { 9 });
+    }
+}
+
+#[test]
+fn skip_admin_reports_cache_maintenance_even_without_user_file_updates() {
+    let f = Fixture::new();
+    let protected = stage_protected_app_upgrade(&f);
+    write_app_fixture(&f, "notes", "notes", &["data"]);
+    f.run_expect_code(&["install", "app/notes", "--yes"], 0);
+    // The same installed files are current, but the default runtime has no cached copies.
+    let state = f.0.join("home/.shine");
+    fs::rename(f.0.join("state"), &state).unwrap();
+    fs::rename(state.join("presets"), state.join("overlay")).unwrap();
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=3\npresets_overlay_dir='overlay'\n",
+    )
+    .unwrap();
+    let manifest = state.join("app-manifest.toml");
+    let before = fs::read(&manifest).unwrap();
+    let out = f
+        .implicit_home()
+        .env("NO_COLOR", "1")
+        .args(["upgrade", "--skip-admin", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("preset cache updated") && text.contains("1 skipped"),
+        "{text}"
+    );
+    assert!(!text.contains("No changes applied") && !text.contains("Nothing to upgrade."));
+    assert_eq!(
+        fs::read(state.join("presets/app/notes/data")).unwrap(),
+        b"managed"
+    );
+    assert!(!state.join("presets/app/protected").exists());
+    assert_eq!(fs::read(f.0.join("home/notes/data")).unwrap(), b"managed");
+    assert_eq!(fs::read(protected).unwrap(), b"managed");
+    assert_eq!(fs::read(manifest).unwrap(), before);
+}
+
+#[cfg(unix)]
+fn assert_admin_refusal(f: &Fixture, args: &[&str]) -> Output {
+    // Non-interactive, with no sudo on PATH even if the host has a cached session.
+    let out = f
+        .command()
+        .env("PATH", f.0.join("empty-path"))
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("administrator permission was not granted"),
+        "{out:?}"
+    );
+    assert_occurrences(&err, "--skip-admin", 1);
+    assert!(
+        err.contains("same command") && !err.contains("shine upgrade --skip-admin"),
+        "{err}"
+    );
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_admin_refusal_preserves_target_and_reports_one_retry_hint() {
+    if !shine_core::runtime::RealHost::needs_unix_elevation() {
+        return;
+    }
+    let f = Fixture::new();
+    let protected = stage_protected_app_upgrade(&f);
+    assert_admin_refusal(&f, &["upgrade", "app/protected", "--yes"]);
+    assert_eq!(fs::read(protected).unwrap(), b"managed");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sys_admin_refusal_reports_one_retry_hint_through_both_routes() {
+    if !shine_core::runtime::RealHost::needs_unix_elevation() {
+        return;
+    }
+    // Avoid colliding with an existing resolver on the host.
+    let f = sys_output_for_domain(&format!("{}.invalid", uuid::Uuid::new_v4()));
+    write_sys_query_records(&f, &[("macos", "plain", true)]);
+    let receipt = f.0.join("state/sys-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    for args in [
+        ["sys", "refresh", "--yes"],
+        ["upgrade", "sys/plain", "--yes"],
+    ] {
+        assert_admin_refusal(&f, &args);
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+    }
+    let notes = stage_app_upgrade(&f, "notes");
+    let meta = f.0.join("state/presets/app/notes/shine.toml");
+    let base = fs::read_to_string(&meta).unwrap();
+    fs::write(meta, base + "restart_hint=\"Restart Notes\\nnow\"\n").unwrap();
+    let out = assert_admin_refusal(&f, &["upgrade", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("App changes were kept"), "{err}");
+    assert_occurrences(&err, "Restart Notes", 1);
+    assert!(err.contains(r"Restart Notes\nnow"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Restart Notes"));
+    assert_eq!(fs::read(notes).unwrap(), b"updated");
+    assert_eq!(fs::read(receipt).unwrap(), before);
+}
+
+#[test]
+fn upgrade_skipping_all_app_changes_reports_the_skip_without_entering_apply() {
+    let f = Fixture::new();
+    stage_protected_app_upgrade(&f);
+    let state = f.0.join("state");
+    let legacy = state.join("presets/app/legacy");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("config"), "# shine-dest: ~/old/config\n").unwrap();
+    remove_lifecycle_locks(&state);
+    let before = upgrade_tree_state(&f.0);
+    let check = |text: &str, aggregate: bool| {
+        assert_occurrences(text, "legacy_metadata", usize::from(aggregate));
+        assert_occurrences(text, "Skip app/protected (administrator required)", 1);
+        assert!(
+            text.contains("No changes applied")
+                && text.contains("1 skipped")
+                && !text.contains("Nothing to upgrade."),
+            "{text}"
+        );
+        assert_eq!(upgrade_tree_state(&f.0), before);
+    };
+    for args in [
+        &["upgrade", "--skip-admin"][..],
+        &["upgrade", "app/protected", "--skip-admin", "--yes"],
+        &["upgrade", "--skip-admin", "--pull"],
+        &["upgrade", "app/protected", "--skip-admin", "--pull"],
+    ] {
+        let out = f.run_expect_code(args, 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            text.contains("Nothing to pull."),
+            args.contains(&"--pull"),
+            "{text}"
+        );
+        check(&text, !args.contains(&"app/protected"));
+    }
+    #[cfg(unix)]
+    {
+        let mut cmd = f.command();
+        cmd.args(["upgrade", "--skip-admin", "--review-keys"]);
+        let (status, text, _) = run_terminal_review(cmd, false, |_| None);
+        assert!(
+            status.success() && !text.contains("Apply this upgrade?"),
+            "{text}"
+        );
+        check(&text, true);
+    }
+}
+
+#[track_caller]
+fn assert_manifest_error(f: &Fixture, domain: &str, args: &[&str]) -> String {
+    let before = upgrade_tree_state(&f.0);
+    let out = f.run_expect_code(args, 1);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let expected = format!("failed to parse {domain} manifest (contents omitted)");
+    assert!(
+        err.contains(&expected)
+            && !err.contains("PRIVATE_CANARY")
+            && !text.contains("PRIVATE_CANARY"),
+        "{args:?}: {err} {text}"
+    );
+    assert_eq!(upgrade_tree_state(&f.0), before, "{args:?}");
+    text
+}
+
+#[test]
+fn manifest_parse_errors_omit_source_text_in_queries_and_plans() {
+    for domain in ["app", "sys"] {
+        let f = app_capability_completion_fixture();
+        f.cache_stable_version("state");
+        let state = f.0.join("state");
+        fs::create_dir(state.join("bin")).unwrap();
+        fs::write(state.join("config.toml"), "schema_version=3\n").unwrap();
+        let manifest = state.join(format!("{domain}-manifest.toml"));
+        fs::write(manifest, "entries = ['PRIVATE_CANARY'").unwrap();
+        let check = |args: &[&str]| assert_manifest_error(&f, domain, args);
+        check(&["list"]);
+        check(&["update"]);
+        check(&["upgrade"]);
+        if domain == "app" {
+            check(&["app", "info", "demo"]);
+            check(&["app", "refresh", "demo"]);
+            check(&["update", "app/demo"]);
+            check(&["upgrade", "app/demo"]);
+            check(&["info", "app/demo"]);
+        } else {
+            check(&["sys", "list"]);
+            check(&["sys", "info", "plain"]);
+            check(&["sys", "refresh", "--dry-run"]);
+            check(&["upgrade", "sys/plain"]);
+            check(&["upgrade", "sys/plain", "--skip-admin"]);
+        }
+    }
+}
+
+#[test]
+fn skipped_app_upgrade_does_not_hide_a_failed_shell_review() {
+    let f = Fixture::new();
+    stage_protected_app_upgrade(&f);
+    let state = f.0.join("state");
+    remove_lifecycle_locks(&state);
+    fs::write(
+        state.join("shell-manifest.toml"),
+        "entries = ['PRIVATE_CANARY'",
+    )
+    .unwrap();
+    let text = assert_manifest_error(&f, "shell", &["upgrade", "--skip-admin", "--yes"]);
+    assert!(
+        text.contains("Skip app/protected")
+            && !text.contains("Nothing to upgrade.")
+            && !text.contains("No changes applied"),
+        "{text}"
+    );
+}
+
+#[test]
+fn skip_admin_refuses_to_drop_an_invalid_app_receipt_during_selection() {
+    let f = Fixture::new();
+    let protected = stage_protected_app_upgrade(&f);
+    let manifest = f.0.join("state/app-manifest.toml");
+    let single = fs::read(&manifest).unwrap();
+    stage_app_upgrade(&f, "notes");
+    let stale = protected.with_file_name("stale");
+    fs::rename(protected, &stale).unwrap();
+    // Even an actionable sibling must not make a partial inventory safe to apply.
+    for bytes in [single, fs::read(&manifest).unwrap()] {
+        let mut records: shine_core::install::AppManifest = toml::from_slice(&bytes).unwrap();
+        let invalid = records
+            .entries
+            .iter_mut()
+            .find(|entry| entry.source == "app/protected/content")
+            .unwrap();
+        invalid.source = "app/protected/".into();
+        invalid.destination = stale.clone();
+        fs::write(&manifest, toml::to_string(&records).unwrap()).unwrap();
+        let before = upgrade_tree_state(&f.0);
+        for args in [
+            &["upgrade", "--skip-admin"][..],
+            &["upgrade", "--skip-admin", "--pull"],
+            &["upgrade", "--skip-admin", "--yes"],
+        ] {
+            let out = f.run_expect_code(args, 1);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("Cannot determine installed App categories"),
+                "{out:?}"
+            );
+            assert_eq!(upgrade_tree_state(&f.0), before);
+        }
+    }
+}
+
+#[test]
+fn skip_admin_preserves_modified_stale_json_without_receipt_changes() {
+    let f = Fixture::new();
+    let protected = stage_protected_app_upgrade(&f);
+    let dest = install_demo_with_key_a(&f);
+    fs::rename(f.0.join("state/presets/app/demo"), f.0.join("removed")).unwrap();
+    let manifest = f.0.join("state/app-manifest.toml");
+    let original = fs::read(&manifest).unwrap();
+    let prune = ["upgrade", "--skip-admin", "--prune-stale"];
+    for contents in [r#"{"mine":true}"#, "invalid JSON", r#"{"a":9}"#] {
+        fs::write(&dest, contents).unwrap();
+        let out = f.run_expect_code(&prune, 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("user-modified (kept)") && !text.contains("preset updated"),
+            "{text}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), contents.as_bytes());
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+        assert!(!f.0.join("state/app-operation-journal.toml").exists());
+    }
+    let managed = br#"{"a":1,"mine":true}"#;
+    fs::write(&dest, managed).unwrap();
+    let denied = f.run_expect_code(&prune, 1);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
+    assert_eq!(fs::read(&dest).unwrap(), managed);
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    let out = f.run_expect_code(&["upgrade", "--skip-admin", "--prune-stale", "--yes"], 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("removed stale managed settings"));
+    let kept: serde_json::Value = serde_json::from_slice(&fs::read(dest).unwrap()).unwrap();
+    assert_eq!(kept, serde_json::json!({"mine":true}));
+    let after = fs::read_to_string(manifest).unwrap();
+    assert!(!after.contains("app/demo/data"));
+    assert_eq!(fs::read(protected).unwrap(), b"managed");
+}
+
+#[test]
+fn skip_admin_applies_app_schema_changes_in_either_category_order() {
+    // Exercise both the former name order and the aggregate's actual receipt order.
+    for name in ["alpha", "notes"] {
+        let f = Fixture::new();
+        let protected = stage_protected_app_upgrade(&f);
+        let (sibling, dest) = if name == "alpha" {
+            (stage_app_upgrade(&f, name), install_demo_with_key_a(&f))
+        } else {
+            let dest = install_demo_with_key_a(&f);
+            (stage_app_upgrade(&f, name), dest)
+        };
+        let sibling_source = format!("app/{name}/content");
+        let source = f.0.join("state/presets").join(&sibling_source);
+        let original = app_receipts(&f);
+        configure_app_json_keys(&f, &["b"]);
+        let initial = serde_json::json!({"a":1,"b":null});
+        fs::write(&dest, initial.to_string()).unwrap();
+        let check = |args: &[&str], version, data: &[u8]| {
+            let out = f.run_expect_code(args, 0);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_occurrences(&text, "Skip app/protected", 1);
+            let manifest = app_receipts(&f);
+            assert_eq!(manifest.schema_version, version);
+            assert_app_receipt_kept(&original, &manifest, "app/protected/content");
+            let entry = manifest.find_by_source(&sibling_source).unwrap();
+            assert_eq!(entry.content_hash, shine_core::install::hash_content(data));
+            let demo = manifest.find_by_source("app/demo/data");
+            assert_eq!(demo.is_some(), version == 3);
+            assert_eq!(fs::read(&protected).unwrap(), b"managed");
+            assert_eq!(fs::read(&sibling).unwrap(), data);
+            if version == 2 {
+                assert!(text.contains("removed stale installation record"), "{text}");
+            }
+        };
+        check(&["upgrade", "--skip-admin", "--yes"], 3, b"updated");
+        let kept: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!(kept, initial);
+        fs::rename(f.0.join("state/presets/app/demo"), f.0.join("removed")).unwrap();
+        fs::write(source, "again").unwrap();
+        let edited = b"{   \"b\": null }";
+        fs::write(&dest, edited).unwrap();
+        let prune = ["upgrade", "--skip-admin", "--prune-stale", "--yes"];
+        check(&prune, 2, b"again");
+        assert_eq!(fs::read(dest).unwrap(), edited);
+    }
+}
+
+#[test]
+fn skip_admin_keeps_retired_app_receipts_in_batch_review_and_pruning() {
+    let f = Fixture::new();
+    write_app_fixture(&f, "protected", "protected", &["old"]);
+    f.run_expect_code(&["install", "app/protected", "--yes"], 0);
+    let protected = stage_protected_app_upgrade(&f);
+    let notes = stage_app_upgrade(&f, "notes");
+    let inactive = write_app_fixture(&f, "inactive", "inactive", &["old"]);
+    f.run_expect_code(&["install", "app/inactive", "--yes"], 0);
+    let other = if cfg!(windows) { "macos" } else { "windows" };
+    fs::write(
+        inactive,
+        format!("metadata_schema_version=2\ndest={{{other}='~/inactive'}}\n"),
+    )
+    .unwrap();
+    let inactive = f.0.join("home/inactive/old");
+    let meta = write_app_fixture(&f, "retired", "retired", &["old", "edited"]);
+    f.run_expect_code(&["install", "app/retired", "--yes"], 0);
+    fs::rename(meta.parent().unwrap(), f.0.join("removed")).unwrap();
+    let old = f.0.join("home/retired/old");
+    let edited = f.0.join("home/retired/edited");
+    fs::write(&edited, b"personal").unwrap();
+    let receipts = || fs::read_to_string(f.0.join("state/app-manifest.toml")).unwrap();
+    let original = receipts();
+    let reject = |args: &[&str]| {
+        let out = f.run_expect_code(args, 1);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("preset category not found"));
+        assert_eq!(receipts(), original);
+        assert_eq!(fs::read(&notes).unwrap(), b"managed");
+        assert_eq!(fs::read(&old).unwrap(), b"managed");
+    };
+    let mut args = vec!["upgrade", "app/retired", "--skip-admin", "--yes"];
+    reject(&args);
+    args.push("--prune-stale");
+    reject(&args);
+    args[1] = "app/inactive";
+    reject(&args);
+    let out = f.run_expect_code(&["upgrade", "--skip-admin", "--yes"], 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("app/retired"));
+    assert_eq!(fs::read(notes).unwrap(), b"updated");
+    assert_eq!(fs::read(&old).unwrap(), b"managed");
+    let saved = receipts();
+    assert!(saved.contains("app/retired/old") && saved.contains("app/inactive/old"));
+    assert_eq!(fs::read(&inactive).unwrap(), b"managed");
+
+    let denied = f.run_expect_code(&["upgrade", "--skip-admin", "--prune-stale"], 1);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("approval requires"));
+    assert_eq!(receipts(), saved);
+    assert_eq!(fs::read(&edited).unwrap(), b"personal");
+    assert_eq!(fs::read(&old).unwrap(), b"managed");
+    f.run_expect_code(&["upgrade", "--skip-admin", "--prune-stale", "--yes"], 0);
+    assert!(!old.exists() && !inactive.exists());
+    assert_eq!(fs::read(edited).unwrap(), b"personal");
+    assert_eq!(fs::read(&protected).unwrap(), b"managed");
+    assert_eq!(
+        fs::read(protected.with_file_name("old")).unwrap(),
+        b"managed"
+    );
+    let after = receipts();
+    assert!(after.contains("app/protected/old"));
+    assert!(!after.contains("app/inactive/old"));
+    assert!(!after.contains("app/retired/old") && after.contains("app/retired/edited"));
+}
+
 #[test]
 fn sys_skip_admin_mixed_app_upgrade_preserves_retired_files_and_skipped_category() {
     let f = sys_managed_fixture("~/second", "");
     seed_legacy(&f, "one", "shared");
     let old = fs::read(f.0.join("state/sys-manifest.toml")).unwrap();
-    for name in ["notes", "protected"] {
-        let meta = write_app_fixture(&f, name, name, &["content"]);
-        f.run_expect_code(&["install", &format!("app/{name}"), "--yes"], 0);
-        if name == "protected" {
-            fs::write(meta.as_path(),"metadata_schema_version=2\ndest='~/protected'\n[permissions]\nschema_version=1\nadministrator=true\n[[files]]\nsource='content'\nrequires_admin=true\n").unwrap();
-        }
-        fs::write(meta.with_file_name("content"), "updated").unwrap();
-    }
-    for args in [
-        &["upgrade", "app/protected", "--skip-admin", "--yes"][..],
-        &["upgrade", "--skip-admin", "--yes"],
+    let notes = stage_app_upgrade(&f, "notes");
+    let protected = stage_protected_app_upgrade(&f);
+    for (args, expected) in [
+        (
+            &["upgrade", "app/protected", "--skip-admin", "--yes"][..],
+            "managed",
+        ),
+        (&["upgrade", "--skip-admin", "--yes"], "updated"),
     ] {
         let out = f.run_expect_code(args, 0);
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains("administrator required"),
-            "{out:?}"
-        );
-        assert_eq!(
-            fs::read(f.0.join("home/protected/content")).unwrap(),
-            b"managed"
-        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_occurrences(&text, "administrator required", 1);
+        assert!(text.contains("1 skipped"), "{text}");
+        if !args.contains(&"app/protected") {
+            assert!(text.contains("updated") && text.contains("Done"), "{text}");
+        }
+        assert_eq!(fs::read(&notes).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&protected).unwrap(), b"managed");
         assert_eq!(fs::read(f.0.join("state/sys-manifest.toml")).unwrap(), old);
         assert_eq!(fs::read(f.0.join("home/shared")).unwrap(), b"same bytes");
     }
-    assert_eq!(
-        fs::read(f.0.join("home/notes/content")).unwrap(),
-        b"updated"
-    );
 }
 
 #[test]
@@ -21832,11 +22287,7 @@ fn sys_legacy_queries_and_preview_refuse_unsafe_removals() {
         ] {
             let before = upgrade_tree_state(&f.0);
             let out = f.run_expect_code(args, i32::from(args.contains(&"disable")));
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = combined_output(&out);
             assert!(
                 !text.contains("PRIVATE_SENTINEL")
                     && !text.contains("would remove")
@@ -21884,11 +22335,7 @@ fn sys_disable_never_clears_a_same_id_software_intent() {
             &["sys", "disable", "one", "--yes"],
         ] {
             let out = f.run_expect_code(args, i32::from(!args.contains(&"list")));
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = combined_output(&out);
             assert!(
                 text.contains("Conflicting Sys installation records")
                     && !text.contains("Can clear"),
@@ -21926,11 +22373,7 @@ async fn sys_profile_conflicting_records_block_generation_before_schema_commit()
             let before = format!("schema_version={version}\n");
             fs::write(&config, &before).unwrap();
             let out = f.run_expect_code(args, 1);
-            assert!(
-                String::from_utf8_lossy(&out.stderr)
-                    .contains("Conflicting Sys installation records"),
-                "{out:?}"
-            );
+            assert_stderr_contains(&out, "Conflicting Sys installation records");
             assert_eq!(fs::read(&post).unwrap(), b"original");
             assert_eq!(fs::read_to_string(&config).unwrap(), before);
             assert_eq!(fs::read_to_string(&path).unwrap(), saved);
@@ -21975,11 +22418,7 @@ async fn sys_future_version_is_not_a_legacy_dispatcher() {
     .unwrap();
     for args in [&["update"][..], &["upgrade", "--yes"]] {
         let out = f.run_expect_code(args, 1);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let text = combined_output(&out);
         let message = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             !message.contains("sys_v1") && message.contains("sys preset version 3"),

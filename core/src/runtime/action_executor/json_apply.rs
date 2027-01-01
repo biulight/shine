@@ -25,8 +25,11 @@ where
         let action = validate_app_action_authority(self.context(), plan, approval, &action_ir)?;
         if !plan.steps.iter().any(|step| {
             step.target == action.target
-                && step.resource.as_deref() == Some(action.resource.as_str())
+                && step.resource.as_deref() == Some(action.app_resource().as_ref())
                 && matches!(step.action, PlanActionV1::Create | PlanActionV1::Update)
+                && (!is_app_recreation(action)
+                    || (step.action == PlanActionV1::Update
+                        && step.kind == Some(PlanStepKindV1::AppFileRecreation)))
         }) {
             bail!("managed JSON merge was not described by the approved security Plan");
         }
@@ -119,7 +122,10 @@ where
         if let Some(review) = plan
             .steps
             .iter()
-            .find(|s| s.target == action.target && s.resource.as_deref() == Some(&action.resource))
+            .find(|s| {
+                s.target == action.target
+                    && s.resource.as_deref() == Some(action.app_resource().as_ref())
+            })
             .and_then(|s| s.json_keys.as_deref())
         {
             review.validate_destination(original.as_deref())?;
@@ -142,24 +148,10 @@ where
             )
             .await?;
         }
-        write_app_managed_path(
-            &self.io(),
-            &destination,
-            &merged,
-            false,
-            "failed to write managed JSON merge",
-        )
-        .await?;
-        if let Some(mode) = original_mode {
-            set_app_managed_mode(
-                &self.io(),
-                &destination,
-                mode,
-                false,
-                "failed to preserve managed JSON mode",
-            )
-            .await?;
-        }
+        self.io()
+            .create_app_file(&destination, &merged, false, original_mode)
+            .await
+            .context("failed to write managed JSON merge")?;
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);
@@ -271,24 +263,10 @@ where
             "failed to stage managed JSON removal",
         )
         .await?;
-        write_app_managed_path(
-            &self.io(),
-            &destination,
-            &removed,
-            false,
-            "failed to write managed JSON removal",
-        )
-        .await?;
-        if let Some(mode) = original_mode {
-            set_app_managed_mode(
-                &self.io(),
-                &destination,
-                mode,
-                false,
-                "failed to preserve managed JSON mode",
-            )
-            .await?;
-        }
+        self.io()
+            .create_app_file(&destination, &removed, false, original_mode)
+            .await
+            .context("failed to write managed JSON removal")?;
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
         drop(operation_guard);

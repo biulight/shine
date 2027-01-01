@@ -713,17 +713,15 @@ impl<H> CoreRuntime<H> {
     fn shell_snapshot_identities(&self, category: &str) -> BTreeMap<PathBuf, (u64, bool)> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .effective_files()
-            .filter_map(|(logical, file)| {
-                logical.strip_prefix(&prefix).map(|relative| {
+            .files_with_prefix(&prefix)
+            .map(|(logical, file)| {
+                (
+                    PathBuf::from(&logical[prefix.len()..]),
                     (
-                        PathBuf::from(relative),
-                        (
-                            crate::install::hash_content(&file.bytes),
-                            cfg!(unix) && file.executable,
-                        ),
-                    )
-                })
+                        crate::install::hash_content(&file.bytes),
+                        cfg!(unix) && file.executable,
+                    ),
+                )
             })
             .collect()
     }
@@ -764,15 +762,11 @@ impl<H> CoreRuntime<H> {
     pub(super) fn shell_snapshot_files(&self, category: &str) -> Vec<ShellSnapshotFile> {
         let prefix = format!("shell/{category}/");
         self.presets()
-            .effective_files()
-            .filter_map(|(logical, file)| {
-                logical
-                    .strip_prefix(&prefix)
-                    .map(|relative| ShellSnapshotFile {
-                        relative_path: PathBuf::from(relative),
-                        bytes: file.bytes.clone(),
-                        executable: file.executable,
-                    })
+            .files_with_prefix(&prefix)
+            .map(|(logical, file)| ShellSnapshotFile {
+                relative_path: PathBuf::from(&logical[prefix.len()..]),
+                bytes: file.bytes.clone(),
+                executable: file.executable,
             })
             .collect()
     }
@@ -1497,6 +1491,7 @@ pub(crate) async fn load_shell_manifest_with_host(
 ) -> Result<ShellManifest> {
     load_shell_manifest_receipts(host, shine_dir)
         .await
+        .map_err(super::inspection::manifest_diagnostic("shell"))
         .map(|(manifest, _)| manifest)
 }
 

@@ -534,9 +534,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             }
         }
         let loaded = self.load_sys_preset(&request.os_id).await?;
-        let manifest =
-            crate::runtime::sys::load_manifest_with_host(self.host(), &self.context().shine_dir)
-                .await?;
+        let manifest = self.inspect_sys_run_manifest().await?;
         let enabled = self
             .enabled_profile_items(&loaded.manifest, &manifest, &request.os_id, None)
             .await?;
@@ -588,8 +586,7 @@ where
         plan: &crate::plan::PlanV1,
         approval: &crate::plan::PlanApprovalV1,
     ) -> Result<SysProfileStateReport> {
-        let mut manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let mut manifest = self.inspect_sys_run_manifest().await?;
         manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let recorded = manifest
             .entries

@@ -152,7 +152,7 @@ pub(super) async fn read_journal(
         .map_err(|error| error.into_anyhow("reading operation journal"))
 }
 
-/// Readers retain their parser errors. Recovery and ownership diagnostics must
+/// Readers retain their parser errors. User-facing diagnostics must
 /// drop the source-bearing TOML cause while preserving I/O and schema errors.
 pub(super) fn manifest_diagnostic(
     domain: &'static str,

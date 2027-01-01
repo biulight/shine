@@ -82,12 +82,30 @@ async fn runtime_with_mode(admin: bool, mode: &str) -> CoreRuntime<InMemoryHost>
             requires_admin: admin,
         });
     }
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    save_manifest(&runtime, &manifest).await;
     runtime
 }
+
+async fn load_manifest(rt: &CoreRuntime<InMemoryHost>) -> AppManifest {
+    AppManifest::load(rt.host(), &rt.context().shine_dir)
+        .await
+        .unwrap()
+}
+
+async fn save_manifest(rt: &CoreRuntime<InMemoryHost>, manifest: &AppManifest) {
+    manifest
+        .save(rt.host(), &rt.context().shine_dir)
+        .await
+        .unwrap();
+}
+
+async fn assert_destinations(rt: &CoreRuntime<InMemoryHost>, first: &[u8], second: &[u8]) {
+    let dir = rt.context().home_dir.join(".config/demo");
+    for (source, expected) in [("first", first), ("second", second)] {
+        assert_eq!(rt.host().read(&dir.join(source)).await.unwrap(), expected);
+    }
+}
+
 fn request() -> AppRefreshPlanRequest {
     AppRefreshPlanRequest {
         category: "demo".into(),
@@ -106,6 +124,144 @@ async fn refresh(
         .await
 }
 
+async fn refresh_file(
+    rt: &CoreRuntime<InMemoryHost>,
+    req: AppRefreshPlanRequest,
+    plan: &PlanV1,
+) -> AppLifecycleReport {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    let mut interaction = Interaction::new(true);
+    rt.refresh_app_generators_approved(req, &approval, &mut NullObserver, &mut interaction)
+        .await
+        .unwrap()
+}
+
+async fn approve_refresh(rt: &CoreRuntime<InMemoryHost>) -> PlanApprovalV1 {
+    let plan = rt.plan_app_refresh(request()).await.unwrap();
+    assert!(plan.is_ready(), "{plan:#?}");
+    PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
+}
+
+#[tokio::test]
+async fn first_matching_refresh_only_records_generation_and_can_retry() {
+    let rt = runtime_with_mode(false, "restart_hint='Restart'").await;
+    let (host, state) = (rt.host(), &rt.context().shine_dir);
+    let mut manifest = load_manifest(&rt).await;
+    manifest.entries[0].uses_env = false;
+    save_manifest(&rt, &manifest).await;
+    host.fail_write_after(state.join("app-manifest.toml"), 0);
+    for entry in &manifest.entries {
+        host.fail_write_after(&entry.destination, 0);
+    }
+    for round in 1..=3 {
+        let approval = approve_refresh(&rt).await;
+        host.queue_successful_output(b"old");
+        host.queue_successful_output(b"old");
+        let result = refresh(&rt, &approval, &mut Interaction::new(true)).await;
+        assert_eq!(host.process_requests().len(), 2 * round);
+        if round == 1 {
+            result.unwrap_err();
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.lifecycle.summary().unchanged, round - 1);
+            if round == 2 {
+                assert_eq!(
+                    report.lifecycle.outcomes[0].effects,
+                    [LifecycleEffect::ReceiptWritten]
+                );
+                assert!(report.files[0].restart_hint.is_none());
+                manifest.entries[0].uses_env = true;
+            }
+        }
+        assert_eq!(load_manifest(&rt).await, manifest);
+    }
+}
+
+#[tokio::test]
+async fn first_generation_repair_does_not_publish_other_pending_receipts() {
+    let rt = runtime(false).await;
+    let host = rt.host();
+    let mut manifest = load_manifest(&rt).await;
+    manifest.entries[1].uses_env = false;
+    save_manifest(&rt, &manifest).await;
+    host.remove_file(&manifest.entries[1].destination)
+        .await
+        .unwrap();
+    let approval = approve_refresh(&rt).await;
+    host.queue_successful_output(b"next");
+    host.queue_successful_output(b"old");
+    // Allow the second file's marker, then fail the batch save.
+    host.fail_write_after(rt.context().shine_dir.join("app-manifest.toml"), 1);
+    refresh(&rt, &approval, &mut Interaction::new(true))
+        .await
+        .unwrap_err();
+    assert_destinations(&rt, b"next", b"old").await;
+    manifest.entries[1].uses_env = true;
+    assert_eq!(load_manifest(&rt).await, manifest);
+    assert_eq!(host.process_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn first_generation_repair_requires_consent_and_a_durable_marker() {
+    use LifecycleEffect::{ReceiptWritten, UserResourcePreserved};
+    use LifecycleStatus::{Changed, Failed, Preserved};
+
+    let rt = runtime_with_mode(false, "install_mode='json-merge'\nmanaged_keys=['key']").await;
+    let host = rt.host();
+    let desired = br#"{"key":1}"#;
+    let mut manifest = load_manifest(&rt).await;
+    let entry = &mut manifest.entries[1];
+    let dest = entry.destination.clone();
+    entry.uses_env = false;
+    let managed_keys = vec!["key".into()];
+    entry.content_hash = managed_json_hash(desired, &managed_keys).unwrap();
+    entry.install_strategy = AppInstallStrategy::JsonMerge {
+        managed_keys,
+        personal_keys: Default::default(),
+    };
+    save_manifest(&rt, &manifest).await;
+    let run = async |force, expected| {
+        let req = AppRefreshPlanRequest {
+            file: Some("second".into()),
+            force,
+            ..request()
+        };
+        let plan = rt.plan_app_refresh(req.clone()).await.unwrap();
+        host.queue_successful_output(desired);
+        if expected == Changed {
+            host.queue_successful_output(b"");
+        }
+        let report = refresh_file(&rt, req, &plan).await;
+        assert_eq!(report.files[0].status, expected);
+        report.lifecycle.outcomes[0].effects.clone()
+    };
+    let edited = br#"{"key":9,"mine":2}"#;
+    host.put_file(&dest, edited.to_vec());
+    assert_eq!(run(false, Preserved).await, [UserResourcePreserved]);
+    assert_eq!(host.read(&dest).await.unwrap(), edited);
+    assert_eq!(load_manifest(&rt).await, manifest);
+    host.fail_write_after(rt.context().shine_dir.join("app-manifest.toml"), 0);
+    assert!(run(true, Failed).await.is_empty());
+    assert_eq!(host.read(&dest).await.unwrap(), edited);
+    assert_eq!(load_manifest(&rt).await, manifest);
+
+    let partial = br#"{"mine":2}"#;
+    host.put_file(&dest, partial.to_vec());
+    host.fail_write_after(&dest, 0);
+    assert_eq!(run(false, Failed).await, [ReceiptWritten]);
+    manifest.entries[1].uses_env = true;
+    assert_eq!(host.read(&dest).await.unwrap(), partial);
+    assert_eq!(load_manifest(&rt).await, manifest);
+    assert_eq!(host.process_requests().len(), 3);
+    run(false, Changed).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&host.read(&dest).await.unwrap()).unwrap(),
+        serde_json::json!({"key":1,"mine":2})
+    );
+    assert_eq!(load_manifest(&rt).await, manifest);
+    assert_eq!(host.process_requests().len(), 5);
+}
+
 #[tokio::test]
 async fn explicit_refresh_checks_the_copy_receipt_before_adopting_json_keys() {
     let rt = runtime_with_mode(false, "install_mode='json-merge'\nmanaged_keys=['key']").await;
@@ -113,17 +269,12 @@ async fn explicit_refresh_checks_the_copy_receipt_before_adopting_json_keys() {
         file: Some("first".into()),
         ..request()
     };
-    let mut manifest = AppManifest::load(rt.host(), &rt.context().shine_dir)
-        .await
-        .unwrap();
+    let mut manifest = load_manifest(&rt).await;
     let entry = &mut manifest.entries[0];
     let dest = entry.destination.clone();
     let existing = br#"{"key":1,"other":true}"#;
     entry.content_hash = hash_content(existing);
-    manifest
-        .save(rt.host(), &rt.context().shine_dir)
-        .await
-        .unwrap();
+    save_manifest(&rt, &manifest).await;
     rt.host()
         .put_file(&dest, br#"{"key":1,"other":false}"#.to_vec());
     let edited = rt.plan_app_refresh(req.clone()).await.unwrap();
@@ -140,27 +291,16 @@ async fn explicit_refresh_checks_the_copy_receipt_before_adopting_json_keys() {
             .iter()
             .any(|code| code == "app_user_modified")
     }));
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    queue_successful_output(rt.host(), br#"{"key":1}"#);
-    queue_successful_output(rt.host(), b"");
-    let report = rt
-        .refresh_app_generators_approved(
-            req,
-            &approval,
-            &mut NullObserver,
-            &mut Interaction::new(true),
-        )
-        .await
-        .unwrap();
+    rt.host().queue_successful_output(br#"{"key":1}"#);
+    let report = refresh_file(&rt, req, &plan).await;
     assert_eq!(report.files[0].status, LifecycleStatus::Changed);
+    assert_eq!(rt.host().process_requests().len(), 1);
     assert_eq!(
         report.lifecycle.outcomes[0].effects,
         [LifecycleEffect::ReceiptWritten]
     );
     assert_eq!(rt.host().read(&dest).await.unwrap(), existing);
-    let receipt = AppManifest::load(rt.host(), &rt.context().shine_dir)
-        .await
-        .unwrap();
+    let receipt = load_manifest(&rt).await;
     let entry = receipt.find_by_dest(&dest).unwrap();
     assert_eq!(
         entry.install_strategy,
@@ -249,20 +389,10 @@ async fn expect_pending<F: Future>(future: F) -> Pin<Box<F>> {
     future
 }
 
-fn queue_successful_output(host: &InMemoryHost, stdout: &[u8]) {
-    host.queue_process_output(Ok(ProcessOutput {
-        exit_code: Some(0),
-        stdout: stdout.to_vec(),
-        ..Default::default()
-    }));
-}
-
 #[tokio::test]
 async fn explicit_refresh_cannot_select_a_superseded_destination() {
     let runtime = runtime(false).await;
-    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let mut manifest = load_manifest(&runtime).await;
     let historical = manifest.entries[0].clone();
     let latest = runtime.context().home_dir.join("relocated");
     runtime.host().put_file(&latest, b"new".to_vec());
@@ -271,10 +401,7 @@ async fn explicit_refresh_cannot_select_a_superseded_destination() {
         content_hash: hash_content(b"new"),
         ..historical.clone()
     });
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    save_manifest(&runtime, &manifest).await;
     let req = AppRefreshPlanRequest {
         file: Some("first".into()),
         ..request()
@@ -304,11 +431,9 @@ async fn refresh_continues_after_file_failure_saves_once_and_runs_hooks_after_re
         stderr: b"private diagnostic".to_vec(),
         ..Default::default()
     }));
-    queue_successful_output(runtime.host(), b"next");
-    queue_successful_output(runtime.host(), b"");
-    let plan = runtime.plan_app_refresh(request()).await.unwrap();
-    assert!(plan.is_ready(), "{plan:#?}");
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    runtime.host().queue_successful_output(b"next");
+    runtime.host().queue_successful_output(b"");
+    let approval = approve_refresh(&runtime).await;
     let since = runtime.host().operations().len();
     let report = refresh(&runtime, &approval, &mut Interaction::new(true))
         .await
@@ -322,41 +447,19 @@ async fn refresh_continues_after_file_failure_saves_once_and_runs_hooks_after_re
         [LifecycleStatus::Failed, LifecycleStatus::Changed]
     );
     assert!(!format!("{report:?}").contains("private diagnostic"));
-    let destination = runtime.context().home_dir.join(".config/demo");
-    assert_eq!(
-        runtime
-            .host()
-            .read(&destination.join("first"))
-            .await
-            .unwrap(),
-        b"old"
-    );
-    assert_eq!(
-        runtime
-            .host()
-            .read(&destination.join("second"))
-            .await
-            .unwrap(),
-        b"next"
-    );
+    assert_destinations(&runtime, b"old", b"next").await;
     let receipt = runtime.context().shine_dir.join("app-manifest.toml");
     let operations = runtime.host().operations();
     let trace = &operations[since..];
-    let writes = trace
+    let events: Vec<_> = trace
         .iter()
-        .enumerate()
-        .filter(|(_, op)| matches!(op, HostOperation::Write(path) if path == &receipt))
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
-    assert_eq!(writes.len(), 1);
-    let runs = trace
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| matches!(op, HostOperation::Run { .. }))
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
-    assert_eq!(runs.len(), 3);
-    assert!(runs[1] < writes[0] && writes[0] < runs[2]);
+        .filter_map(|operation| match operation {
+            HostOperation::Write(path) if path == &receipt => Some("receipt"),
+            HostOperation::Run { .. } => Some("run"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, ["run", "run", "receipt", "run"]);
 }
 #[tokio::test]
 async fn refresh_admin_denial_and_failed_final_receipt_do_not_run_hooks() {
@@ -364,14 +467,12 @@ async fn refresh_admin_denial_and_failed_final_receipt_do_not_run_hooks() {
         let runtime = runtime(deny).await;
         let receipt = runtime.context().shine_dir.join("app-manifest.toml");
         let before = runtime.host().read(&receipt).await.unwrap();
-        let plan = runtime.plan_app_refresh(request()).await.unwrap();
-        assert!(plan.is_ready(), "{plan:#?}");
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let approval = approve_refresh(&runtime).await;
         if !deny {
             runtime.host().fail_write_after(&receipt, 0);
         }
         for _ in 0..2 {
-            queue_successful_output(runtime.host(), b"next");
+            runtime.host().queue_successful_output(b"next");
         }
         let since = runtime.host().operations().len();
         let mut interaction = Interaction::new(!deny);
@@ -394,20 +495,8 @@ async fn refresh_admin_denial_and_failed_final_receipt_do_not_run_hooks() {
             runtime.host().process_requests().len(),
             if deny { 0 } else { 2 }
         );
-        for source in ["first", "second"] {
-            assert_eq!(
-                runtime
-                    .host()
-                    .read(&runtime.context().home_dir.join(".config/demo").join(source))
-                    .await
-                    .unwrap(),
-                if deny {
-                    b"old".as_slice()
-                } else {
-                    b"next".as_slice()
-                }
-            );
-        }
+        let expected: &[u8] = if deny { b"old" } else { b"next" };
+        assert_destinations(&runtime, expected, expected).await;
         if deny {
             assert_only_reads_and_locks(&runtime.host().operations()[since..]);
         }
@@ -418,9 +507,7 @@ async fn refresh_admin_denial_and_failed_final_receipt_do_not_run_hooks() {
 async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_owner() {
     for foreign in [false, true] {
         let runtime = runtime(false).await;
-        let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap();
+        let mut manifest = load_manifest(&runtime).await;
         // Receipt order must not decide generator order.
         manifest.entries.reverse();
         if foreign {
@@ -431,10 +518,7 @@ async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_o
                 .unwrap()
                 .source = "app/other/first".into();
         }
-        manifest
-            .save(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap();
+        save_manifest(&runtime, &manifest).await;
         let receipt = runtime.context().shine_dir.join("app-manifest.toml");
         let before = runtime.host().read(&receipt).await.unwrap();
         let since = runtime.host().operations().len();
@@ -472,7 +556,7 @@ async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_o
         );
         assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
         for _ in 0..if foreign { 1 } else { 2 } {
-            queue_successful_output(runtime.host(), b"next");
+            runtime.host().queue_successful_output(b"next");
         }
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         let report = refresh(&runtime, &approval, &mut Interaction::new(true))
@@ -490,9 +574,7 @@ async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_o
                 vec!["first", "second"]
             }
         );
-        let after = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap();
+        let after = load_manifest(&runtime).await;
         for file in &report.files {
             assert_eq!(
                 after.find_by_dest(&file.destination).unwrap().content_hash,
@@ -522,12 +604,11 @@ async fn refresh_rechecks_inputs_after_privileged_wait_before_writing_or_running
     let runtime = runtime(true)
         .await
         .with_configuration_check(Box::new(inputs.clone()));
-    let plan = runtime.plan_app_refresh(request()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = approve_refresh(&runtime).await;
     let receipt = runtime.context().shine_dir.join("app-manifest.toml");
     let before = runtime.host().read(&receipt).await.unwrap();
     let guard = runtime.host().acquire_privileged_operation().await.unwrap();
-    queue_successful_output(runtime.host(), b"next");
+    runtime.host().queue_successful_output(b"next");
     let mut interaction = Interaction::new(true);
     let pending = expect_pending(refresh(&runtime, &approval, &mut interaction)).await;
     assert_eq!(runtime.host().process_requests().len(), 1);
@@ -543,23 +624,13 @@ async fn refresh_rechecks_inputs_after_privileged_wait_before_writing_or_running
     );
     assert_eq!(runtime.host().process_requests().len(), 1);
     assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
-    for file in ["first", "second"] {
-        assert_eq!(
-            runtime
-                .host()
-                .read(&runtime.context().home_dir.join(".config/demo").join(file))
-                .await
-                .unwrap(),
-            b"old"
-        );
-    }
+    assert_destinations(&runtime, b"old", b"old").await;
 }
 
 #[tokio::test]
 async fn refresh_revalidates_receipts_after_waiting_for_the_lifecycle_lock() {
     let runtime = runtime(true).await;
-    let plan = runtime.plan_app_refresh(request()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = approve_refresh(&runtime).await;
     let guard = runtime.acquire_app_lifecycle_operation().await.unwrap();
     let mut interaction = Interaction::new(true);
     let since = runtime.host().operations().len();
@@ -569,14 +640,9 @@ async fn refresh_revalidates_receipts_after_waiting_for_the_lifecycle_lock() {
         since,
         "no state capture before acquiring the lock"
     );
-    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let mut manifest = load_manifest(&runtime).await;
     manifest.entries[0].content_hash = hash_content(b"changed while waiting");
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    save_manifest(&runtime, &manifest).await;
     let receipt = runtime.context().shine_dir.join("app-manifest.toml");
     let changed = runtime.host().read(&receipt).await.unwrap();
     let since = runtime.host().operations().len();
@@ -600,9 +666,7 @@ async fn refresh_preserves_unrelated_receipts_added_while_waiting_for_the_lock()
     let guard = runtime.acquire_app_lifecycle_operation().await.unwrap();
     let mut interaction = Interaction::new(true);
     let pending = expect_pending(refresh(&runtime, &approval, &mut interaction)).await;
-    let mut manifest = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let mut manifest = load_manifest(&runtime).await;
     let unrelated = AppEntry {
         source: "app/other/config".into(),
         destination: runtime.context().home_dir.join(".config/other/config"),
@@ -616,13 +680,10 @@ async fn refresh_preserves_unrelated_receipts_added_while_waiting_for_the_lock()
         .host()
         .put_file(&unrelated.destination, b"unrelated".to_vec());
     manifest.upsert(unrelated.clone());
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    save_manifest(&runtime, &manifest).await;
     assert_eq!(runtime.plan_app_refresh(request()).await.unwrap(), plan);
     for _ in 0..2 {
-        queue_successful_output(runtime.host(), b"next");
+        runtime.host().queue_successful_output(b"next");
     }
     drop(guard);
     let report = pending.await.unwrap();
@@ -632,9 +693,7 @@ async fn refresh_preserves_unrelated_receipts_added_while_waiting_for_the_lock()
             .iter()
             .all(|file| file.status == LifecycleStatus::Changed)
     );
-    let after = AppManifest::load(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let after = load_manifest(&runtime).await;
     assert_eq!(after.find_by_source(&unrelated.source), Some(&unrelated));
     assert_eq!(
         runtime.host().read(&unrelated.destination).await.unwrap(),
@@ -680,18 +739,19 @@ async fn refresh_waiting_on_lock_never_recovers_an_interrupted_operation_implici
     interrupted
         .host()
         .fail_write_after(interrupted.context().shine_dir.join("app-manifest.toml"), 0);
+    let error = interrupted
+        .install_apps_approved(
+            install,
+            &approval,
+            &mut NullObserver,
+            &mut Interaction::new(true),
+        )
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
     assert!(
-        interrupted
-            .install_apps_approved(
-                install,
-                &approval,
-                &mut NullObserver,
-                &mut Interaction::new(true)
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("failed to write app manifest")
+        error.contains("failed to write app manifest") && error.contains("shine app recover"),
+        "{error}"
     );
     let journal_path = original
         .context()
@@ -709,8 +769,7 @@ async fn refresh_waiting_on_lock_never_recovers_an_interrupted_operation_implici
         (toml::to_string(&future).unwrap().into_bytes(), false),
     ] {
         let runtime = runtime(true).await;
-        let plan = runtime.plan_app_refresh(request()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let approval = approve_refresh(&runtime).await;
         let receipt = runtime.context().shine_dir.join("app-manifest.toml");
         let before = runtime.host().read(&receipt).await.unwrap();
         let guard = runtime.acquire_app_lifecycle_operation().await.unwrap();

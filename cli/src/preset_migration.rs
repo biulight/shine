@@ -137,11 +137,8 @@ pub async fn active_compatibility_plan(target: Option<&str>) -> Result<PresetMig
 fn app_shell_categories_named(snapshot: &PresetSnapshot, name: &str) -> BTreeSet<String> {
     ["app", "shell"]
         .into_iter()
+        .filter(|kind| snapshot.contains_category(kind, name))
         .map(|kind| format!("{kind}/{name}"))
-        .filter(|target| {
-            let prefix = format!("{target}/");
-            snapshot.paths().any(|path| path.starts_with(&prefix))
-        })
         .collect()
 }
 
@@ -161,7 +158,8 @@ pub(crate) async fn prepare_upgrade_target(
             match (candidates.next(), candidates.next()) {
                 (Some(target), None) => Some(target),
                 _ => {
-                    let (kind, category) = crate::shim::resolve_preset_kind(config, name).await?;
+                    let runtime = core_runtime::from_config(config).await?;
+                    let (kind, category) = crate::shim::resolve_preset_kind(&runtime, name)?;
                     let namespace = match kind {
                         crate::shim::PresetKind::App => "app",
                         crate::shim::PresetKind::Shell => "shell",

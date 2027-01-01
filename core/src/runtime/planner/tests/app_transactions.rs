@@ -4,20 +4,20 @@ use crate::action::ActionKindV1;
 use crate::runtime::tests::poll_once;
 use FilesystemAccessV1::{Remove, Write};
 
-async fn upgrade(
+async fn uninstall_with_approval(
     runtime: &CoreRuntime<InMemoryHost>,
     request: AppPlanRequest,
     approval: &PlanApprovalV1,
-) -> Result<AppUpgradeLifecycleReport> {
+) -> AppLifecycleReport {
     runtime
-        .upgrade_apps_approved(
+        .uninstall_apps_approved(
             request,
             approval,
-            AppApprovedUpgradeOptions::default(),
             &mut crate::runtime::NullObserver,
             &mut Interaction,
         )
         .await
+        .unwrap()
 }
 
 async fn single_approved_action(
@@ -38,29 +38,26 @@ async fn single_approved_action(
     action.kind
 }
 
-async fn assert_no_app_journal(runtime: &CoreRuntime<InMemoryHost>) {
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
-    let error = runtime
-        .host()
-        .read(&journal)
-        .await
-        .expect_err("unexpected App operation journal");
-    assert!(error.is_not_found(), "{error:?}");
+#[derive(Default)]
+struct AdminReview {
+    edit: Option<(InMemoryHost, PathBuf)>,
+    grant: bool,
+    calls: usize,
 }
-
-struct DenyAdmin;
-impl RuntimeInteraction for DenyAdmin {
+impl RuntimeInteraction for AdminReview {
     fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
         Ok(default)
     }
     fn authorize_admin<'a>(
         &'a mut self,
-        _count: usize,
+        count: usize,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-        Box::pin(async { Ok(false) })
+        assert_eq!(count, 1);
+        self.calls += 1;
+        if let Some((host, path)) = self.edit.take() {
+            host.put_file(path, b"later edit".to_vec());
+        }
+        Box::pin(async move { Ok(self.grant) })
     }
     fn select_many(
         &mut self,
@@ -93,7 +90,7 @@ async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
             request.clone(),
             &approval,
             &mut crate::runtime::NullObserver,
-            &mut DenyAdmin,
+            &mut AdminReview::default(),
         )
         .await
         .unwrap();
@@ -126,22 +123,10 @@ async fn whole_app_cleanup_retains_failed_receipts_until_approved_retry() {
     assert_eq!(app_manifest(&runtime).await, before);
 
     // Re-review the changed cache state; the failed receipt still drives backup restoration.
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let report = runtime
-        .uninstall_apps_approved(
-            request,
-            &approval,
-            &mut crate::runtime::NullObserver,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(report.lifecycle.summary().failed, 0);
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"original");
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&manifest_path).await.is_err());
     assert!(report.lifecycle.outcomes.iter().any(|row| {
@@ -181,10 +166,7 @@ async fn waiting_app_install_revalidates_approval_before_preparation_effects() {
     let error = pending.await.unwrap_err();
     assert!(error.is::<crate::plan::PlanApprovalError>(), "{error:#}");
     assert_only_reads_and_locks(&runtime.host().operations()[since..]);
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"concurrent-user-file"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"concurrent-user-file");
     assert!(
         runtime
             .host()
@@ -305,16 +287,13 @@ async fn approved_app_install_rejects_changed_state_before_mutation() {
     let snapshot = static_copy_app_snapshot(b"desired");
     let runtime = runtime(snapshot);
     let request = app_request(LifecycleOperation::Install, Some("demo"));
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
     runtime.host().put_file(
         runtime.context().home_dir.join(".config/demo/config.toml"),
         b"foreign".to_vec(),
     );
 
-    let mut observer = crate::runtime::NullObserver;
-    let error = runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    let error = install_app_approved(&runtime, request, &approval)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Plan"));
@@ -344,9 +323,7 @@ async fn approved_app_install_journals_create_and_commits_only_after_receipt_wri
     assert!(encoded.contains(&crate::install::hash_content(b"secret-managed-bytes").to_string()));
     assert!(!encoded.contains("secret-managed-bytes"));
 
-    let mut observer = crate::runtime::NullObserver;
-    runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    install_app_approved(&runtime, request, &approval)
         .await
         .unwrap();
 
@@ -420,14 +397,7 @@ async fn approved_json_merge_install_and_uninstall_use_key_owned_actions() {
     let kind =
         single_approved_action(&runtime, &install_request, &install_plan, &install_approval).await;
     assert!(matches!(kind, ActionKindV1::MergeManagedJson { .. }));
-    let mut observer = crate::runtime::NullObserver;
-    runtime
-        .install_apps_approved(
-            install_request,
-            &install_approval,
-            &mut observer,
-            &mut Interaction,
-        )
+    install_app_approved(&runtime, install_request, &install_approval)
         .await
         .unwrap();
     let installed = runtime.host().read(&destination).await.unwrap();
@@ -438,15 +408,7 @@ async fn approved_json_merge_install_and_uninstall_use_key_owned_actions() {
 
     let uninstall_request = app_request(LifecycleOperation::Uninstall, Some("demo"));
     let uninstall_plan = runtime.plan_apps(uninstall_request.clone()).await.unwrap();
-    assert!(
-        uninstall_plan
-            .permissions
-            .required
-            .contains(&PermissionV1::Filesystem {
-                access: FilesystemAccessV1::Write,
-                path: review_path(runtime.context(), &destination),
-            })
-    );
+    assert_file_permissions(&runtime, &uninstall_plan, &[(Write, &destination)]);
     let uninstall_approval = PlanApprovalV1::for_reviewed_plan(&uninstall_plan).unwrap();
     let kind = single_approved_action(
         &runtime,
@@ -456,15 +418,7 @@ async fn approved_json_merge_install_and_uninstall_use_key_owned_actions() {
     )
     .await;
     assert!(matches!(kind, ActionKindV1::RemoveManagedJson { .. }));
-    runtime
-        .uninstall_apps_approved(
-            uninstall_request,
-            &uninstall_approval,
-            &mut observer,
-            &mut Interaction,
-        )
-        .await
-        .unwrap();
+    uninstall_with_approval(&runtime, uninstall_request, &uninstall_approval).await;
     let remaining = runtime.host().read(&destination).await.unwrap();
     let remaining: serde_json::Value = serde_json::from_slice(&remaining).unwrap();
     assert_eq!(remaining, serde_json::json!({"theme": "dark"}));
@@ -493,34 +447,11 @@ async fn approved_app_upgrade_journals_key_owned_json_relocation() {
         .home_dir
         .join(".config/demo-next/settings.json");
     let rollback = crate::action::managed_file_rollback_path(&previous);
-    let previous_source = br#"{"proxy":"previous"}"#;
     runtime.host().put_file(
         &previous,
         br#"{"proxy":"previous","theme":"dark"}"#.to_vec(),
     );
-    let managed_keys = vec!["proxy".to_string()];
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/settings.json".to_string(),
-            destination: previous.clone(),
-            backup: None,
-            content_hash: crate::runtime::managed_json::managed_json_hash(
-                previous_source,
-                &managed_keys,
-            )
-            .unwrap(),
-            install_strategy: crate::install::AppInstallStrategy::JsonMerge {
-                managed_keys: managed_keys.clone(),
-                personal_keys: Default::default(),
-            },
-            uses_env: false,
-            requires_admin: false,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
+    save_previous_json_receipt(&runtime, &previous).await;
     let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
 
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
@@ -569,7 +500,7 @@ async fn approved_app_upgrade_journals_key_owned_json_relocation() {
 
 #[tokio::test]
 async fn denied_app_install_never_leaves_a_fallback_without_its_receipt() {
-    // An inactive generator uses a direct copy whose receipt is saved at the end.
+    // Even a generator fallback must wait for category-wide authorization.
     let fallback = "[[files]]\nsource='plain'\ngenerator={script='gen.sh',when_env='ENABLE',auto=false,env=[{source='ENABLE',sensitivity='plain'}]}\n";
     let protected = "[[files]]\nsource='protected'\nrequires_admin=true\n";
     for files in [[fallback, protected], [protected, fallback]] {
@@ -590,13 +521,14 @@ async fn denied_app_install_never_leaves_a_fallback_without_its_receipt() {
         let backup = crate::install::backup_path(&plain);
         runtime.host().put_file(&plain, b"original".to_vec());
         let request = app_request(LifecycleOperation::Install, Some("demo"));
-        let plan = runtime.plan_apps(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+        let approval = review_and_approve_app(&runtime, &request).await;
         let mut observer = crate::runtime::NullObserver;
+        let mut denied = AdminReview::default();
         let error = runtime
-            .install_apps_approved(request.clone(), &approval, &mut observer, &mut DenyAdmin)
+            .install_apps_approved(request.clone(), &approval, &mut observer, &mut denied)
             .await
             .unwrap_err();
+        assert_eq!(denied.calls, 1);
         assert!(
             error
                 .to_string()
@@ -611,11 +543,51 @@ async fn denied_app_install_never_leaves_a_fallback_without_its_receipt() {
             assert!(runtime.host().read(path).await.unwrap_err().is_not_found());
         }
         assert_no_app_journal(&runtime).await;
+        if files[0] == fallback {
+            // The backup must still match the review after generator assessment and admin consent.
+            let mut review = AdminReview {
+                grant: true,
+                edit: Some((runtime.host().clone(), plain.clone())),
+                ..Default::default()
+            };
+            let approval = review_and_approve_app(&runtime, &request).await;
+            let err = runtime
+                .install_apps_approved(request.clone(), &approval, &mut observer, &mut review)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("destination changed"),
+                "{err:#}"
+            );
+            assert_eq!(runtime.host().read(&plain).await.unwrap(), b"later edit");
+            assert!(
+                runtime
+                    .host()
+                    .metadata(&backup)
+                    .await
+                    .unwrap_err()
+                    .is_not_found()
+            );
+            assert_no_app_journal(&runtime).await;
+            runtime.host().put_file(&plain, b"original".to_vec());
+            // A committed fallback must survive the next transaction's failure.
+            let approval = review_and_approve_app(&runtime, &request).await;
+            runtime.host().fail_write_after(&protected, 0);
+            let err = install_app_approved(&runtime, request.clone(), &approval)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("shine app recover"));
+            let committed = app_manifest(&runtime).await;
+            assert_eq!(
+                committed.find_by_dest(&plain).unwrap().backup.as_ref(),
+                Some(&backup)
+            );
+            super::app_recovery::recover_pending_app(&runtime).await;
+            assert_eq!(app_manifest(&runtime).await, committed);
+        }
         // The denied run may have reconciled the embedded cache. Review the retry anew.
-        let plan = runtime.plan_apps(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+        let approval = review_and_approve_app(&runtime, &request).await;
+        install_app_approved(&runtime, request, &approval)
             .await
             .unwrap();
         assert_eq!(runtime.host().read(&plain).await.unwrap(), b"fallback");
@@ -633,8 +605,7 @@ async fn privileged_app_install_skips_current_copy() {
     let mut observer = crate::runtime::NullObserver;
     let (destination, backup) =
         seed_privileged_static_copy_app(&runtime, b"managed", Some(b"original")).await;
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
     let report = runtime
         .install_apps_approved(request, &approval, &mut observer, &mut NoAdminInteraction)
         .await
@@ -653,22 +624,72 @@ async fn privileged_app_upgrade_skips_current_and_preserved_copies() {
     for content in [b"managed".as_slice(), b"personal"] {
         let (destination, _) = seed_privileged_static_copy_app(&runtime, content, None).await;
         let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
-        let plan = runtime.plan_apps(request.clone()).await.unwrap();
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        let report = runtime
-            .upgrade_apps_approved(
-                request,
-                &approval,
-                AppApprovedUpgradeOptions::default(),
-                &mut crate::runtime::NullObserver,
-                &mut NoAdminInteraction,
-            )
+        let approval = review_and_approve_app(&runtime, &request).await;
+        let report = upgrade_with(&runtime, request, &approval, &mut NoAdminInteraction)
             .await
             .unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.user_modified, usize::from(content == b"personal"));
         assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
     }
+}
+
+#[tokio::test]
+async fn missing_app_file_cannot_silently_change_privilege() {
+    let rt = runtime(static_copy_app_snapshot(b"managed"));
+    let path = rt.context().home_dir.join(".config/demo/config.toml");
+    let mut entry = copy_entry("app/demo/config.toml", &path, b"managed");
+    entry.requires_admin = true;
+    save_app_receipt(&rt, entry).await;
+    for op in [LifecycleOperation::Install, LifecycleOperation::Upgrade] {
+        let plan = rt.plan_apps(app_request(op, Some("demo"))).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, "app_recreation_privilege_changed");
+    }
+}
+
+#[tokio::test]
+async fn privileged_copy_repair_rechecks_absence_after_lock_wait() {
+    let rt = runtime(privileged_static_copy_app_snapshot());
+    let host = rt.host();
+    let (path, backup) = seed_privileged_static_copy_app(&rt, b"managed", Some(b"original")).await;
+    host.remove_file(&path).await.unwrap();
+    let receipt = app_manifest(&rt).await;
+    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    for drift in [true, false] {
+        let approval = review_and_approve_app(&rt, &request).await;
+        let lock = host.acquire_privileged_operation().await.unwrap();
+        let mut pending = std::pin::pin!(upgrade(&rt, request.clone(), &approval));
+        assert!(poll_once(pending.as_mut()).await.is_pending());
+        if drift {
+            let mut newer = receipt.clone();
+            newer.entries[0].uses_env = !newer.entries[0].uses_env;
+            put_raw_app_manifest(&rt, &newer);
+            drop(lock);
+            assert!(
+                pending
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ownership changed")
+            );
+            assert_eq!(app_manifest(&rt).await, newer);
+            assert!(host.metadata(&path).await.unwrap_err().is_not_found());
+            put_raw_app_manifest(&rt, &receipt);
+        } else {
+            host.put_file(&path, b"late".to_vec());
+            drop(lock);
+            assert_eq!(pending.await.unwrap().failed, 1);
+        }
+    }
+    assert_eq!(host.read(&path).await.unwrap(), b"late");
+    host.remove_file(&path).await.unwrap();
+    let retry = review_and_approve_app(&rt, &request).await;
+    assert_eq!(upgrade(&rt, request, &retry).await.unwrap().failed, 0);
+    assert_eq!(host.read(&path).await.unwrap(), b"managed");
+    assert_eq!(host.read(&backup.unwrap()).await.unwrap(), b"original");
+    assert_eq!(app_manifest(&rt).await, receipt);
+    assert_no_app_journal(&rt).await;
 }
 
 #[tokio::test]
@@ -733,16 +754,11 @@ async fn approved_privileged_app_install_journals_backup_aware_creation() {
         }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    install_app_approved(&runtime, request, &approval)
         .await
         .unwrap();
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"managed");
-    assert_eq!(
-        runtime.host().read(&backup).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &backup, b"user-original");
     assert!(
         runtime
             .host()
@@ -799,44 +815,17 @@ async fn approved_app_upgrade_journals_static_in_place_managed_update() {
         .set_mode(&destination, 0o100600)
         .await
         .unwrap();
-    let manifest = AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination: destination.clone(),
-            backup: None,
-            content_hash: crate::install::hash_content(b"previous-managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
-    };
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"previous-managed", None);
     let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let kind = single_approved_action(&runtime, &request, &plan, &approval).await;
     assert!(matches!(kind, ActionKindV1::UpdateManagedFile { .. }));
-    for access in [FilesystemAccessV1::Write, FilesystemAccessV1::Remove] {
-        assert!(
-            plan.permissions
-                .required
-                .contains(&PermissionV1::Filesystem {
-                    access,
-                    path: review_path(runtime.context(), &rollback),
-                })
-        );
-    }
+    assert_file_permissions(&runtime, &plan, &[(Write, &rollback), (Remove, &rollback)]);
 
     let report = upgrade(&runtime, request, &approval).await.unwrap();
     assert_eq!(report.updated_categories, vec!["demo"]);
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"next-managed"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"next-managed");
     assert_eq!(
         runtime
             .host()
@@ -872,26 +861,22 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     for path in [&previous_destination, &destination] {
         runtime.host().put_file(path, b"previous-managed".to_vec());
     }
-    let entry = |source: &str, destination: PathBuf| AppEntry {
-        source: source.to_string(),
-        destination,
-        backup: None,
-        content_hash: crate::install::hash_content(b"previous-managed"),
-        install_strategy: crate::install::AppInstallStrategy::Copy,
-        uses_env: false,
-        requires_admin: false,
-    };
     let manifest = AppManifest {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
         entries: vec![
-            entry("app/demo/sub/config.toml", previous_destination.clone()),
-            entry("app/demo/sub/./config.toml", destination.clone()),
+            copy_entry(
+                "app/demo/sub/config.toml",
+                &previous_destination,
+                b"previous-managed",
+            ),
+            copy_entry(
+                "app/demo/sub/./config.toml",
+                &destination,
+                b"previous-managed",
+            ),
         ],
     };
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
+    put_raw_app_manifest(&runtime, &manifest);
     let request = AppPlanRequest {
         prune_stale: true,
         ..app_request(LifecycleOperation::Upgrade, Some("demo"))
@@ -907,14 +892,8 @@ async fn approved_app_upgrade_converges_legacy_duplicate_relocation_receipts() {
     let report = upgrade(&runtime, request, &approval).await.unwrap();
 
     assert_eq!(report.updated_categories, vec!["demo"]);
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"next-managed"
-    );
-    assert_eq!(
-        runtime.host().read(&previous_destination).await.unwrap(),
-        b"previous-managed"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"next-managed");
+    assert_file_bytes!(runtime.host(), &previous_destination, b"previous-managed");
     let manifest = app_manifest(&runtime).await;
     assert_eq!(manifest.entries.len(), 1);
     let current = &manifest.entries[0];
@@ -948,24 +927,9 @@ async fn global_upgrade_renders_only_reviewed_static_files() {
             .build(),
     );
     let dest = runtime.context().home_dir.join("demo/config");
-    runtime.host().put_file(&dest, b"old".to_vec());
-    let mut manifest = AppManifest::default();
-    manifest.upsert(AppEntry {
-        source: "app/demo/config".into(),
-        destination: dest.clone(),
-        backup: None,
-        content_hash: crate::install::hash_content(b"old"),
-        install_strategy: crate::install::AppInstallStrategy::Copy,
-        uses_env: false,
-        requires_admin: false,
-    });
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    seed_app_copies(&runtime, &[("app/demo/config", &dest, b"old")]).await;
     let req = app_request(LifecycleOperation::Upgrade, None);
-    let plan = runtime.plan_apps(req.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &req).await;
     let report = upgrade(&runtime, req, &approval).await.unwrap();
     assert_eq!(report.updated_categories, ["demo"]);
     assert_eq!(runtime.host().read(&dest).await.unwrap(), b"new");
@@ -992,27 +956,15 @@ async fn stale_prune_removes_only_the_latest_legacy_relocation() {
     let dest = runtime.context().home_dir.join("demo");
     let historical = dest.join("previous");
     let latest = dest.join("latest");
-    let mut manifest = AppManifest::default();
-    for (resource, path, contents) in [
-        ("sub/./old", historical.clone(), "historical"),
-        ("sub/old", latest.clone(), "latest"),
-        ("keep", dest.join("keep"), "keep"),
-    ] {
-        runtime.host().put_file(&path, contents.as_bytes().to_vec());
-        manifest.entries.push(AppEntry {
-            source: format!("app/demo/{resource}"),
-            destination: path,
-            backup: None,
-            content_hash: crate::install::hash_content(contents.as_bytes()),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        });
-    }
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
+    let manifest = seed_app_copies(
+        &runtime,
+        &[
+            ("app/demo/sub/./old", &historical, b"historical"),
+            ("app/demo/sub/old", &latest, b"latest"),
+            ("app/demo/keep", &dest.join("keep"), b"keep"),
+        ],
+    )
+    .await;
     let req = AppPlanRequest {
         prune_stale: true,
         ..app_request(LifecycleOperation::Upgrade, Some("demo"))
@@ -1049,10 +1001,7 @@ async fn stale_prune_removes_only_the_latest_legacy_relocation() {
         matches!(single_approved_action(&runtime, &req, &plan, &approval).await, ActionKindV1::RemoveManagedFile { destination, .. } if destination == latest)
     );
     upgrade(&runtime, req.clone(), &approval).await.unwrap();
-    assert_eq!(
-        runtime.host().read(&historical).await.unwrap(),
-        b"historical"
-    );
+    assert_file_bytes!(runtime.host(), &historical, b"historical");
     assert!(runtime.host().read(&latest).await.is_err());
     assert_eq!(app_manifest(&runtime).await.entries.len(), 1);
     assert_no_app_journal(&runtime).await;
@@ -1101,10 +1050,7 @@ async fn approved_app_upgrade_journals_static_copy_relocation() {
 
     upgrade(&runtime, request, &approval).await.unwrap();
     assert!(runtime.host().read(&previous).await.is_err());
-    assert_eq!(
-        runtime.host().read(&desired).await.unwrap(),
-        b"next-managed"
-    );
+    assert_file_bytes!(runtime.host(), &desired, b"next-managed");
     assert!(runtime.host().read(&rollback).await.is_err());
     let manifest = app_manifest(&runtime).await;
     let entry = manifest.find_by_source("app/demo/config.toml").unwrap();
@@ -1131,10 +1077,7 @@ async fn app_relocation_uses_previous_receipt_administrator_identity() {
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     upgrade(&runtime, request, &approval).await.unwrap();
     assert!(runtime.host().read(&previous).await.is_err());
-    assert_eq!(
-        runtime.host().read(&desired).await.unwrap(),
-        b"next-managed"
-    );
+    assert_file_bytes!(runtime.host(), &desired, b"next-managed");
     assert!(runtime.host().read(&rollback).await.is_err());
     assert!(
         runtime
@@ -1202,29 +1145,48 @@ async fn generated_relocation_binds_backup_changes_before_any_execution() {
 }
 
 #[tokio::test]
-async fn generated_relocation_restores_backup_and_checks_old_admin_identity() {
-    struct AdminReview(bool);
-    impl RuntimeInteraction for AdminReview {
-        fn confirm(&mut self, _: &'static str, default: bool) -> Result<bool> {
-            Ok(default)
-        }
-        fn authorize_admin<'a>(
-            &'a mut self,
-            count: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-            assert_eq!(count, 1);
-            self.0 = true;
-            Box::pin(async { Ok(true) })
-        }
-        fn select_many(
-            &mut self,
-            _: &'static str,
-            _: &[String],
-            defaults: &[String],
-        ) -> Result<Vec<String>> {
-            Ok(defaults.to_vec())
+async fn denied_app_upgrade_preserves_the_original_installation() {
+    let (runtime, _, desired) = static_relocation_fixture();
+    let (previous, backup) =
+        seed_privileged_static_copy_app(&runtime, b"managed", Some(b"user-original")).await;
+    let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
+    let manifest = app_manifest(&runtime).await;
+    let approval = review_and_approve_app(&runtime, &request).await;
+    let mut denied = AdminReview::default();
+    let since = runtime.host().operations().len();
+    let error = upgrade_with(&runtime, request, &approval, &mut denied)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.calls, 1);
+    assert!(
+        error.is::<crate::runtime::AdminAuthorizationDenied>(),
+        "{error:#}"
+    );
+    // Only the reviewed embedded cache can be populated before the prompt.
+    let cache = ["app/demo/config.toml", "app/demo/shine.toml"]
+        .map(|name| runtime.context().presets_dir.join(name));
+    let lock = runtime.context().shine_dir.join("app-lifecycle.lock");
+    for op in &runtime.host().operations()[since..] {
+        match op {
+            HostOperation::Read(_) => {}
+            HostOperation::AcquireOperationLock(path) if path == &lock => {}
+            HostOperation::Write(path) if cache.contains(path) => {}
+            _ => panic!("unexpected operation on refusal: {op:?}"),
         }
     }
+    assert_eq!(runtime.host().read(&previous).await.unwrap(), b"managed");
+    assert_eq!(
+        runtime.host().read(&backup.unwrap()).await.unwrap(),
+        b"user-original"
+    );
+    let missing = runtime.host().read(&desired).await.unwrap_err();
+    assert!(missing.is_not_found(), "{missing:?}");
+    assert_eq!(app_manifest(&runtime).await, manifest);
+    assert_no_app_journal(&runtime).await;
+}
+
+#[tokio::test]
+async fn generated_relocation_restores_backup_and_checks_old_admin_identity() {
     for requires_admin in [false, true] {
         let (runtime, request, previous, desired, backup) =
             generated_relocation_fixture(requires_admin).await;
@@ -1236,33 +1198,18 @@ async fn generated_relocation_restores_backup_and_checks_old_admin_identity() {
             requires_admin
         );
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .host()
-            .queue_process_output(Ok(crate::runtime::ProcessOutput {
-                interrupted: false,
-                output_truncated: false,
-                exit_code: Some(0),
-                stdout: b"generated".to_vec(),
-                stderr: Vec::new(),
-            }));
-        let mut interaction = AdminReview(false);
-        let report = runtime
-            .upgrade_apps_approved(
-                request,
-                &approval,
-                AppApprovedUpgradeOptions::default(),
-                &mut crate::runtime::NullObserver,
-                &mut interaction,
-            )
+        runtime.host().queue_successful_output(b"generated");
+        let mut interaction = AdminReview {
+            grant: true,
+            ..Default::default()
+        };
+        let report = upgrade_with(&runtime, request, &approval, &mut interaction)
             .await
             .unwrap();
-        assert_eq!(interaction.0, requires_admin);
+        assert_eq!(interaction.calls, usize::from(requires_admin));
         assert_eq!(report.failed, 0);
         assert_eq!(runtime.host().read(&desired).await.unwrap(), b"generated");
-        assert_eq!(
-            runtime.host().read(&previous).await.unwrap(),
-            b"user-original"
-        );
+        assert_file_bytes!(runtime.host(), &previous, b"user-original");
         assert!(runtime.host().read(&backup).await.is_err());
         let manifest = app_manifest(&runtime).await;
         let entry = manifest.find_by_source("app/demo/config.toml").unwrap();
@@ -1311,22 +1258,15 @@ async fn app_relocation_rejects_destination_created_after_review() {
         .put_file(&previous, b"previous-managed".to_vec());
     save_previous_copy_receipt(&runtime, &previous, None, false).await;
     let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
     runtime
         .host()
         .put_file(&desired, b"late-user-file".to_vec());
 
     let error = upgrade(&runtime, request, &approval).await.unwrap_err();
     assert!(error.to_string().contains("Plan"));
-    assert_eq!(
-        runtime.host().read(&previous).await.unwrap(),
-        b"previous-managed"
-    );
-    assert_eq!(
-        runtime.host().read(&desired).await.unwrap(),
-        b"late-user-file"
-    );
+    assert_file_bytes!(runtime.host(), &previous, b"previous-managed");
+    assert_file_bytes!(runtime.host(), &desired, b"late-user-file");
     assert_no_app_journal(&runtime).await;
 }
 
@@ -1344,8 +1284,7 @@ async fn waiting_app_upgrade_preserves_receipt_and_rollback_paths_if_inputs_chan
     let receipt = runtime.context().shine_dir.join("app-manifest.toml");
     let before = runtime.host().read(&receipt).await.unwrap();
     let request = app_request(LifecycleOperation::Upgrade, Some("demo"));
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
     let guard = runtime.host().acquire_privileged_operation().await.unwrap();
     let pending = upgrade(&runtime, request, &approval);
     tokio::pin!(pending);
@@ -1405,22 +1344,12 @@ async fn approved_privileged_app_upgrade_journals_static_copy_update() {
     ));
 
     upgrade(&runtime, request, &approval).await.unwrap();
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"next-managed"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"next-managed");
     assert!(runtime.host().read(&rollback).await.is_err());
-    let operations = runtime.host().operations();
-    assert!(operations.contains(&HostOperation::MovePrivileged {
-        from: destination.clone(),
-        to: rollback.clone(),
-    }));
-    assert!(operations.contains(&HostOperation::WritePrivileged(destination.clone())));
-    assert!(operations.contains(&HostOperation::SetModePrivileged {
-        path: destination,
-        mode: 0o100600,
-    }));
-    assert!(operations.contains(&HostOperation::RemovePrivileged(rollback)));
+    runtime
+        .host()
+        .assert_privileged_update(destination, rollback)
+        .await;
 }
 
 #[tokio::test]
@@ -1432,49 +1361,21 @@ async fn approved_app_install_journals_an_existing_static_managed_update() {
     runtime
         .host()
         .put_file(&destination, b"previous-managed".to_vec());
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/config.toml".to_string(),
-                destination: destination.clone(),
-                backup: None,
-                content_hash: crate::install::hash_content(b"previous-managed"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            }],
-        })
-        .unwrap()
-        .into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"previous-managed", None);
     let request = app_request(LifecycleOperation::Install, Some("demo"));
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    let approval = review_and_approve_app(&runtime, &request).await;
+    let report = install_app_approved(&runtime, request, &approval)
         .await
         .unwrap();
     assert!(report.lifecycle.summary().changed > 0);
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"next-managed"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"next-managed");
     assert!(runtime.host().read(&rollback).await.is_err());
     assert_no_app_journal(&runtime).await;
 }
 
 #[tokio::test]
 async fn approved_app_install_journals_backup_creation_and_commits_both_paths() {
-    let snapshot = static_copy_app_snapshot(b"desired");
-    let runtime = runtime(snapshot);
-    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
-    let backup = crate::install::backup_path(&destination);
-    runtime
-        .host()
-        .put_file(&destination, b"user-original".to_vec());
+    let (runtime, destination, backup) = app_backup_fixture();
     let request = app_request(LifecycleOperation::Install, Some("demo"));
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(plan.is_ready());
@@ -1497,9 +1398,7 @@ async fn approved_app_install_journals_backup_creation_and_commits_both_paths() 
         ActionKindV1::CreateManagedFileWithBackup { .. }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    install_app_approved(&runtime, request, &approval)
         .await
         .unwrap();
 
@@ -1509,22 +1408,13 @@ async fn approved_app_install_journals_backup_creation_and_commits_both_paths() 
         .expect("backup-aware receipt");
     assert_eq!(entry.backup.as_ref(), Some(&backup));
     assert_eq!(runtime.host().read(&destination).await.unwrap(), b"desired");
-    assert_eq!(
-        runtime.host().read(&backup).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &backup, b"user-original");
     assert_no_app_journal(&runtime).await;
 }
 
 #[tokio::test]
 async fn app_install_blocks_instead_of_replacing_an_existing_backup() {
-    let snapshot = static_copy_app_snapshot(b"desired");
-    let runtime = runtime(snapshot);
-    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
-    let backup = crate::install::backup_path(&destination);
-    runtime
-        .host()
-        .put_file(&destination, b"user-original".to_vec());
+    let (runtime, destination, backup) = app_backup_fixture();
     runtime.host().put_file(&backup, b"older-backup".to_vec());
     let request = app_request(LifecycleOperation::Install, Some("demo"));
 
@@ -1536,10 +1426,7 @@ async fn app_install_blocks_instead_of_replacing_an_existing_backup() {
                 .diagnostic_codes
                 .contains(&"app_backup_occupied".to_string())
     }));
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
     assert_eq!(runtime.host().read(&backup).await.unwrap(), b"older-backup");
 }
 
@@ -1566,45 +1453,86 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SOURCE', se
             b"process.stdout.write('generated')".to_vec(),
         )
         .build();
-    let mut runtime = runtime(snapshot);
-    runtime
-        .context_mut_for_test()
-        .env
-        .insert("SOURCE".to_string(), "available".to_string());
-    let destination = runtime
-        .context()
-        .home_dir
-        .join(".config/demo/generated.txt");
-    let backup = crate::install::backup_path(&destination);
-    runtime
-        .host()
-        .put_file(&destination, b"user-original".to_vec());
-    let request = app_request(LifecycleOperation::Install, Some("demo"));
+    for (exists, triggered) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut rt = runtime(snapshot.clone());
+        if triggered {
+            rt.context_mut_for_test()
+                .env
+                .insert("SOURCE".into(), "available".into());
+        }
+        let host = rt.host();
+        let path = rt.context().home_dir.join(".config/demo/generated.txt");
+        let backup = crate::install::backup_path(&path);
+        let request = app_request(LifecycleOperation::Install, Some("demo"));
+        if exists {
+            host.put_file(&path, b"user-original".to_vec());
+            let ready = rt.plan_apps(request.clone()).await.unwrap();
+            assert!(ready.is_ready());
+            assert_file_permissions(&rt, &ready, &[(Remove, &path), (Write, &backup)]);
+            host.put_file(&backup, b"older-backup".to_vec());
+            let blocked = rt.plan_apps(request.clone()).await.unwrap();
+            assert!(!blocked.is_ready());
+            assert!(blocked.steps.iter().any(|s| {
+                s.action == PlanActionV1::Blocked
+                    && s.diagnostic_codes
+                        .iter()
+                        .any(|c| c == "app_backup_occupied")
+            }));
+            host.remove_file(&backup).await.unwrap();
+        }
+        let install = async || {
+            let approval = review_and_approve_app(&rt, &request).await;
+            if triggered {
+                host.queue_successful_output(b"generated");
+            }
+            install_app_approved(&rt, request.clone(), &approval).await
+        };
+        let original = async || {
+            assert_no_app_journal(&rt).await;
+            assert!(app_manifest(&rt).await.entries.is_empty());
+            assert!(host.metadata(&backup).await.unwrap_err().is_not_found());
+            if exists {
+                assert_file_bytes!(host, &path, b"user-original");
+            } else {
+                assert!(host.metadata(&path).await.unwrap_err().is_not_found());
+            }
+        };
+        let expected = if triggered {
+            b"generated".as_slice()
+        } else {
+            b"fallback"
+        };
+        host.fail_write_after(rt.context().shine_dir.join("app-manifest.toml"), 0);
+        let err = install().await.unwrap_err();
+        assert!(format!("{err:#}").contains("shine app recover"), "{err:#}");
+        assert_file_bytes!(host, &path, expected);
+        if exists {
+            assert_file_bytes!(host, &backup, b"user-original");
+        }
+        super::app_recovery::recover_pending_app(&rt).await;
+        original().await;
+        assert_eq!(host.process_requests().len(), usize::from(triggered));
 
-    let ready = runtime.plan_apps(request.clone()).await.unwrap();
-    assert!(ready.is_ready());
-    for permission in [
-        PermissionV1::Filesystem {
-            access: FilesystemAccessV1::Remove,
-            path: "home:.config/demo/generated.txt".to_string(),
-        },
-        PermissionV1::Filesystem {
-            access: FilesystemAccessV1::Write,
-            path: "home:.config/demo/generated.txt.shine.bak".to_string(),
-        },
-    ] {
-        assert!(ready.permissions.required.contains(&permission));
+        assert_eq!(install().await.unwrap().lifecycle.summary().failed, 0);
+        assert_file_bytes!(host, &path, expected);
+        assert_eq!(
+            app_manifest(&rt).await.entries[0].backup.as_ref(),
+            exists.then_some(&backup)
+        );
+        if !triggered {
+            let rollback = crate::action::managed_file_rollback_path(&path);
+            host.put_file(&rollback, b"unrelated".to_vec());
+            assert!(rt.plan_apps(request.clone()).await.unwrap().is_ready());
+            install().await.unwrap();
+            assert_eq!(host.read(&rollback).await.unwrap(), b"unrelated");
+            host.remove_file(&rollback).await.unwrap();
+        }
+        let remove = app_request(LifecycleOperation::Uninstall, Some("demo"));
+        let approval = review_and_approve_app(&rt, &remove).await;
+        uninstall_with_approval(&rt, remove, &approval).await;
+        original().await;
+        assert_eq!(host.process_requests().len(), 2 * usize::from(triggered));
     }
-
-    runtime.host().put_file(&backup, b"older-backup".to_vec());
-    let blocked = runtime.plan_apps(request).await.unwrap();
-    assert!(!blocked.is_ready());
-    assert!(blocked.steps.iter().any(|step| {
-        step.action == PlanActionV1::Blocked
-            && step
-                .diagnostic_codes
-                .contains(&"app_backup_occupied".to_string())
-    }));
 }
 
 #[tokio::test]
@@ -1625,36 +1553,21 @@ async fn backup_aware_install_blocks_a_non_regular_destination() {
                 .diagnostic_codes
                 .contains(&"app_backup_source_not_regular".to_string())
     }));
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
 }
 
 #[tokio::test]
 async fn approved_backup_install_rejects_a_backup_created_after_review() {
-    let snapshot = static_copy_app_snapshot(b"desired");
-    let runtime = runtime(snapshot);
-    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
-    let backup = crate::install::backup_path(&destination);
-    runtime
-        .host()
-        .put_file(&destination, b"user-original".to_vec());
+    let (runtime, destination, backup) = app_backup_fixture();
     let request = app_request(LifecycleOperation::Install, Some("demo"));
-    let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+    let approval = review_and_approve_app(&runtime, &request).await;
     runtime.host().put_file(&backup, b"late-backup".to_vec());
 
-    let mut observer = crate::runtime::NullObserver;
-    let error = runtime
-        .install_apps_approved(request, &approval, &mut observer, &mut Interaction)
+    let error = install_app_approved(&runtime, request, &approval)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Plan"));
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
     assert_eq!(runtime.host().read(&backup).await.unwrap(), b"late-backup");
     assert_no_app_journal(&runtime).await;
 }
@@ -1879,10 +1792,7 @@ async fn rendered_uninstall_preserves_a_file_with_an_unselected_consumer() {
     assert!(!plan.steps.iter().any(|step| {
         step.resource.as_deref() == Some("rendered-output") && step.action == PlanActionV1::Remove
     }));
-    assert_eq!(
-        runtime.host().read(&rendered).await.unwrap(),
-        b"#!/bin/sh\necho shared\n"
-    );
+    assert_file_bytes!(runtime.host(), &rendered, b"#!/bin/sh\necho shared\n");
 }
 
 #[tokio::test]
@@ -1935,10 +1845,7 @@ async fn rendered_uninstall_blocks_an_occupied_rollback_when_destination_is_miss
                 .diagnostic_codes
                 .contains(&"shell_rendered_file_removal_rollback_occupied".to_string())
     }));
-    assert_eq!(
-        runtime.host().read(&rollback).await.unwrap(),
-        b"unclaimed rollback"
-    );
+    assert_file_bytes!(runtime.host(), &rollback, b"unclaimed rollback");
 }
 
 #[tokio::test]
@@ -1951,31 +1858,19 @@ async fn uninstall_retires_legacy_receipts_without_removing_historical_files() {
         let runtime = runtime(snapshot.build());
         let historic = runtime.context().home_dir.join("historical/config");
         let latest = runtime.context().home_dir.join("current/config");
-        let mut manifest = AppManifest::default();
-        for (path, bytes) in [
-            (&historic, b"old".as_slice()),
-            (&latest, b"latest".as_slice()),
-        ] {
-            runtime.host().put_file(path, bytes.to_vec());
-            manifest.entries.push(AppEntry {
-                source: if !has_source && path == &historic {
-                    "app/demo/sub/./config"
-                } else {
-                    "app/demo/sub/config"
-                }
-                .into(),
-                destination: path.clone(),
-                backup: None,
-                content_hash: crate::install::hash_content(bytes),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            });
-        }
-        manifest
-            .save(runtime.host(), &runtime.context().shine_dir)
-            .await
-            .unwrap();
+        let old_source = if has_source {
+            "app/demo/sub/config"
+        } else {
+            "app/demo/sub/./config"
+        };
+        seed_app_copies(
+            &runtime,
+            &[
+                (old_source, &historic, b"old"),
+                ("app/demo/sub/config", &latest, b"latest"),
+            ],
+        )
+        .await;
         let request = AppPlanRequest {
             purge: true,
             ..app_request(LifecycleOperation::Uninstall, Some("demo"))
@@ -1991,15 +1886,7 @@ async fn uninstall_retires_legacy_receipts_without_removing_historical_files() {
             1
         );
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        runtime
-            .uninstall_apps_approved(
-                request,
-                &approval,
-                &mut crate::runtime::NullObserver,
-                &mut Interaction,
-            )
-            .await
-            .unwrap();
+        uninstall_with_approval(&runtime, request, &approval).await;
         assert_eq!(runtime.host().read(&historic).await.unwrap(), b"old");
         assert!(
             runtime
@@ -2034,20 +1921,13 @@ async fn app_uninstall_can_use_manifest_without_original_preset() {
     runtime.host().put_file(&destination, b"installed".to_vec());
     let manifest = AppManifest {
         schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/retired/config.toml".to_string(),
-            destination,
-            backup: None,
-            content_hash: crate::install::hash_content(b"installed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
+        entries: vec![copy_entry(
+            "app/retired/config.toml",
+            &destination,
+            b"installed",
+        )],
     };
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&manifest).unwrap().into_bytes(),
-    );
+    put_raw_app_manifest(&runtime, &manifest);
 
     let plan = runtime
         .plan_apps(app_request(LifecycleOperation::Uninstall, Some("retired")))
@@ -2068,26 +1948,204 @@ async fn app_uninstall_can_use_manifest_without_original_preset() {
 }
 
 #[tokio::test]
+async fn filtered_prune_keeps_the_old_owner_when_a_generator_cannot_take_over() {
+    let json = "install_mode='json-merge'\nmanaged_keys=['mine']\n";
+    for (auto, mode, output, expected) in [
+        (false, "", None, ""),
+        (true, "", Some((7, "")), "app 'b' generator exited with 7"),
+        (true, json, Some((0, "bad")), "json-merge: source"),
+        (true, json, Some((0, "{}")), "source missing managed key"),
+        (true, json, None, "source missing managed key"),
+    ] {
+        let (mut runtime, destination, manifest) = generated_handoff(auto, mode, b"{}").await;
+        if !auto || output.is_some() {
+            runtime
+                .context_mut_for_test()
+                .env
+                .insert("ENABLE".into(), "1".into());
+        }
+        let host = runtime.host();
+        let mut batch = app_request(LifecycleOperation::Upgrade, None);
+        batch.prune_stale = true;
+        let request = runtime
+            .installed_app_upgrade(&batch, ["a".into(), "b".into()])
+            .unwrap();
+        let since = host.operations().len();
+        let plan = runtime.plan_apps(request.clone()).await;
+        if auto {
+            let error = if let Some((code, stdout)) = output {
+                let approval = approval_for(&plan.unwrap());
+                host.queue_process_output(Ok(crate::runtime::ProcessOutput {
+                    exit_code: Some(code),
+                    stdout: stdout.as_bytes().to_vec(),
+                    ..Default::default()
+                }));
+                upgrade(&runtime, request, &approval).await.unwrap_err()
+            } else {
+                plan.unwrap_err()
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        } else {
+            let plan = plan.unwrap();
+            assert!(!plan.is_ready());
+            assert!(plan.steps.iter().any(|step| step.target == "app/b"
+                && step.action == PlanActionV1::Blocked
+                && step.diagnostic_codes == ["app_destination_occupied"]));
+        }
+        assert!(!host.operations()[since..].iter().any(|op| {
+            matches!(op, HostOperation::Write(path) | HostOperation::Remove(path) if path == &destination)
+        }));
+        assert_eq!(host.read(&destination).await.unwrap(), b"old");
+        assert_eq!(app_manifest(&runtime).await, manifest);
+        assert_no_app_journal(&runtime).await;
+    }
+}
+
+#[tokio::test]
+async fn generated_update_recovers_the_previous_receipt_before_a_fresh_retry() {
+    let check_update = async |mode: &str, install: bool| {
+        // Complete the handoff with the fallback before enabling automatic updates.
+        let (mut rt, path, _) = generated_handoff(true, mode, br#"{"mine":0}"#).await;
+        let mut request = app_request(LifecycleOperation::Upgrade, None);
+        request.prune_stale = true;
+        let approval = review_and_approve_app(&rt, &request).await;
+        upgrade(&rt, request.clone(), &approval).await.unwrap();
+        if install {
+            request = app_request(LifecycleOperation::Install, Some("b"));
+        }
+        let mut manifest = app_manifest(&rt).await;
+        rt.context_mut_for_test()
+            .env
+            .insert("ENABLE".into(), "1".into());
+        let host = rt.host();
+        assert!(host.process_requests().is_empty());
+        let rollback = crate::action::managed_file_rollback_path(&path);
+        let old = host.read(&path).await.unwrap();
+        let output = |mine: u8| format!(r#"{{"mine":{mine}}}"#).into_bytes();
+        let run = async |mine: u8| {
+            let approval = review_and_approve_app(&rt, &request).await;
+            host.queue_successful_output(output(mine));
+            if install {
+                install_app_approved(&rt, request.clone(), &approval)
+                    .await
+                    .map(|r| r.lifecycle.summary().failed)
+            } else {
+                upgrade(&rt, request.clone(), &approval)
+                    .await
+                    .map(|r| r.failed)
+            }
+        };
+        let receipt = rt.context().shine_dir.join("app-manifest.toml");
+        host.fail_write_after(&receipt, 0);
+        let err = run(1).await.unwrap_err();
+        assert!(format!("{err:#}").contains("shine app recover"), "{err:#}");
+        assert_eq!(host.read(&rollback).await.unwrap(), old);
+        assert_eq!(app_manifest(&rt).await, manifest);
+        let read = async || {
+            serde_json::from_slice::<serde_json::Value>(&host.read(&path).await.unwrap()).unwrap()
+        };
+        assert_eq!(read().await, serde_json::json!({"mine":1}));
+        if !mode.is_empty() {
+            host.put_file(&path, br#"{"mine":1,"personal":3}"#.to_vec());
+        }
+        super::app_recovery::recover_pending_app(&rt).await;
+        let check = async |mine: u8, expected: &AppManifest| {
+            assert_eq!(app_manifest(&rt).await, *expected);
+            assert_no_app_journal(&rt).await;
+            assert!(host.metadata(&rollback).await.unwrap_err().is_not_found());
+            if mode.is_empty() {
+                assert_eq!(host.read(&path).await.unwrap(), output(mine));
+            } else {
+                assert_eq!(read().await, serde_json::json!({"mine":mine,"personal":3}));
+            }
+        };
+        assert_eq!(host.process_requests().len(), 1);
+        check(0, &manifest).await;
+        assert_eq!(run(2).await.unwrap(), 0);
+        let mut entry = manifest.find_by_source("app/b/data").unwrap().clone();
+        assert!(!entry.uses_env, "the handoff used the static fallback");
+        entry.uses_env = true;
+        entry.content_hash = if mode.is_empty() {
+            crate::install::hash_content(&output(2))
+        } else {
+            json_entry("data", &path, "mine", &output(2)).content_hash
+        };
+        manifest.upsert(entry);
+        check(2, &manifest).await;
+        if install {
+            let journal = rt
+                .context()
+                .shine_dir
+                .join(crate::runtime::APP_OPERATION_JOURNAL_FILE);
+            let since = host.operations().len();
+            assert_eq!(run(2).await.unwrap(), 0);
+            assert_eq!(host.process_requests().len(), 3);
+            assert!(!host.operations()[since..].iter().any(|op| {
+                matches!(op, HostOperation::Write(p) | HostOperation::Remove(p)
+                    if [&path, &receipt, &rollback, &journal].contains(&p))
+            }));
+            check(2, &manifest).await;
+            return;
+        }
+
+        // Losing a plain trigger must not replace the last good output with the fallback.
+        let mut context = rt.context().clone();
+        context.env.remove("ENABLE");
+        let disabled = CoreRuntime::new(host.clone(), context, rt.presets().clone());
+        let since = host.operations().len();
+        let plan = disabled.plan_apps(request.clone()).await.unwrap();
+        assert!(plan.steps.iter().any(|s| s.target == "app/b"
+            && s.resource.as_deref() == Some("data")
+            && s.action == PlanActionV1::Preserve));
+        assert!(plan.steps.iter().all(|s| s.action != PlanActionV1::Execute));
+        let report = upgrade(&disabled, request.clone(), &approval_for(&plan))
+            .await
+            .unwrap();
+        assert!(report.updated_categories.is_empty());
+        assert_only_reads_and_locks(&host.operations()[since..]);
+        check(2, &manifest).await;
+
+        host.put_file(&rollback, b"local".to_vec());
+        let plan = rt.plan_apps(request).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, "app_update_rollback_occupied");
+        assert_eq!(host.read(&rollback).await.unwrap(), b"local");
+        assert_eq!(host.process_requests().len(), 2);
+    };
+    for mode in ["", "install_mode='json-merge'\nmanaged_keys=['mine']\n"] {
+        check_update(mode, false).await;
+        check_update(mode, true).await;
+    }
+}
+
+#[tokio::test]
+async fn generated_json_handoff_requires_a_recoverable_creation() {
+    for admin in [false, true] {
+        let mode =
+            format!("install_mode='json-merge'\nmanaged_keys=['mine']\nrequires_admin={admin}\n");
+        let (rt, path, _) = generated_handoff(true, &mode, br#"{"mine":1}"#).await;
+        let mut request = app_request(LifecycleOperation::Upgrade, None);
+        request.prune_stale = true;
+        let expected = if admin {
+            "app_admin_json_handoff_unsupported"
+        } else {
+            rt.host().put_file(
+                crate::action::managed_file_rollback_path(&path),
+                b"local".to_vec(),
+            );
+            "app_update_rollback_occupied"
+        };
+        let plan = rt.plan_apps(request).await.unwrap();
+        assert!(!plan.is_ready());
+        assert_plan_diagnostic(&plan, expected);
+    }
+}
+
+#[tokio::test]
 async fn approved_app_upgrade_prune_journals_stale_static_copy_removal() {
     let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded).build());
-    let destination = runtime.context().home_dir.join(".config/demo/config.toml");
+    let (destination, _) = seed_static_copy_app(&runtime, b"managed", None).await;
     let rollback = crate::action::managed_file_rollback_path(&destination);
-    runtime.host().put_file(&destination, b"managed".to_vec());
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.toml".to_string(),
-            destination: destination.clone(),
-            backup: None,
-            content_hash: crate::install::hash_content(b"managed"),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
     let request = AppPlanRequest {
         prune_stale: true,
         ..app_request(LifecycleOperation::Upgrade, None)
@@ -2125,59 +2183,71 @@ async fn approved_app_upgrade_prune_journals_stale_static_copy_removal() {
 
 #[tokio::test]
 async fn prune_only_upgrade_reviews_and_runs_the_hook_once() {
-    let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded)
+    for interrupt_cleanup in [false, true] {
+        let runtime = runtime(PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file("app/demo/shine.toml", b"metadata_schema_version=2\ndest='~/demo'\npost_upgrade={command='reload'}\n[permissions]\nschema_version=1\ncommands=['reload']\n[[files]]\nsource='keep'\n".to_vec())
         .file("app/demo/keep", b"keep".to_vec()).build());
-    let mut manifest = AppManifest::default();
-    for name in ["keep", "retired"] {
-        let destination = runtime.context().home_dir.join("demo").join(name);
-        runtime
-            .host()
-            .put_file(&destination, name.as_bytes().to_vec());
-        manifest.upsert(AppEntry {
-            source: format!("app/demo/{name}"),
-            destination,
-            backup: None,
-            content_hash: crate::install::hash_content(name.as_bytes()),
-            install_strategy: crate::install::AppInstallStrategy::Copy,
-            uses_env: false,
-            requires_admin: false,
-        });
-    }
-    manifest
-        .save(runtime.host(), &runtime.context().shine_dir)
-        .await
-        .unwrap();
-    let req = AppPlanRequest {
-        prune_stale: true,
-        ..app_request(LifecycleOperation::Upgrade, Some("demo"))
-    };
-    for expect_hook in [true, false] {
-        let plan = runtime.plan_apps(req.clone()).await.unwrap();
-        assert_eq!(
-            plan.steps.iter().any(|s| s.target == "app/demo"
-                && s.resource.as_deref() == Some("hook:0")
-                && s.action == PlanActionV1::Execute),
-            expect_hook
-        );
-        if expect_hook {
-            runtime
-                .host()
-                .queue_process_output(Ok(crate::runtime::ProcessOutput {
-                    exit_code: Some(0),
-                    ..Default::default()
-                }));
+        let dir = runtime.context().home_dir.join("demo");
+        seed_app_copies(
+            &runtime,
+            &[
+                ("app/demo/keep", &dir.join("keep"), b"keep"),
+                ("app/demo/retired", &dir.join("retired"), b"retired"),
+            ],
+        )
+        .await;
+        let req = AppPlanRequest {
+            prune_stale: true,
+            ..app_request(LifecycleOperation::Upgrade, Some("demo"))
+        };
+        for expect_hook in [true, false] {
+            let plan = runtime.plan_apps(req.clone()).await.unwrap();
+            assert_eq!(
+                plan.steps.iter().any(|s| s.target == "app/demo"
+                    && s.resource.as_deref() == Some("hook:0")
+                    && s.action == PlanActionV1::Execute),
+                expect_hook
+            );
+            if expect_hook && interrupt_cleanup {
+                runtime.host().fail_remove_after(
+                    runtime
+                        .context()
+                        .shine_dir
+                        .join(crate::runtime::APP_OPERATION_JOURNAL_FILE),
+                    0,
+                );
+            } else if expect_hook {
+                runtime.host().queue_successful_output(b"");
+            }
+            let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
+            let start = runtime.host().operations().len();
+            let result = upgrade(&runtime, req.clone(), &approval).await;
+            if expect_hook && interrupt_cleanup {
+                let message = format!("{:#}", result.unwrap_err());
+                for hint in [
+                    "App changes started for app/demo",
+                    "post-upgrade hooks did not run",
+                    "shine app recover",
+                ] {
+                    assert!(message.contains(hint), "{message}");
+                }
+                let plan = runtime.plan_app_operation_recovery().await.unwrap();
+                runtime
+                    .recover_app_operation_approved(&approval_for(&plan))
+                    .await
+                    .unwrap();
+                assert_no_app_journal(&runtime).await;
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                runtime.host().operations()[start..]
+                    .iter()
+                    .filter(|op| matches!(op, HostOperation::Run { .. }))
+                    .count(),
+                usize::from(expect_hook && !interrupt_cleanup)
+            );
         }
-        let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-        let start = runtime.host().operations().len();
-        upgrade(&runtime, req.clone(), &approval).await.unwrap();
-        assert_eq!(
-            runtime.host().operations()[start..]
-                .iter()
-                .filter(|op| matches!(op, HostOperation::Run { .. }))
-                .count(),
-            usize::from(expect_hook)
-        );
     }
 }
 
@@ -2187,30 +2257,9 @@ async fn approved_app_upgrade_prune_journals_stale_json_keys() {
     let destination = runtime.context().home_dir.join(".config/demo/config.json");
     let current = br#"{"proxy":{"mode":"managed"},"theme":"dark"}"#;
     let managed_source = br#"{"proxy":{"mode":"managed"}}"#;
-    let managed_keys = vec!["proxy".to_string()];
     runtime.host().put_file(&destination, current.to_vec());
-    AppManifest {
-        schema_version: APP_MANIFEST_SCHEMA_VERSION,
-        entries: vec![AppEntry {
-            source: "app/demo/config.json".to_string(),
-            destination: destination.clone(),
-            backup: None,
-            content_hash: crate::runtime::managed_json::managed_json_hash(
-                managed_source,
-                &managed_keys,
-            )
-            .unwrap(),
-            install_strategy: crate::install::AppInstallStrategy::JsonMerge {
-                managed_keys,
-                personal_keys: Default::default(),
-            },
-            uses_env: false,
-            requires_admin: false,
-        }],
-    }
-    .save(runtime.host(), &runtime.context().shine_dir)
-    .await
-    .unwrap();
+    let entry = json_entry("config.json", &destination, "proxy", managed_source);
+    save_app_receipt(&runtime, entry).await;
     let request = AppPlanRequest {
         prune_stale: true,
         ..app_request(LifecycleOperation::Upgrade, None)
@@ -2234,45 +2283,16 @@ async fn approved_app_uninstall_journals_static_managed_removal() {
     let destination = runtime.context().home_dir.join(".config/demo/config.toml");
     let rollback = crate::action::managed_file_rollback_path(&destination);
     runtime.host().put_file(&destination, b"managed".to_vec());
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/config.toml".to_string(),
-                destination: destination.clone(),
-                backup: None,
-                content_hash: crate::install::hash_content(b"managed"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            }],
-        })
-        .unwrap()
-        .into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"managed", None);
     let request = app_request(LifecycleOperation::Uninstall, Some("demo"));
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(plan.is_ready());
-    for access in [FilesystemAccessV1::Write, FilesystemAccessV1::Remove] {
-        assert!(
-            plan.permissions
-                .required
-                .contains(&PermissionV1::Filesystem {
-                    access,
-                    path: review_path(runtime.context(), &rollback),
-                })
-        );
-    }
+    assert_file_permissions(&runtime, &plan, &[(Write, &rollback), (Remove, &rollback)]);
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     let kind = single_approved_action(&runtime, &request, &plan, &approval).await;
     assert!(matches!(kind, ActionKindV1::RemoveManagedFile { .. }));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(report.lifecycle.summary().changed, 1);
     assert!(runtime.host().read(&destination).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
@@ -2290,23 +2310,7 @@ async fn approved_app_uninstall_journals_backup_restoration() {
     let rollback = crate::action::managed_file_rollback_path(&destination);
     runtime.host().put_file(&destination, b"managed".to_vec());
     runtime.host().put_file(&backup, b"user-original".to_vec());
-    runtime.host().put_file(
-        runtime.context().shine_dir.join("app-manifest.toml"),
-        toml::to_string(&AppManifest {
-            schema_version: APP_MANIFEST_SCHEMA_VERSION,
-            entries: vec![AppEntry {
-                source: "app/demo/config.toml".to_string(),
-                destination: destination.clone(),
-                backup: Some(backup.clone()),
-                content_hash: crate::install::hash_content(b"managed"),
-                install_strategy: crate::install::AppInstallStrategy::Copy,
-                uses_env: false,
-                requires_admin: false,
-            }],
-        })
-        .unwrap()
-        .into_bytes(),
-    );
+    put_copy_receipt(&runtime, &destination, b"managed", Some(backup.clone()));
     let request = app_request(LifecycleOperation::Uninstall, Some("demo"));
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
     assert!(plan.is_ready());
@@ -2327,19 +2331,12 @@ async fn approved_app_uninstall_journals_backup_restoration() {
         ActionKindV1::RemoveManagedFileWithBackup { .. }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(
         report.files[0].action,
         crate::runtime::AppFileAction::Restored
     );
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
     assert_no_app_journal(&runtime).await;
@@ -2371,11 +2368,7 @@ async fn approved_privileged_app_uninstall_journals_static_copy_removal() {
         }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(
         report.files[0].action,
         crate::runtime::AppFileAction::Removed
@@ -2430,19 +2423,12 @@ async fn approved_privileged_forced_app_uninstall_journals_backup_restoration() 
         }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(
         report.files[0].action,
         crate::runtime::AppFileAction::ForceRestored
     );
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
     let operations = runtime.host().operations();
@@ -2475,11 +2461,7 @@ async fn approved_forced_app_uninstall_journals_modified_static_copy_removal() {
     let kind = single_approved_action(&runtime, &request, &plan, &approval).await;
     assert!(matches!(kind, ActionKindV1::ForceRemoveManagedFile { .. }));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(
         report.files[0].action,
         crate::runtime::AppFileAction::ForceRemoved
@@ -2514,19 +2496,12 @@ async fn approved_forced_app_uninstall_journals_backup_restoration() {
         }
     ));
 
-    let mut observer = crate::runtime::NullObserver;
-    let report = runtime
-        .uninstall_apps_approved(request, &approval, &mut observer, &mut Interaction)
-        .await
-        .unwrap();
+    let report = uninstall_with_approval(&runtime, request, &approval).await;
     assert_eq!(
         report.files[0].action,
         crate::runtime::AppFileAction::ForceRestored
     );
-    assert_eq!(
-        runtime.host().read(&destination).await.unwrap(),
-        b"user-original"
-    );
+    assert_file_bytes!(runtime.host(), &destination, b"user-original");
     assert!(runtime.host().read(&backup).await.is_err());
     assert!(runtime.host().read(&rollback).await.is_err());
 }
@@ -2577,9 +2552,9 @@ async fn app_cache_cleanup_respects_initial_receipts_and_continues_other_removal
         let report = runtime
             .uninstall_apps_approved(
                 request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &approval_for(&plan),
                 &mut crate::runtime::NullObserver,
-                &mut DenyAdmin,
+                &mut AdminReview::default(),
             )
             .await
             .unwrap();
@@ -2589,10 +2564,7 @@ async fn app_cache_cleanup_respects_initial_receipts_and_continues_other_removal
             b"edited cache",
             "{case}"
         );
-        assert_eq!(
-            runtime.host().read(&cached).await.unwrap(),
-            b"same category"
-        );
+        assert_file_bytes!(runtime.host(), &cached, b"same category");
         match case {
             "clean" => assert!(runtime.host().read(&file).await.is_err()),
             "backup" => {
@@ -2713,25 +2685,13 @@ async fn app_cache_writes_follow_review_and_respect_sys_claims() {
         |s| s.resource.as_deref() == Some("preset-cache:config.toml")
             && s.action == PlanActionV1::None
     ));
-    runtime
-        .install_apps_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            &mut crate::runtime::NullObserver,
-            &mut Interaction,
-        )
+    install_app_approved(&runtime, request.clone(), &approval_for(&plan))
         .await
         .unwrap();
     assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
     request.force = true;
     let plan = runtime.plan_apps(request.clone()).await.unwrap();
-    runtime
-        .install_apps_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            &mut crate::runtime::NullObserver,
-            &mut Interaction,
-        )
+    install_app_approved(&runtime, request.clone(), &approval_for(&plan))
         .await
         .unwrap();
     assert_eq!(runtime.host().read(&file).await.unwrap(), b"local");
@@ -2756,7 +2716,7 @@ async fn app_cache_writes_follow_review_and_respect_sys_claims() {
     upgrade(
         &runtime,
         app_request(LifecycleOperation::Upgrade, Some("demo")),
-        &PlanApprovalV1::for_reviewed_plan(&upgrade_plan).unwrap(),
+        &approval_for(&upgrade_plan),
     )
     .await
     .unwrap();
@@ -2795,7 +2755,7 @@ async fn app_cache_cleanup_keeps_nested_overlay_and_unverified_categories() {
     runtime
         .uninstall_apps_approved(
             request,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &approval_for(&plan),
             &mut crate::runtime::NullObserver,
             &mut Interaction,
         )
@@ -2827,13 +2787,7 @@ async fn historical_app_checkout_and_redirected_cache_never_receive_new_files() 
         request.force = true;
         let plan = runtime.plan_apps(request.clone()).await.unwrap();
         assert_plan_diagnostic(&plan, "app_cache_retained_for_unknown_ownership");
-        runtime
-            .install_apps_approved(
-                request,
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-                &mut crate::runtime::NullObserver,
-                &mut Interaction,
-            )
+        install_app_approved(&runtime, request, &approval_for(&plan))
             .await
             .unwrap();
         assert!(

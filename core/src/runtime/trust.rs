@@ -138,7 +138,7 @@ impl<H> CoreRuntime<H> {
             output.push(self.requirement(
                 &target,
                 TrustCapabilityV1::AppHook,
-                category_paths.iter().copied(),
+                &category_paths,
                 permissions_declared,
                 permissions.clone(),
             )?);
@@ -148,7 +148,7 @@ impl<H> CoreRuntime<H> {
             output.push(self.requirement(
                 &target,
                 TrustCapabilityV1::AppGenerator,
-                category_paths.iter().copied(),
+                &category_paths,
                 permissions_declared,
                 permissions.clone(),
             )?);
@@ -158,7 +158,7 @@ impl<H> CoreRuntime<H> {
             output.push(self.requirement(
                 &target,
                 TrustCapabilityV1::AppArtifact,
-                category_paths.iter().copied(),
+                &category_paths,
                 permissions_declared,
                 permissions,
             )?);
@@ -176,7 +176,7 @@ impl<H> CoreRuntime<H> {
         Ok(vec![self.requirement(
             &format!("sys/profile/{os_id}"),
             TrustCapabilityV1::SysProfileCode,
-            category_paths(self, &format!("sys/{os_id}/")),
+            &category_paths(self, &format!("sys/{os_id}/")),
             false,
             PermissionSetV1::default(),
         )?])
@@ -199,7 +199,7 @@ impl<H> CoreRuntime<H> {
             output.push(self.requirement(
                 &target,
                 TrustCapabilityV1::SysBootstrapScript,
-                category_paths.iter().copied(),
+                &category_paths,
                 permissions_declared,
                 permissions.clone(),
             )?);
@@ -216,7 +216,7 @@ impl<H> CoreRuntime<H> {
             output.push(self.requirement(
                 &target,
                 TrustCapabilityV1::SysProfileCode,
-                category_paths.iter().copied(),
+                &category_paths,
                 permissions_declared,
                 permissions,
             )?);
@@ -240,7 +240,7 @@ impl<H> CoreRuntime<H> {
         Ok(vec![self.requirement(
             &target,
             TrustCapabilityV1::ShellCommand,
-            category_paths,
+            &category_paths,
             permissions_declared,
             permissions,
         )?])
@@ -322,15 +322,14 @@ impl<H> CoreRuntime<H> {
             }))
     }
 
-    fn requirement<'a>(
+    fn requirement(
         &self,
         target: &str,
         capability: TrustCapabilityV1,
-        paths: impl IntoIterator<Item = &'a str>,
+        paths: &[&str],
         permissions_declared: bool,
         permissions: PermissionSetV1,
     ) -> Result<TrustRequirementV1> {
-        let paths = paths.into_iter().collect::<BTreeSet<_>>();
         if self.context().overlay_source == super::OverlaySource::Unverified
             && paths.iter().any(|path| self.presets().is_overlay(path))
         {
@@ -338,7 +337,7 @@ impl<H> CoreRuntime<H> {
                 "unverified managed overlay; review the Git source and run 'shine preset pull' before using its code"
             );
         }
-        let mut code_digest = self.presets().code_digest_v1(paths.iter().copied())?;
+        let mut code_digest = self.presets().sorted_code_digest(paths)?;
         let mut development_source = development_source(self, paths.iter().copied())?;
         if let Some(categories) = &self.context().implicit_cache_categories
             && (target.starts_with("app/") || target.starts_with("shell/"))
@@ -488,9 +487,8 @@ fn external_profile_base<H>(runtime: &CoreRuntime<H>, os_id: &str) -> bool {
 fn category_paths<'a, H>(runtime: &'a CoreRuntime<H>, prefix: &str) -> Vec<&'a str> {
     runtime
         .presets()
-        .paths()
-        .filter(|path| path.starts_with(prefix))
-        .map(String::as_str)
+        .files_with_prefix(prefix)
+        .map(|(path, _)| path)
         .collect()
 }
 

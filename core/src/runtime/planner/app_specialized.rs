@@ -22,8 +22,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .next()
             .with_context(|| format!("app preset category not found: {}", request.category))?;
         let candidates = select_refresh_files(&category, request.file.as_deref())?;
-        let (manifest, manifest_bytes) =
-            load_app_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, manifest_bytes) = self.planned_app_manifest().await?;
         let selected = self.select_installed_refresh_files(
             &category,
             candidates,
@@ -128,13 +127,18 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await?;
             let current = read_optional(self.host(), destination).await?;
-            if let Some(code) = strategy_conflict(
-                entry,
-                &file.install_strategy,
-                destination,
-                current.as_deref(),
-                None,
-            ) {
+            if let Some(code) = file
+                .privilege_conflict(entry, current.as_deref())
+                .or_else(|| {
+                    strategy_conflict(
+                        entry,
+                        &file.install_strategy,
+                        destination,
+                        current.as_deref(),
+                        None,
+                    )
+                })
+            {
                 steps.push(
                     PlanStepV1::new(
                         format!("app/{}", request.category),
@@ -157,6 +161,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &request.input_versions,
                 category.permissions.as_ref(),
                 generator,
+                file,
                 &mut state,
                 &mut permissions,
             )?;

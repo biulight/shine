@@ -91,6 +91,14 @@ pub(crate) async fn print_info(
         if let Some(hint) = crate::status::manual_generator_hint(inspection) {
             println!("       {hint}");
         }
+        if inspection.status == FileStatus::UpdateAvail
+            && inspection.manual.is_none()
+            && inspection.assessment_diagnostic == Some("app_personal_keys_only")
+        {
+            println!(
+                "       Upgrade updates only the installation record for personal settings. No file is required."
+            );
+        }
         if diff {
             crate::info::print_app_inspection_diff(config, inspection).await?;
         }
@@ -302,7 +310,14 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
         summary.push(format!("{manual} for manual export"));
     }
     if conflicts > 0 {
-        let label = if conflicts == 1 {
+        let label = if files.iter().any(|f| {
+            matches!(
+                f.assessment_diagnostic,
+                Some("app_recreation_privilege_changed" | "app_strategy_privilege_changed")
+            )
+        }) {
+            "blocked"
+        } else if conflicts == 1 {
             "destination occupied"
         } else {
             "destinations occupied"
@@ -328,19 +343,27 @@ fn print_app_info_summary(files: &[&AppFileInspection], category: &str) {
         println!("  {}", colors::dim(&hint));
     }
 
+    let target_arg = crate::shell_quote::command_arg(&format!("app/{category}"));
     if !controls
         && files
             .iter()
             .any(|file| !reviewable_personal_keys(file).is_empty())
     {
-        let target = crate::shell_quote::command_arg(&format!("app/{category}"));
-        println!("  To review personal settings: shine upgrade {target} --review-keys");
+        println!("  To review personal settings: shine upgrade {target_arg} --review-keys");
     }
 
     if files.iter().any(|file| file.category_install_blocked) {
+        if !controls
+            && files
+                .iter()
+                .any(|file| file.assessment_diagnostic == Some("app_restore_requires_upgrade"))
+        {
+            println!(
+                "  Review restoration of missing files or missing managed keys with `shine upgrade {target_arg}`."
+            );
+        }
         return;
     }
-    let target_arg = crate::shell_quote::command_arg(&format!("app/{category}"));
     let install = format!("shine install {target_arg}");
     let restorable = files.iter().any(|file| {
         file.status == FileStatus::Missing

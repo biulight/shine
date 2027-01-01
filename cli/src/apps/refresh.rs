@@ -221,9 +221,7 @@ impl RuntimeObserver for RefreshObserver {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::apps::{
-        handle_install_approved, handle_upgrade_installed_target_with_result_approved,
-    };
+    use crate::apps::{handle_install_approved, handle_upgrade_installed_target_with_result};
     use crate::status::{FileStatus, build_app_rows_with_lifecycle_options};
     use std::os::unix::fs::PermissionsExt;
     use tokio::fs;
@@ -287,7 +285,7 @@ generator = {{ script = "first.sh", env = [{{ source = 'SOURCE_URL', sensitivity
             )
             .await
             .unwrap();
-            write_generator(&app_dir, stem).await;
+            write_generator(&app_dir, stem, root).await;
         }
         crate::trust::grant_current_for_test(&config, "app/sample").await;
         config
@@ -302,10 +300,7 @@ generator = {{ script = "first.sh", env = [{{ source = 'SOURCE_URL', sensitivity
     }
 
     async fn assert_generator_runs(config: &Config, generator: &str, count: usize) {
-        let path = config
-            .presets_dir()
-            .join("app/sample")
-            .join(format!("{generator}.runs"));
+        let path = config.shine_dir().join(format!("{generator}.runs"));
         assert_eq!(
             fs::read(&path).await.unwrap(),
             vec![b'x'; count],
@@ -314,13 +309,13 @@ generator = {{ script = "first.sh", env = [{{ source = 'SOURCE_URL', sensitivity
         );
     }
 
-    async fn write_generator(app_dir: &Path, stem: &str) {
+    async fn write_generator(app_dir: &Path, stem: &str, counters: &Path) {
         let path = app_dir.join(format!("{stem}.sh"));
         fs::write(
             &path,
             format!(
                 "#!/bin/sh\nprintf x >> '{counter}'\ncat '{payload}'\n",
-                counter = app_dir.join(format!("{stem}.runs")).display(),
+                counter = counters.join(format!("{stem}.runs")).display(),
                 payload = app_dir.join(format!("{stem}.payload")).display()
             ),
         )
@@ -377,12 +372,10 @@ generator = {{ script = "first.sh", env = [{{ source = 'SOURCE_URL', sensitivity
         assert_eq!(rows[0].file_status, FileStatus::GeneratorNotEvaluated);
         assert!(!rows[0].upgrade_available);
         let mut separator = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
+        let (report, _) = handle_upgrade_installed_target_with_result(
             &config,
             None,
             false,
-            false,
-            true,
             false,
             &mut separator,
         )
@@ -450,6 +443,31 @@ generator = {{ script = "first.sh", env = [{{ source = 'SOURCE_URL', sensitivity
         );
         assert!(!root.join("dest/first.txt").exists());
         assert_generator_runs(&config, "first", 1).await;
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generated_install_rechecks_the_source_before_publication() {
+        let root = crate::test_support::make_temp_dir("shine-generator-source").await;
+        let config = write_fixture(&root, false).await;
+        let preset = config.presets_dir().join("app/sample");
+        write_generator(&preset, "first", &preset).await;
+        crate::trust::grant_current_for_test(&config, "app/sample").await;
+        let error = handle_install_approved(&config, Some("sample"), false, false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("preset source changed after review"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(preset.join("first.runs")).await.unwrap(), b"x");
+        for file in [
+            "dest/first.txt",
+            "app-manifest.toml",
+            "app-operation-journal.toml",
+        ] {
+            assert!(!root.join(file).try_exists().unwrap());
+        }
         fs::remove_dir_all(root).await.unwrap();
     }
 

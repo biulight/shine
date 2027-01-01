@@ -747,7 +747,6 @@ commands = ["sh"]
 "#
             .to_vec(),
         );
-        source.put_file("/repo/sys/demo/managed.txt", b"managed\n".to_vec());
         source.put_file("/repo/sys/demo/install.sh", b"#!/bin/sh\n".to_vec());
 
         let report = linux_plan(&source, "sys/demo").await;

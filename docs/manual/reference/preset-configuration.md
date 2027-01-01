@@ -46,6 +46,10 @@ not accept this structured form.
 Applies to Shell `files.runtime` and App script hooks, generators, and artifacts. Sys installers
 have no `runtime` field. Bun Shell entries cannot use `needs_source = true`.
 
+On Windows, each App generator, script hook, or artifact can have up to 32 processes running
+at once, including the script itself and its descendants. Limit parallel workers accordingly.
+Shine stops any remaining generator processes when the generator finishes.
+
 For Bun installation and language behavior, use the [Bun documentation](https://bun.sh/docs).
 For registry packages in external presets, follow [locked dependencies](../guides/author-presets.md#use-locked-packages-in-external-bun-presets).
 

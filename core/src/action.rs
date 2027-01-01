@@ -596,6 +596,20 @@ impl DeclarativeActionV1 {
         validate_identity("action", &self.action_id)?;
         validate_identity("target", &self.target)?;
         validate_identity("resource", &self.resource)?;
+        if matches!(
+            self.rollback,
+            RollbackSupportV1::RemoveRecreatedIfUnchanged { .. }
+                | RollbackSupportV1::RestoreEditedCopy { .. }
+                | RollbackSupportV1::RestoreAppStrategy { .. }
+        ) && !self
+            .target
+            .strip_prefix("app/")
+            .is_some_and(crate::install::manifest::valid_receipt_segment)
+        {
+            return Err(ActionIrError::Invalid(
+                "App receipt rollback requires an App target".into(),
+            ));
+        }
         contracts::validate(&self.kind, &self.rollback)
     }
 }
@@ -971,7 +985,24 @@ pub enum ActionProvenanceV1 {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum RollbackSupportV1 {
     RemoveCreatedIfUnchanged,
+    /// The destination was absent but an existing App receipt still owns it.
+    RemoveRecreatedIfUnchanged {
+        previous_hash: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_backup: Option<PathBuf>,
+        previous_uses_env: bool,
+    },
+    /// The file hashes identify whole bytes. JSON receipts identify only their owned keys.
+    RestoreAppStrategy {
+        previous: Box<crate::install::AppEntry>,
+        desired: Box<crate::install::AppEntry>,
+    },
     RestoreBackupIfUnchanged,
+    /// The approved bytes to restore are distinct from the previous Copy receipt.
+    RestoreEditedCopy {
+        previous_hash: u64,
+        previous_uses_env: bool,
+    },
     RestorePreviousIfUnchanged,
     RestoreRelocatedPreviousIfUnchanged,
     RestorePreviousWithBackupIfUnchanged,
@@ -991,7 +1022,9 @@ pub enum RollbackSupportV1 {
     RestorePreviousSysProfileBlocksIfUnchanged,
     RestorePreviousShellRenderedFileIfUnchanged,
     RestoreRemovedShellRenderedFileIfUnchanged,
-    Unsupported { reason_code: String },
+    Unsupported {
+        reason_code: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

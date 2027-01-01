@@ -26,7 +26,7 @@ mod upgrade;
 use outcome::{AppFileOutcome, AppFileReportContext, RefreshChange};
 
 use super::metadata_diagnostic::{MetadataDiagnosticError, MetadataDiagnosticKind};
-use crate::action::{ActionIrV1, ActionKindV1};
+use crate::action::{ActionIrV1, ActionKindV1, DeclarativeActionV1};
 use crate::env::EnvVarSpec;
 use crate::install::file_ops::{
     InstallOutcome, UninstallOutcome, install_bytes_with_host, uninstall_entry_with_host,
@@ -37,7 +37,7 @@ use crate::lifecycle::{
     LifecycleEffect, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
 };
 use crate::permission::PermissionDeclarationV1;
-use crate::plan::{PermissionV1, PlanActionV1, PlanApprovalV1, PlanV1};
+use crate::plan::{PermissionV1, PlanActionV1, PlanApprovalV1, PlanStepKindV1, PlanV1};
 use crate::runtime::{
     AppFileInspection, CoreRuntime, FileSystemHost, FileSystemObservationHost, InspectionChange,
     InspectionFileStatus, PrivilegedFileSystemHost, ProcessHost, ProcessIo, ProcessRequest,
@@ -45,6 +45,7 @@ use crate::runtime::{
 };
 use crate::trust::TrustCapabilityV1;
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
@@ -122,9 +123,40 @@ pub struct AppFile {
     pub generator: Option<AppGenerator>,
 }
 
+impl AppInstallStrategy {
+    pub(super) fn non_regular_diagnostic(&self) -> &'static str {
+        if self.is_copy() {
+            "app_copy_destination_not_regular"
+        } else {
+            "app_json_destination_not_regular"
+        }
+    }
+}
+
 impl AppFile {
     pub(super) fn is_static_copy(&self) -> bool {
         self.generator.is_none() && self.install_strategy.is_copy()
+    }
+
+    pub(super) fn plan_steps<'a>(
+        &self,
+        plan: &'a PlanV1,
+        target: &str,
+    ) -> impl Iterator<Item = &'a crate::plan::PlanStepV1> {
+        let source = self.source_rel.to_string_lossy();
+        plan.steps
+            .iter()
+            .filter(move |s| s.target == target && s.resource.as_deref() == Some(source.as_ref()))
+    }
+
+    pub(super) fn update_kind<'a>(
+        &self,
+        plan: &'a PlanV1,
+        target: &str,
+    ) -> Option<&'a PlanStepKindV1> {
+        self.plan_steps(plan, target)
+            .find(|step| step.action == PlanActionV1::Update)
+            .and_then(|step| step.kind.as_ref())
     }
 
     pub(super) fn logical_source(&self, category: &str) -> String {
@@ -142,6 +174,13 @@ impl AppEntry {
 }
 
 impl AppManifest {
+    fn matching_entry_mut(&mut self, entry: &AppEntry) -> Result<&mut AppEntry> {
+        self.entries
+            .iter_mut()
+            .find(|e| *e == entry)
+            .context("missing App receipt")
+    }
+
     pub(super) fn installed_categories(
         &self,
         secrets: &super::secret_files::SecretStore,
@@ -364,20 +403,24 @@ struct AssessedAppFile {
 }
 
 impl AssessedAppFile {
-    fn unchanged_privileged_copy(&self, plan: &PlanV1) -> bool {
-        if !self.file.requires_admin
-            || self.file.generator.is_some()
-            || !self.file.install_strategy.is_copy()
-        {
+    fn uses_env(&self) -> bool {
+        matches!(self.content, AppContentAssessment::Generated(_))
+            || self.file.transforms.iter().any(|v| v == "template")
+    }
+
+    fn unchanged_by_plan(&self, plan: &PlanV1) -> bool {
+        let upgrade = plan.operation == crate::plan::PlanOperationV1::Upgrade;
+        if self.file.generator.is_some() {
+            if !upgrade || self.defers_manual_refresh(plan) {
+                return false;
+            }
+        } else if !self.file.requires_admin || (!upgrade && !self.file.install_strategy.is_copy()) {
             return false;
         }
         let target = format!("app/{}", self.category.name);
-        let resource = self.file.source_rel.display().to_string();
-        plan.steps.iter().any(|step| {
-            step.target == target
-                && step.resource.as_deref() == Some(&resource)
-                && step.action == PlanActionV1::None
-        })
+        self.file
+            .plan_steps(plan, &target)
+            .any(|step| step.action == PlanActionV1::None)
     }
 
     fn keeps_personal_file(&self, manifest: &AppManifest) -> bool {
@@ -390,6 +433,7 @@ impl AssessedAppFile {
 #[derive(Clone, Debug)]
 enum AppContentAssessment {
     Ready(Vec<u8>),
+    Generated(Vec<u8>),
     NotEvaluated,
     TrustRequired { error: String },
     EvaluationFailed { error: String },
@@ -398,7 +442,7 @@ enum AppContentAssessment {
 impl AppContentAssessment {
     fn bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Ready(bytes) => Some(bytes),
+            Self::Ready(bytes) | Self::Generated(bytes) => Some(bytes),
             Self::NotEvaluated | Self::TrustRequired { .. } | Self::EvaluationFailed { .. } => None,
         }
     }
@@ -406,13 +450,13 @@ impl AppContentAssessment {
     fn error(&self) -> Option<&str> {
         match self {
             Self::TrustRequired { error } | Self::EvaluationFailed { error } => Some(error),
-            Self::Ready(_) | Self::NotEvaluated => None,
+            Self::Ready(_) | Self::Generated(_) | Self::NotEvaluated => None,
         }
     }
 
     fn diagnostic(&self) -> Option<&'static str> {
         match self {
-            Self::Ready(_) => None,
+            Self::Ready(_) | Self::Generated(_) => None,
             Self::NotEvaluated => Some("app_generator_not_evaluated"),
             Self::TrustRequired { .. } => Some("app_generator_trust_required"),
             Self::EvaluationFailed { .. } => Some("app_generator_evaluation_failed"),
@@ -421,7 +465,7 @@ impl AppContentAssessment {
 
     fn generator_status(&self) -> Option<InspectionFileStatus> {
         match self {
-            Self::Ready(_) => None,
+            Self::Ready(_) | Self::Generated(_) => None,
             Self::NotEvaluated => Some(InspectionFileStatus::GeneratorNotEvaluated),
             Self::TrustRequired { .. } => Some(InspectionFileStatus::GeneratorTrustRequired),
             Self::EvaluationFailed { .. } => Some(InspectionFileStatus::GeneratorEvaluationFailed),
@@ -437,6 +481,9 @@ enum AppAssessmentPolicy<'a> {
     InspectEvaluated,
 }
 
+const APP_RECOVERY_HINT: &str =
+    "Review the interrupted operation with `shine app recover` before retrying.";
+
 fn plan_preserves_app_file(plan: &PlanV1, target: &str, resource: &str) -> bool {
     plan.steps.iter().any(|step| {
         step.target == target
@@ -445,16 +492,42 @@ fn plan_preserves_app_file(plan: &PlanV1, target: &str, resource: &str) -> bool 
     })
 }
 
+pub(super) struct AppActions {
+    pub(super) files: Vec<ActionIrV1>,
+    pub(super) changed: BTreeSet<String>,
+}
+
 pub(super) struct ApprovedAppInstall<'a> {
-    plan: &'a PlanV1,
-    approval: &'a PlanApprovalV1,
-    action_irs: Vec<ActionIrV1>,
+    pub(super) replace_managed: bool,
+    pub(super) reviewed_targets: &'a BTreeMap<String, Vec<u8>>,
+    pub(super) plan: &'a PlanV1,
+    pub(super) approval: &'a PlanApprovalV1,
+    pub(super) action_irs: Vec<ActionIrV1>,
+}
+
+impl ApprovedAppInstall<'_> {
+    fn take_action(&mut self, target: &str, resource: &str) -> Option<ActionIrV1> {
+        let index = self.action_irs.iter().position(|ir| {
+            matches!(ir.actions.as_slice(), [a] if a.target == target && a.resource == resource)
+        })?;
+        Some(self.action_irs.remove(index))
+    }
 }
 
 struct ApprovedAppUninstall<'a> {
     plan: &'a PlanV1,
     approval: &'a PlanApprovalV1,
     action_irs: Vec<ActionIrV1>,
+}
+
+impl LifecycleResultV1 {
+    fn app_target_failed(&self, target: &str) -> bool {
+        self.outcomes.iter().any(|row| {
+            row.target == target
+                && (row.status == LifecycleStatus::Failed
+                    || row.diagnostic_codes == ["app_generator_unavailable"])
+        })
+    }
 }
 
 impl AppLifecycleReport {
@@ -481,31 +554,8 @@ where
         observer: &mut impl RuntimeObserver,
         interaction: &mut impl RuntimeInteraction,
     ) -> Result<AppLifecycleReport> {
-        self.install_apps_inner(request, None, None, observer, interaction)
+        self.install_apps_inner(request, None, None, BTreeSet::new(), observer, interaction)
             .await
-    }
-
-    pub(crate) async fn install_apps_with_approved_actions(
-        &self,
-        request: AppLifecycleRequest,
-        plan: &PlanV1,
-        approval: &PlanApprovalV1,
-        action_irs: Vec<ActionIrV1>,
-        observer: &mut impl RuntimeObserver,
-        interaction: &mut impl RuntimeInteraction,
-    ) -> Result<AppLifecycleReport> {
-        self.install_apps_inner(
-            request,
-            Some(plan),
-            Some(ApprovedAppInstall {
-                plan,
-                approval,
-                action_irs,
-            }),
-            observer,
-            interaction,
-        )
-        .await
     }
 
     /// Reconcile installed resources and receipts while preserving unverified
@@ -544,51 +594,272 @@ where
         .await
     }
 
-    async fn prepare_generated_json_adoption(
+    async fn execute_app_file_write(
+        &self,
+        approved: &ApprovedAppInstall<'_>,
+        ir: ActionIrV1,
+        content: &[u8],
+    ) -> Result<super::AppOperationExecutionV1> {
+        let (plan, approval) = (approved.plan, approved.approval);
+        match ir.actions[0].kind {
+            ActionKindV1::MergeManagedJson { .. } => {
+                self.execute_app_managed_json_merge_approved(plan, approval, ir, content)
+                    .await
+            }
+            ActionKindV1::UpdateManagedFile { .. } => {
+                self.execute_app_managed_file_update_approved(plan, approval, ir, content)
+                    .await
+            }
+            ActionKindV1::CreateManagedFile { .. }
+            | ActionKindV1::CreateManagedFileWithBackup { .. } => {
+                self.execute_app_managed_file_creation_approved(plan, approval, ir, content)
+                    .await
+            }
+            _ => bail!("unexpected approved App write action"),
+        }
+    }
+
+    // A first generation or narrower ownership can change only the receipt.
+    // Never infer a successful evaluation from a static fallback.
+    async fn update_matching_app_receipt(
+        &self,
+        approved: &ApprovedAppInstall<'_>,
+        manifest: &mut AppManifest,
+        assessment: &AssessedAppFile,
+        entry: &AppEntry,
+        hash: u64,
+        effects: &mut Vec<LifecycleEffect>,
+    ) -> Result<bool> {
+        let file = &assessment.file;
+        let same_strategy = entry.install_strategy == file.install_strategy;
+        let first_generation = same_strategy
+            && hash == entry.content_hash
+            && !entry.uses_env
+            && matches!(assessment.content, AppContentAssessment::Generated(_));
+        let change_ownership = !same_strategy
+            && entry.requires_admin == file.requires_admin
+            && (file.generator.is_some()
+                || file.reduces_json_ownership(entry)
+                || entry.install_strategy.is_copy() != file.install_strategy.is_copy());
+        if entry.destination != assessment.destination || !(first_generation || change_ownership) {
+            return Ok(false);
+        }
+        let source = file.logical_source(&assessment.category.name);
+        if !entry.matches_source(&source) {
+            bail!("App source changed after approval");
+        }
+        let Some((bytes, _)) = self
+            .reviewed_app_bytes(approved, &source, &entry.destination)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let current = installed_strategy_hash(&file.install_strategy, &bytes)?;
+        // Bind the first generation before restoring missing keys or replacing a
+        // reviewed edit. Only --replace-managed admits an edited file here.
+        let repair = first_generation
+            && current != Some(hash)
+            && entry.requires_admin == file.requires_admin;
+        if !repair && current != Some(hash) {
+            return Ok(false);
+        }
+        if let Some(review) =
+            file.reviewed_json_keys(approved.plan, &format!("app/{}", assessment.category.name))
+        {
+            review.validate_destination(Some(&bytes))?;
+        }
+        if self.inspect_app_manifest().await?.entries != manifest.entries {
+            bail!("App installation records changed. Review the operation again.");
+        }
+        let saved = manifest.matching_entry_mut(entry)?;
+        saved.uses_env |= assessment.uses_env();
+        saved.content_hash = hash;
+        saved.install_strategy = file.install_strategy.clone();
+        manifest.save(&self.io(), &self.context.shine_dir).await?;
+        if repair {
+            effects.push(LifecycleEffect::ReceiptWritten);
+            self.reviewed_app_bytes(approved, &source, &entry.destination)
+                .await?;
+        }
+        Ok(!repair)
+    }
+
+    // Bind only the evaluated file effect. Recovery must never rerun the generator.
+    async fn take_app_file_action(
         &self,
         approved: &mut ApprovedAppInstall<'_>,
         assessment: &AssessedAppFile,
         manifest: &AppManifest,
-        content: &[u8],
-    ) -> Result<()> {
+        hash: u64,
+        payload: &mut Cow<'_, [u8]>,
+    ) -> Result<Option<ActionIrV1>> {
         let file = &assessment.file;
-        if file.generator.is_none() {
-            return Ok(());
-        }
         let target = format!("app/{}", assessment.category.name);
-        if !file
-            .reviewed_json_keys(approved.plan, &target)
-            .is_some_and(|review| !review.adopted.is_empty() || !review.newly_personal.is_empty())
-        {
-            return Ok(());
-        }
-        let Some(spec) = self
-            .app_json_merge_spec(
-                approved.plan,
-                manifest,
-                &assessment.category,
-                file,
-                desired_app_hash(file, content)?,
-            )
-            .await?
-        else {
-            return Ok(());
-        };
         let resource = file.source_rel.display().to_string();
-        let action = crate::action::DeclarativeActionV1::merge_managed_json(
-            format!("merge-json:{target}/{resource}"),
-            &target,
-            &resource,
-            spec,
-        );
-        approved.action_irs.push(ActionIrV1::new(
-            format!(
-                "app-json:{}:{target}/{resource}",
-                approved.plan.fingerprint()?.as_hex()
-            ),
-            vec![action],
-        ));
-        Ok(())
+        let kind = file.update_kind(approved.plan, &target);
+        if kind == Some(&PlanStepKindV1::AppMatchingReceiptUpdate) {
+            bail!("App content no longer matches the approved receipt-only update");
+        }
+        if let Some(action) = approved.take_action(&target, &resource) {
+            return Ok(Some(action));
+        }
+        let bind = |mut action: DeclarativeActionV1| {
+            let id = action.bind_generated_identity(&approved.approval.plan_fingerprint.as_hex());
+            Some(ActionIrV1::new(id, vec![action]))
+        };
+        let source = file.logical_source(&assessment.category.name);
+        let entry = manifest.find_by_source(&source);
+        let switching = entry.filter(|e| {
+            e.destination == assessment.destination
+                && e.install_strategy.is_copy() != file.install_strategy.is_copy()
+        });
+        let original = if switching.is_some()
+            || approved.plan.operation == crate::plan::PlanOperationV1::Install
+        {
+            self.reviewed_app_bytes(approved, &source, &assessment.destination)
+                .await?
+        } else {
+            None
+        };
+        if let Some(previous) = switching {
+            // Roll back to the exact previous bytes. Re-serializing a JSON subset
+            // would invalidate the old Copy receipt even with identical values.
+            let current = original.as_ref().map(|(bytes, _)| bytes.as_slice());
+            if let AppInstallStrategy::JsonMerge { managed_keys, .. } = &file.install_strategy {
+                *payload = Cow::Owned(merge_managed_json_bytes(current, payload, managed_keys)?);
+            }
+            let whole = hash_content(payload);
+            let mut action = if let Some((bytes, mode)) = original {
+                let mut spec = previous.copy_update_spec(mode, whole);
+                spec.original_hash = hash_content(&bytes);
+                DeclarativeActionV1::update_managed_file(
+                    format!("switch:{target}/{resource}"),
+                    &target,
+                    &resource,
+                    spec,
+                )
+            } else {
+                previous.recreate_copy(&target, &resource, whole)
+            };
+            action.rollback = crate::action::RollbackSupportV1::RestoreAppStrategy {
+                previous: Box::new(previous.clone()),
+                desired: Box::new(app_entry(assessment, hash, previous.backup.clone())),
+            };
+            return Ok(bind(action));
+        }
+        // Forced static Copy replacements, like evaluated generators, bind
+        // the reviewed bytes here. They may differ from the old receipt.
+        let forced_copy = approved.replace_managed
+            && file.is_static_copy()
+            && original.is_some()
+            && entry.is_some_and(|e| {
+                e.destination == assessment.destination
+                    && e.requires_admin == file.requires_admin
+                    && e.content_hash != hash
+            });
+        if file.generator.is_none() && !forced_copy {
+            return Ok(None);
+        }
+        let creation = entry.is_none() && (file.install_strategy.is_copy() || !file.requires_admin);
+        let update = forced_copy
+            || matches!(
+                kind,
+                Some(PlanStepKindV1::AppGeneratedFileUpdate | PlanStepKindV1::AppFileRecreation)
+            );
+        if !creation
+            && !update
+            && !file
+                .reviewed_json_keys(approved.plan, &target)
+                .is_some_and(|review| {
+                    !review.adopted.is_empty() || !review.newly_personal.is_empty()
+                })
+        {
+            return Ok(None);
+        }
+
+        let action = if file.install_strategy.is_copy() {
+            let destination = &assessment.destination;
+            if entry.is_some_and(|e| e.content_hash == hash) {
+                return Ok(None);
+            }
+            if let Some(entry) = entry
+                && kind == Some(&PlanStepKindV1::AppFileRecreation)
+            {
+                entry.recreate_copy(&target, &resource, hash)
+            } else if let Some(entry) = entry {
+                let (original_hash, mode) = if let Some((bytes, mode)) = &original {
+                    (hash_content(bytes), *mode)
+                } else {
+                    let metadata = self
+                        .copy_destination_metadata(destination)
+                        .await?
+                        .context("generated App update destination disappeared after approval")?;
+                    (entry.content_hash, metadata.unix_mode)
+                };
+                let mut spec = entry.copy_update_spec(mode, hash);
+                spec.original_hash = original_hash;
+                let mut action = DeclarativeActionV1::update_managed_file(
+                    format!("update:{target}/{resource}"),
+                    &target,
+                    &resource,
+                    spec,
+                );
+                if original_hash != entry.content_hash {
+                    if !approved.replace_managed {
+                        bail!("App destination changed after Plan approval");
+                    }
+                    action.rollback = crate::action::RollbackSupportV1::RestoreEditedCopy {
+                        previous_hash: entry.content_hash,
+                        previous_uses_env: entry.uses_env,
+                    };
+                }
+                action
+            } else {
+                self.app_copy_creation(
+                    manifest,
+                    (&target, &resource),
+                    destination.clone(),
+                    file,
+                    original.as_ref().map(|(bytes, _)| bytes.as_slice()),
+                    hash,
+                )
+                .await?
+            }
+        } else {
+            // Adopting matching keys only changes ownership. Keep the user's original bytes.
+            if creation
+                && let Some((bytes, _)) = &original
+                && installed_strategy_hash(&file.install_strategy, bytes)? == Some(hash)
+            {
+                return Ok(None);
+            }
+            let Some(spec) = self
+                .app_json_merge_spec(approved.plan, manifest, &assessment.category, file, hash)
+                .await?
+            else {
+                if creation
+                    || (update
+                        && entry.is_some_and(|e| {
+                            e.content_hash != hash || e.install_strategy != file.install_strategy
+                        }))
+                {
+                    bail!("missing generated JSON transaction after approval");
+                }
+                return Ok(None);
+            };
+            if let Some((bytes, mode)) = &original
+                && (spec.original_hash != Some(hash_content(bytes)) || spec.original_mode != *mode)
+            {
+                bail!("App destination changed after Plan approval");
+            }
+            DeclarativeActionV1::merge_managed_json(
+                format!("merge-json:{target}/{resource}"),
+                &target,
+                &resource,
+                spec,
+            )
+        };
+        Ok(bind(action))
     }
 
     async fn installed_app_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
@@ -606,6 +877,70 @@ where
         }
     }
 
+    // An ownership or lock failure invalidates the batch. Only publication
+    // failure belongs to the individual file's lifecycle report.
+    async fn recreate_unchanged_app_file(
+        &self,
+        manifest: &mut AppManifest,
+        assessment: &AssessedAppFile,
+        entry: &AppEntry,
+        content: &[u8],
+        desired_hash: u64,
+        effects: &mut Vec<LifecycleEffect>,
+    ) -> Result<Result<InstallOutcome>> {
+        if entry.destination != assessment.destination
+            || entry.requires_admin != assessment.file.requires_admin
+            || desired_hash != entry.content_hash
+            || entry.install_strategy != assessment.file.install_strategy
+        {
+            bail!("App recreation requires an approved file action");
+        }
+        // Identical receipts cannot distinguish commit from rollback. Publish
+        // the complete file only while its reviewed location is still free.
+        let io = self.action_io();
+        let _guard = io.acquire_privileged_operation().await?;
+        let current = self.inspect_app_manifest().await?;
+        let paths = crate::runtime::file_claims::app_managed_paths(
+            &entry.destination,
+            entry.backup.as_deref(),
+        );
+        self.check_mirror_paths(&paths).await?;
+        if current.entries != manifest.entries
+            || crate::runtime::file_claims::AppPathClaims::recorded(&current)
+                .conflict(self.host(), &paths)
+                .await?
+                .is_some()
+        {
+            bail!("App file ownership changed before recreation");
+        }
+        let merged;
+        let bytes = match &entry.install_strategy {
+            AppInstallStrategy::Copy => content,
+            AppInstallStrategy::JsonMerge { managed_keys, .. } => {
+                merged = merge_managed_json_bytes(None, content, managed_keys)?;
+                &merged
+            }
+        };
+        // A later key review must not mistake the first generated result for a
+        // static file. Persist the marker first so a failed save leaves a retryable gap.
+        if assessment.uses_env() && !entry.uses_env {
+            if self
+                .copy_destination_metadata(&entry.destination)
+                .await?
+                .is_some()
+            {
+                bail!("App recreation requires an absent destination");
+            }
+            manifest.matching_entry_mut(entry)?.uses_env = true;
+            manifest.save(&self.io(), &self.context.shine_dir).await?;
+            effects.push(LifecycleEffect::ReceiptWritten);
+        }
+        Ok(io
+            .create_app_file(&entry.destination, bytes, entry.requires_admin, None)
+            .await
+            .map(|()| InstallOutcome::Installed { hash: desired_hash }))
+    }
+
     async fn install_app_content(
         &self,
         file: &AppFile,
@@ -615,6 +950,7 @@ where
         dry_run: bool,
         force: bool,
     ) -> Result<InstallOutcome> {
+        let present = self.copy_destination_metadata(destination).await?.is_some();
         let review = previous.and_then(|(_, review)| review);
         let previous = previous.map(|(entry, _)| entry);
         let transition = previous.filter(|entry| entry.install_strategy != file.install_strategy);
@@ -649,11 +985,16 @@ where
             self.verify_action_inputs().await?;
         }
         let is_managed = previous.is_some();
-        if is_managed && file.is_static_copy() {
-            // Missing and forced copies can reach this path without an update action.
-            self.copy_destination_metadata(destination).await?;
-        }
         match &file.install_strategy {
+            AppInstallStrategy::Copy if !dry_run && is_managed && !present => {
+                let io = self.action_io();
+                let _guard = io.acquire_privileged_operation().await?;
+                io.create_app_file(destination, content, file.requires_admin, None)
+                    .await?;
+                Ok(InstallOutcome::Installed {
+                    hash: hash_content(content),
+                })
+            }
             AppInstallStrategy::Copy if file.requires_admin => {
                 install_privileged_bytes(
                     &self.action_io(),
@@ -797,26 +1138,22 @@ fn app_entry(assessment: &AssessedAppFile, content_hash: u64, backup: Option<Pat
         backup,
         content_hash,
         install_strategy: assessment.file.install_strategy.clone(),
-        uses_env: assessment
-            .file
-            .transforms
-            .iter()
-            .any(|value| value == "template")
-            || assessment.file.generator.is_some(),
+        uses_env: assessment.uses_env(),
         requires_admin: assessment.file.requires_admin,
     }
 }
 
-fn app_upgrade_file_report(
+fn app_file_report(
     assessment: &AssessedAppFile,
     outcome: AppFileOutcome,
+    backup: Option<PathBuf>,
 ) -> AppFileLifecycleReport {
     AppFileReportContext {
         category: assessment.category.name.clone(),
         source: assessment.file.source_rel.clone(),
         destination: assessment.destination.clone(),
         transforms: assessment.file.transforms.clone(),
-        backup: None,
+        backup,
         uninstall_strategy: None,
         restart_hint: assessment.file.restart_hint.clone(),
     }
@@ -1234,6 +1571,14 @@ pub(super) fn generated_file_not_installed_message(category: &str, source: &Path
     )
 }
 
+impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(crate) async fn inspect_app_manifest(&self) -> Result<AppManifest> {
+        load_manifest(self.host(), &self.context().shine_dir)
+            .await
+            .map_err(super::inspection::manifest_diagnostic("app"))
+    }
+}
+
 async fn load_manifest(
     host: &impl FileSystemObservationHost,
     shine_dir: &std::path::Path,
@@ -1254,28 +1599,19 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
         manifest: &AppManifest,
         execution: &super::AppOperationExecutionV1,
     ) -> Result<()> {
+        self.save_app_operation_receipt(manifest).await?;
+        self.commit_app_managed_file_operation(execution).await
+    }
+
+    async fn save_app_operation_receipt(&self, manifest: &AppManifest) -> Result<()> {
         let paths = self.pending_app_file_paths().await?;
         anyhow::ensure!(
             !paths.is_empty(),
             "missing App operation paths before receipt publication"
         );
         self.check_mirror_paths(&paths).await?;
-        save_manifest(&self.io(), &self.context.shine_dir, manifest).await?;
-        self.commit_app_managed_file_operation(execution).await
+        manifest.save(&self.io(), &self.context.shine_dir).await
     }
-}
-
-async fn save_manifest(
-    host: &impl FileSystemHost,
-    shine_dir: &std::path::Path,
-    manifest: &AppManifest,
-) -> Result<()> {
-    let content = manifest
-        .to_receipt_toml()
-        .context("failed to serialize app manifest")?;
-    host.write_atomic(&shine_dir.join("app-manifest.toml"), content.as_bytes())
-        .await
-        .map_err(|error| error.into_anyhow("failed to write app manifest"))
 }
 
 #[cfg(test)]

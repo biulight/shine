@@ -29,8 +29,7 @@ impl<H: FileSystemObservationHost + SplitDnsObservationHost> CoreRuntime<H> {
                 false
             };
         state.public("os-id", &request.os_id)?;
-        let (manifest, manifest_bytes) =
-            load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, manifest_bytes) = self.planned_sys_manifest().await?;
         capture_manifest_selection(
             &mut state,
             "manifest:sys",

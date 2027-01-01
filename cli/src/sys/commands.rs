@@ -279,7 +279,7 @@ pub async fn handle_info(config: &Config, item_id: &str, diff: bool) -> Result<(
     let overlay = crate::config::print_presets_note_and_get_overlay(config)?;
     let os_id = detect_os_id().await?;
     let run_manifest =
-        shine_core::runtime::SysRunManifest::load(&RealHost, config.shine_dir()).await?;
+        shine_core::runtime::SysRunManifest::inspect(&RealHost, config.shine_dir()).await?;
     let entry = run_manifest.unique_entry(&os_id, item_id)?;
     if let Some(record) = entry
         && record.legacy_file().is_some()

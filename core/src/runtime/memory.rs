@@ -113,6 +113,24 @@ impl InMemoryHost {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) async fn assert_privileged_update(&self, destination: PathBuf, rollback: PathBuf) {
+        let operations = self.operations();
+        assert!(operations.contains(&HostOperation::MovePrivileged {
+            from: destination.clone(),
+            to: rollback.clone(),
+        }));
+        assert!(operations.contains(&HostOperation::WritePrivileged(destination.clone())));
+        assert_eq!(
+            self.metadata(&destination).await.unwrap().unix_mode,
+            Some(0o100600)
+        );
+        assert!(!operations.iter().any(
+            |o| matches!(o, HostOperation::SetModePrivileged { path, .. } if path == &destination)
+        ));
+        assert!(operations.contains(&HostOperation::RemovePrivileged(rollback)));
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -142,6 +160,15 @@ impl InMemoryHost {
             .expect("in-memory host lock")
             .process_outputs
             .push_back(output);
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_successful_output(&self, stdout: impl Into<Vec<u8>>) {
+        self.queue_process_output(Ok(ProcessOutput {
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            ..Default::default()
+        }));
     }
 
     #[cfg(test)]
@@ -865,6 +892,27 @@ impl PrivilegedFileSystemHost for InMemoryHost {
                 .expect("in-memory host lock")
                 .operations
                 .push(HostOperation::WritePrivileged(path.to_path_buf()));
+            Ok(())
+        })
+    }
+    fn create_app_file_in_state<'a>(
+        &'a self,
+        _state: &'a Path,
+        path: &'a Path,
+        bytes: &'a [u8],
+        requires_admin: bool,
+        unix_mode: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.store_file(path, bytes, true, unix_mode)
+                .map_err(|error| error.into_anyhow("creating App file"))?;
+            if requires_admin {
+                self.state
+                    .lock()
+                    .expect("in-memory host lock")
+                    .operations
+                    .push(HostOperation::WritePrivileged(path.to_path_buf()));
+            }
             Ok(())
         })
     }

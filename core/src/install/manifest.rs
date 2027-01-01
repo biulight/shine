@@ -1,5 +1,5 @@
 use crate::runtime::{FileSystemHost, FileSystemObservationHost};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -98,8 +98,8 @@ pub struct AppEntry {
     pub content_hash: u64,
     #[serde(default, skip_serializing_if = "AppInstallStrategy::is_copy")]
     pub install_strategy: AppInstallStrategy,
-    /// True when the `template` transform was applied during install.
-    /// Used by config upgrade to skip files that never used env vars.
+    /// The installed result used a template or successful generator. A static
+    /// fallback alone cannot establish generation, even when the hashes match.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_env: bool,
     /// True when installing/removing this file requires elevated (sudo) permissions.
@@ -109,6 +109,10 @@ pub struct AppEntry {
 
 pub(crate) fn app_source_parts(source: &str) -> Option<(&str, &str)> {
     source.strip_prefix("app/")?.split_once('/')
+}
+
+pub(crate) fn valid_receipt_segment(value: &str) -> bool {
+    !value.is_empty() && !matches!(value, "." | "..") && !value.contains(['/', '\\'])
 }
 
 pub(crate) fn folded_path_key(path: &Path) -> PathBuf {
@@ -132,6 +136,11 @@ pub(crate) fn claim_key(path: &Path) -> PathBuf {
 }
 
 impl AppEntry {
+    pub(crate) fn inventory_category(&self) -> Option<&str> {
+        let (category, resource) = app_source_parts(&self.source)?;
+        (valid_receipt_segment(category) && !resource.is_empty()).then_some(category)
+    }
+
     /// Older releases could carry a whole-file backup into a key-owned receipt.
     pub(crate) fn removal_conflict(&self) -> Option<&'static str> {
         (!self.install_strategy.is_copy() && self.backup.is_some())
@@ -198,7 +207,9 @@ impl AppManifest {
                 self.schema_version
             );
         }
-        let bytes = self.to_receipt_toml()?;
+        let bytes = self
+            .to_receipt_toml()
+            .context("failed to serialize app manifest")?;
         host.write_atomic(&shine_dir.join(MANIFEST_FILE), bytes.as_bytes())
             .await
             .map_err(|error| error.into_anyhow("failed to write app manifest"))
@@ -278,11 +289,12 @@ impl AppManifest {
     /// Older manifests may already contain a destination overlapping another receipt's backup.
     fn has_backup_conflict(&self, entry: &AppEntry) -> bool {
         entry.backup.as_ref().is_some_and(|backup| {
+            let key = claim_key(backup);
             self.entries
                 .iter()
                 .filter(|other| !std::ptr::eq(*other, entry))
                 .flat_map(AppEntry::claimed_paths)
-                .any(|path| claim_key(path) == claim_key(backup))
+                .any(|path| claim_key(path) == key)
         })
     }
 
@@ -309,6 +321,14 @@ impl AppManifest {
             self.has_backup_conflict(entry)
                 .then_some("app_backup_occupied")
         })
+    }
+
+    pub(crate) fn has_multiple_receipts(&self, dest: &Path) -> bool {
+        self.entries
+            .iter()
+            .filter(|e| e.destination == dest)
+            .nth(1)
+            .is_some()
     }
 
     pub fn find_by_dest(&self, dest: &Path) -> Option<&AppEntry> {
@@ -553,5 +573,46 @@ content_hash = 7
         .unwrap();
 
         assert_eq!(entry.install_strategy, AppInstallStrategy::Copy);
+    }
+
+    #[test]
+    fn receipt_conflicts_distinguish_aliases_and_preserve_diagnostic_priority() {
+        let backed = |dest: &str, backup: &str| AppEntry {
+            backup: Some(backup.into()),
+            ..sample_entry(dest)
+        };
+        let json = AppEntry {
+            install_strategy: AppInstallStrategy::JsonMerge {
+                managed_keys: vec!["key".into()],
+                personal_keys: ["key".into()].into(),
+            },
+            ..sample_entry("saved")
+        };
+        let backup = Some("app_backup_occupied");
+        let alias = cfg!(any(windows, target_os = "macos")).then_some("app_destination_occupied");
+        for (peer, expected) in [
+            (sample_entry("É"), [None, None]),
+            (sample_entry("e\u{301}"), [alias, alias]),
+            (backed("e\u{301}", "É"), [alias.or(backup); 2]),
+            (sample_entry("saved"), [backup, backup]),
+            (backed("other", "saved"), [backup, backup]),
+            (backed("É", "saved"), [backup, backup]),
+            (backed("other", "other"), [None, backup]),
+            (json, [backup, Some("app_json_key_ownership_conflict")]),
+        ] {
+            let manifest = AppManifest {
+                entries: vec![backed("É", "saved"), peer],
+                ..Default::default()
+            };
+            assert_eq!(
+                manifest
+                    .entries
+                    .iter()
+                    .map(|entry| manifest.receipt_conflict(entry))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{manifest:?}"
+            );
+        }
     }
 }

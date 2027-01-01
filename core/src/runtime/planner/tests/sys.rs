@@ -1,7 +1,7 @@
 //! Sys regressions.
 use super::*;
 
-fn managed_request(
+pub(super) fn managed_request(
     operation: LifecycleOperation,
     os_id: &str,
     target: Option<&str>,
@@ -12,6 +12,29 @@ fn managed_request(
         os_id: os_id.into(),
         target: target.map(str::to_owned),
         input_versions: PlanningInputVersions::default(),
+    }
+}
+
+async fn run_sys_approved(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: SysManagedPlanRequest,
+    approval: &PlanApprovalV1,
+) -> Result<SysManagedReport> {
+    runtime
+        .run_managed_sys_approved(
+            request,
+            approval,
+            &mut Interaction,
+            &mut crate::runtime::NullObserver,
+        )
+        .await
+}
+
+fn sys_refresh_request(os_id: &str) -> SysInitPlanRequest {
+    SysInitPlanRequest {
+        attached_only: false,
+        migrate: false,
+        os_id: os_id.into(),
     }
 }
 
@@ -514,6 +537,26 @@ path = '$HOME/.tool/bin'
     (runtime, request)
 }
 
+fn profile_with_pre_and_post() -> (CoreRuntime<InMemoryHost>, SysProfilePlanRequest) {
+    let (runtime, request) = profile_toggle_fixture();
+    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
+        .file(
+            "sys/ubuntu/shine.toml",
+            runtime
+                .presets()
+                .get("sys/ubuntu/shine.toml")
+                .unwrap()
+                .to_vec(),
+        )
+        .file(
+            "sys/ubuntu/profile/base.pre.sh",
+            b"export BASE=1\n".to_vec(),
+        )
+        .build();
+    let runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    (runtime, request)
+}
+
 #[tokio::test]
 async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
     use crate::runtime::{NullObserver, ShellType};
@@ -523,11 +566,7 @@ async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
         &runtime.plan_sys_bootstrap(bootstrap.clone()).await.unwrap(),
     )
     .unwrap();
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "ubuntu".into(),
-    };
+    let init = sys_refresh_request("ubuntu");
     for (platform, shell) in [
         (RuntimePlatform::Linux, ShellType::PowerShell),
         (RuntimePlatform::Macos, ShellType::Zsh),
@@ -577,6 +616,20 @@ async fn sys_profile_writers_reject_incompatible_targets_before_effects() {
     assert_only_reads_and_locks(&runtime.host().operations());
 }
 
+async fn interrupt_profile_manifest_write(
+    rt: &CoreRuntime<InMemoryHost>,
+    request: SysProfilePlanRequest,
+) {
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    rt.host()
+        .fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
+    assert!(
+        rt.set_sys_profile_approved(request, &approval_for(&plan))
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn f18_sys_windows_profile_restores_original_bytes_without_unix_mode() {
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
@@ -619,13 +672,7 @@ path = '$HOME/.tool/bin'
         item_id: "tool".into(),
         enabled: true,
     };
-    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
-    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
-    assert!(
-        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .is_err()
-    );
+    interrupt_profile_manifest_write(&rt, request).await;
     let mut edited = host.read(&personal).await.unwrap();
     edited.extend_from_slice(b"\n# later edit\n");
     host.put_file(&personal, edited);
@@ -655,13 +702,7 @@ async fn f18_sys_profile_mode_only_change_restores_exact_bytes() {
     let path = rt.context().home_dir.join(".bashrc");
     let original = b"# original without trailing newline";
     host.put_file_with_mode(&path, original.to_vec(), 0o100644);
-    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
-    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
-    assert!(
-        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .is_err()
-    );
+    interrupt_profile_manifest_write(&rt, request).await;
     assert_ne!(host.read(&path).await.unwrap(), original);
     assert_eq!(
         host.metadata(&path).await.unwrap().unix_mode,
@@ -831,13 +872,7 @@ async fn bulk_managed_sys_upgrade_plans_recorded_items_without_requiring_profile
     let host = runtime.host();
     host.put_file(&manifest, empty.to_vec());
     let since = host.operations().len();
-    let err = runtime
-        .run_managed_sys_approved(
-            disabled,
-            &approval,
-            &mut Interaction,
-            &mut crate::runtime::NullObserver,
-        )
+    let err = run_sys_approved(&runtime, disabled, &approval)
         .await
         .unwrap_err();
     assert!(
@@ -984,6 +1019,24 @@ async fn interrupt_sys_manifest_write(
     );
 }
 
+async fn sys_manifest(runtime: &CoreRuntime<InMemoryHost>) -> SysRunManifest {
+    runtime.inspect_sys_run_manifest().await.unwrap()
+}
+
+fn sys_journal_path(runtime: &CoreRuntime<InMemoryHost>) -> PathBuf {
+    runtime
+        .context()
+        .shine_dir
+        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE)
+}
+
+async fn pending_sys_recovery(runtime: &CoreRuntime<InMemoryHost>) -> PlanV1 {
+    runtime
+        .plan_sys_operation_recovery()
+        .await
+        .expect("interrupted Sys operation should still have a recovery plan")
+}
+
 async fn recover_pending_sys_operation(
     runtime: &CoreRuntime<InMemoryHost>,
 ) -> crate::runtime::SysRecoveryReportV1 {
@@ -1061,24 +1114,11 @@ async fn f18_sys_save_during_receipt_repair_preserves_files_and_journal() {
     host.fail_write_after(&journal, 2);
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     assert!(
-        runtime
-            .run_managed_sys_approved(
-                request,
-                &approval,
-                &mut Interaction,
-                &mut crate::runtime::NullObserver
-            )
+        run_sys_approved(&runtime, request, &approval)
             .await
             .is_err()
     );
-    assert!(
-        runtime
-            .inspect_sys_run_manifest()
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(sys_manifest(&runtime).await.entries.is_empty());
     let evidence = host.read(&journal).await.unwrap();
     let plan = runtime.plan_sys_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
@@ -1102,13 +1142,7 @@ async fn f18_sys_save_during_receipt_repair_preserves_files_and_journal() {
         runtime.inspect_sys_run_manifest().await.unwrap().entries,
         vec![previous]
     );
-    assert!(
-        !runtime
-            .plan_sys_operation_recovery()
-            .await
-            .unwrap()
-            .is_ready()
-    );
+    assert!(!pending_sys_recovery(&runtime).await.is_ready());
     host.remove_file(&destination).await.unwrap();
     recover_pending_sys_operation(&runtime).await;
     assert_eq!(host.read(&destination).await.unwrap(), b"managed");
@@ -1171,10 +1205,7 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
     interrupt_sys_manifest_write(&runtime, request, &plan).await;
     assert!(runtime.host().read(&destination).await.is_err());
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&runtime);
     assert!(runtime.host().read(&journal).await.is_ok());
 
     let evidence = runtime.host().read(&journal).await.unwrap();
@@ -1186,13 +1217,7 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
     let parent = destination.parent().unwrap();
     runtime.host().symlink(&mirror, parent).await.unwrap();
     let start = runtime.host().operations().len();
-    assert!(
-        !runtime
-            .plan_sys_operation_recovery()
-            .await
-            .unwrap()
-            .is_ready()
-    );
+    assert!(!pending_sys_recovery(&runtime).await.is_ready());
     assert!(
         runtime
             .recover_sys_operation_approved(&approval)
@@ -1355,19 +1380,11 @@ async fn f18_sys_ubuntu_dns_retry_requires_manual_service_check() {
     let mut rt = split_dns_runtime("ubuntu");
     let req = managed_request(LifecycleOperation::Install, "ubuntu", Some("split-dns"));
     let plan = rt.plan_managed_sys(req.clone()).await.unwrap();
-    rt.run_managed_sys_approved(
-        req.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        &mut Interaction,
-        &mut crate::runtime::NullObserver,
-    )
-    .await
-    .unwrap();
+    run_sys_approved(&rt, req.clone(), &approval_for(&plan))
+        .await
+        .unwrap();
     let file = Path::new("/etc/systemd/resolved.conf.d/shine-split-dns-split-dns.conf");
-    let journal = rt
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&rt);
     let original = rt.host().read(file).await.unwrap();
     rt.context_mut_for_test()
         .env
@@ -1380,7 +1397,7 @@ async fn f18_sys_ubuntu_dns_retry_requires_manual_service_check() {
     let plan = rt.plan_sys_operation_recovery().await.unwrap();
     host.fail_next_resolved_restart();
     let error = rt
-        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .recover_sys_operation_approved(&approval_for(&plan))
         .await
         .unwrap_err();
     assert_eq!(host.read(file).await.unwrap(), original);
@@ -1425,27 +1442,13 @@ async fn f18_sys_dns_save_during_receipt_repair_preserves_configuration() {
         let run = async |op| {
             let req = managed_request(op, os, Some("split-dns"));
             let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
-            runtime
-                .run_managed_sys_approved(
-                    req,
-                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-                    &mut Interaction,
-                    &mut crate::runtime::NullObserver,
-                )
-                .await
+            run_sys_approved(&runtime, req, &approval_for(&plan)).await
         };
         run(LifecycleOperation::Install).await.unwrap();
         let original = host.read(path).await.unwrap();
         host.fail_write_after(&journal, 2);
         run(LifecycleOperation::Uninstall).await.unwrap_err();
-        assert!(
-            runtime
-                .inspect_sys_run_manifest()
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        assert!(sys_manifest(&runtime).await.entries.is_empty());
         let evidence = host.read(&journal).await.unwrap();
         let plan = runtime.plan_sys_operation_recovery().await.unwrap();
         host.save_after_write(
@@ -1454,18 +1457,12 @@ async fn f18_sys_dns_save_during_receipt_repair_preserves_configuration() {
             b"new DNS configuration",
         );
         runtime
-            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .recover_sys_operation_approved(&approval_for(&plan))
             .await
             .unwrap_err();
         assert_eq!(host.read(path).await.unwrap(), b"new DNS configuration");
         assert_eq!(host.read(&journal).await.unwrap(), evidence);
-        assert!(
-            !runtime
-                .plan_sys_operation_recovery()
-                .await
-                .unwrap()
-                .is_ready()
-        );
+        assert!(!pending_sys_recovery(&runtime).await.is_ready());
         host.remove_file(path).await.unwrap();
         let report = recover_pending_sys_operation(&runtime).await;
         assert!(!report.verify_systemd_resolved);
@@ -1538,13 +1535,7 @@ async fn interrupted_dns_move_recovers_when_both_exact_resolvers_are_present() {
     let mut runtime = split_dns_runtime("macos");
     let req = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
     let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
-    runtime
-        .run_managed_sys_approved(
-            req.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            &mut Interaction,
-            &mut crate::runtime::NullObserver,
-        )
+    run_sys_approved(&runtime, req.clone(), &approval_for(&plan))
         .await
         .unwrap();
     let previous = runtime.inspect_sys_run_manifest().await.unwrap();
@@ -1558,41 +1549,26 @@ async fn interrupted_dns_move_recovers_when_both_exact_resolvers_are_present() {
     let plan = runtime.plan_managed_sys(req.clone()).await.unwrap();
     interrupt_sys_manifest_write(&runtime, req, &plan).await;
     let new_bytes = runtime.host().read(new).await.unwrap();
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&runtime);
     let evidence = runtime.host().read(&journal).await.unwrap();
     let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
     runtime
         .host()
         .save_after_write(old, new, b"local DNS update");
     runtime
-        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .recover_sys_operation_approved(&approval_for(&recovery))
         .await
         .unwrap_err();
     assert_eq!(runtime.host().read(new).await.unwrap(), b"local DNS update");
     assert_eq!(runtime.host().read(old).await.unwrap(), old_bytes);
     assert_eq!(runtime.host().read(&journal).await.unwrap(), evidence);
-    assert!(
-        !runtime
-            .plan_sys_operation_recovery()
-            .await
-            .unwrap()
-            .is_ready()
-    );
+    assert!(!pending_sys_recovery(&runtime).await.is_ready());
     runtime.host().put_file(new, new_bytes.clone());
     for path in [old, new] {
         runtime
             .host()
             .put_file(path, b"changed after interruption".to_vec());
-        assert!(
-            !runtime
-                .plan_sys_operation_recovery()
-                .await
-                .unwrap()
-                .is_ready()
-        );
+        assert!(!pending_sys_recovery(&runtime).await.is_ready());
         runtime.host().put_file(
             path,
             if path == old {
@@ -1614,10 +1590,7 @@ async fn committed_dns_move_requires_the_new_resolver_before_cleanup() {
     let req = managed_request(LifecycleOperation::Install, "macos", Some("split-dns"));
     let old = Path::new("/etc/resolver/corp.test");
     let new = Path::new("/etc/resolver/next.test");
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&runtime);
     for domain in ["corp.test", "next.test"] {
         runtime
             .context_mut_for_test()
@@ -1627,14 +1600,7 @@ async fn committed_dns_move_requires_the_new_resolver_before_cleanup() {
         if domain == "next.test" {
             runtime.host().fail_remove_after(&journal, 0);
         }
-        let result = runtime
-            .run_managed_sys_approved(
-                req.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-                &mut Interaction,
-                &mut crate::runtime::NullObserver,
-            )
-            .await;
+        let result = run_sys_approved(&runtime, req.clone(), &approval_for(&plan)).await;
         if domain == "next.test" {
             assert!(result.is_err());
         } else {
@@ -1804,14 +1770,9 @@ async fn windows_split_dns_domain_change_updates_one_rule_and_converges() {
     let request = managed_request(LifecycleOperation::Install, "windows", Some("split-dns"));
     let apply = async |rt: &CoreRuntime<InMemoryHost>| {
         let plan = rt.plan_managed_sys(request.clone()).await.unwrap();
-        rt.run_managed_sys_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            &mut Interaction,
-            &mut crate::runtime::NullObserver,
-        )
-        .await
-        .unwrap();
+        run_sys_approved(rt, request.clone(), &approval_for(&plan))
+            .await
+            .unwrap();
     };
     apply(&runtime).await;
     runtime
@@ -1835,7 +1796,7 @@ async fn windows_split_dns_domain_change_updates_one_rule_and_converges() {
     runtime
         .run_managed_sys_approved(
             skip.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&deferred).unwrap(),
+            &approval_for(&deferred),
             &mut NoAdminInteraction,
             &mut crate::runtime::NullObserver,
         )
@@ -1910,14 +1871,9 @@ async fn windows_split_dns_failed_query_blocks_uninstall_and_keeps_receipt() {
     let base = split_dns_runtime("windows");
     let install = managed_request(LifecycleOperation::Install, "windows", Some("split-dns"));
     let plan = base.plan_managed_sys(install.clone()).await.unwrap();
-    base.run_managed_sys_approved(
-        install,
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        &mut Interaction,
-        &mut crate::runtime::NullObserver,
-    )
-    .await
-    .unwrap();
+    run_sys_approved(&base, install, &approval_for(&plan))
+        .await
+        .unwrap();
     let path = base.context().shine_dir.join("sys-manifest.toml");
     let receipt = base.host().read(&path).await.unwrap();
     #[cfg(unix)]
@@ -2144,13 +2100,7 @@ async fn managed_sys_batch_receipt_failure_recovers_only_the_uncommitted_item() 
         .host()
         .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 1);
     assert!(
-        runtime
-            .run_managed_sys_approved(
-                request.clone(),
-                &approval,
-                &mut Interaction,
-                &mut crate::runtime::NullObserver
-            )
+        run_sys_approved(&runtime, request.clone(), &approval)
             .await
             .is_err()
     );
@@ -2164,7 +2114,7 @@ async fn managed_sys_batch_receipt_failure_recovers_only_the_uncommitted_item() 
     let recovery = runtime.plan_sys_operation_recovery().await.unwrap();
     assert!(recovery.is_ready(), "{recovery:?}");
     runtime
-        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .recover_sys_operation_approved(&approval_for(&recovery))
         .await
         .unwrap();
     assert!(runtime.host().read(&a).await.is_err());
@@ -2176,13 +2126,7 @@ async fn managed_sys_batch_receipt_failure_recovers_only_the_uncommitted_item() 
         after_failure
     );
     assert!(
-        runtime
-            .run_managed_sys_approved(
-                request.clone(),
-                &approval,
-                &mut Interaction,
-                &mut crate::runtime::NullObserver
-            )
+        run_sys_approved(&runtime, request.clone(), &approval)
             .await
             .is_err()
     );
@@ -2190,15 +2134,7 @@ async fn managed_sys_batch_receipt_failure_recovers_only_the_uncommitted_item() 
         &runtime.plan_managed_sys(request.clone()).await.unwrap(),
     )
     .unwrap();
-    runtime
-        .run_managed_sys_approved(
-            request,
-            &fresh,
-            &mut Interaction,
-            &mut crate::runtime::NullObserver,
-        )
-        .await
-        .unwrap();
+    run_sys_approved(&runtime, request, &fresh).await.unwrap();
     assert!(runtime.host().read(&a).await.is_err());
     assert!(runtime.host().read(&b).await.is_err());
 }
@@ -2237,7 +2173,7 @@ impl RuntimeInteraction for AdminResponse {
 }
 
 #[tokio::test]
-async fn managed_sys_preview_and_admin_refusal_preserve_current_and_receipt_only_resources() {
+async fn legacy_sys_removal_respects_preview_and_admin_refusal_with_or_without_declarations() {
     for preset_present in [true, false] {
         let mut builder = PresetSnapshot::builder(PresetSourceKind::Embedded);
         if preset_present {
@@ -2260,31 +2196,17 @@ target = '~/.config/managed.txt'
                 )
                 .file("sys/test/managed.txt", b"managed".to_vec());
         }
-        let runtime = runtime(builder.build());
-        let destination = runtime.context().home_dir.join(".config/managed.txt");
-        runtime.host().put_file(&destination, b"managed".to_vec());
+        let (base, destination, mut entry) = installed_managed_file_without_preset();
+        let runtime =
+            CoreRuntime::new(base.host().clone(), base.context().clone(), builder.build());
+        entry.profile_enabled = true;
+        let Some(SystemReceipt::ManagedFile(file)) = &mut entry.receipt else {
+            unreachable!()
+        };
+        file.privileged = true;
         let manifest = SysRunManifest {
             schema_version: crate::runtime::SYS_MANIFEST_SCHEMA_VERSION,
-            entries: vec![SysRunEntry {
-                os_id: "test".into(),
-                item_id: "managed".into(),
-                label: "Managed".into(),
-                status: crate::runtime::SysItemStatus::Installed,
-                detail: String::new(),
-                updated_at: "1".into(),
-                managed: true,
-                profile_enabled: true,
-                receipt: Some(SystemReceipt::ManagedFile(
-                    crate::runtime::ManagedFileReceipt {
-                        version: crate::runtime::RECEIPT_VERSION,
-                        destination: destination.clone(),
-                        backup: None,
-                        content_hash: crate::install::hash_content(b"managed"),
-                        privileged: true,
-                        restart_hint: None,
-                    },
-                )),
-            }],
+            entries: vec![entry],
         };
         manifest
             .save(runtime.host(), &runtime.context().shine_dir)
@@ -2337,13 +2259,7 @@ target = '~/.config/managed.txt'
                 .unwrap(),
             manifest
         );
-        runtime
-            .run_managed_sys_approved(
-                request,
-                &approval,
-                &mut Interaction,
-                &mut crate::runtime::NullObserver,
-            )
+        run_sys_approved(&runtime, request, &approval)
             .await
             .unwrap();
         assert!(
@@ -2354,14 +2270,7 @@ target = '~/.config/managed.txt'
                 .unwrap_err()
                 .is_not_found()
         );
-        assert!(
-            runtime
-                .inspect_sys_run_manifest()
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        assert!(sys_manifest(&runtime).await.entries.is_empty());
     }
 }
 
@@ -2483,14 +2392,7 @@ async fn missing_sys_file_allows_only_receipt_removal_even_after_lock_wait() {
             assert_eq!(runtime.inspect_sys_run_manifest().await.unwrap(), manifest);
         } else {
             assert_eq!(result.unwrap().summary.failed, 0);
-            assert!(
-                runtime
-                    .inspect_sys_run_manifest()
-                    .await
-                    .unwrap()
-                    .entries
-                    .is_empty()
-            );
+            assert!(sys_manifest(&runtime).await.entries.is_empty());
         }
     }
 }
@@ -2520,14 +2422,7 @@ async fn run_reviewed_sys_file(
     let request = managed_request(operation, "test", Some("managed"));
     let plan = runtime.plan_managed_sys(request.clone()).await?;
     let approval = PlanApprovalV1::for_reviewed_plan(&plan)?;
-    runtime
-        .run_managed_sys_approved(
-            request,
-            &approval,
-            &mut Interaction,
-            &mut crate::runtime::NullObserver,
-        )
-        .await?;
+    run_sys_approved(runtime, request, &approval).await?;
     Ok(())
 }
 
@@ -2624,13 +2519,7 @@ async fn staged_sys_backup_move_recovers_removal() {
         runtime
             .host()
             .put_file_with_mode(&backup, b"original".to_vec(), 0o100600);
-        assert!(
-            !runtime
-                .plan_sys_operation_recovery()
-                .await
-                .unwrap()
-                .is_ready()
-        );
+        assert!(!pending_sys_recovery(&runtime).await.is_ready());
         runtime.host().put_file(&backup, b"original".to_vec());
         recover_pending_sys_operation(&runtime).await;
         assert_eq!(runtime.host().read(&dest).await.unwrap(), b"managed");
@@ -2657,10 +2546,7 @@ async fn f18_sys_sync_after_review_preserves_created_file() {
     let plan = runtime.plan_managed_sys(request.clone()).await.unwrap();
     interrupt_sys_manifest_write(&runtime, request, &plan).await;
 
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&runtime);
     let plan = runtime.plan_sys_operation_recovery().await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     crate::runtime::tests::assert_save_after_locked_review_stops_recovery(
@@ -2671,28 +2557,29 @@ async fn f18_sys_sync_after_review_preserves_created_file() {
         runtime.recover_sys_operation_approved(&approval),
     )
     .await;
-    assert!(
-        !runtime
-            .plan_sys_operation_recovery()
-            .await
-            .unwrap()
-            .is_ready()
-    );
+    assert!(!pending_sys_recovery(&runtime).await.is_ready());
     runtime.host().remove_file(&dest).await.unwrap();
     recover_pending_sys_operation(&runtime).await;
     assert_eq!(runtime.host().read(&dest).await.unwrap(), b"managed");
+}
+
+async fn approve_and_set_profile(
+    runtime: &CoreRuntime<InMemoryHost>,
+    request: SysProfilePlanRequest,
+    plan: &PlanV1,
+) -> SysProfileStateReport {
+    let approval = PlanApprovalV1::for_reviewed_plan(plan).unwrap();
+    runtime
+        .set_sys_profile_approved(request, &approval)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn f18_sys_cleanup_preserves_unreviewed_profile_backup() {
     let (mut rt, request) = profile_toggle_fixture();
     let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
-    rt.set_sys_profile_approved(
-        request.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    approve_and_set_profile(&rt, request.clone(), &plan).await;
     let bash = rt.context().home_dir.join(".bashrc");
     let zsh = rt.context().home_dir.join(".zshrc");
     rt.host().put_file(&zsh, b"# personal zsh\n".to_vec());
@@ -2700,14 +2587,11 @@ async fn f18_sys_cleanup_preserves_unreviewed_profile_backup() {
     let host = rt.host();
     let first = crate::action::managed_file_rollback_path(&zsh);
     let other = crate::action::managed_file_rollback_path(&bash);
-    let journal = rt
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&rt);
     let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
     host.fail_remove_after(&first, 0);
     assert!(
-        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        rt.set_sys_profile_approved(request, &approval_for(&plan))
             .await
             .is_err()
     );
@@ -2724,7 +2608,7 @@ async fn f18_sys_cleanup_preserves_unreviewed_profile_backup() {
                 path: crate::runtime::review_path::review_path(rt.context(), &other)
             })
     );
-    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+    rt.recover_sys_operation_approved(&approval_for(&plan))
         .await
         .unwrap_err();
     assert_eq!(host.read(&other).await.unwrap(), bytes);
@@ -2747,10 +2631,7 @@ async fn f18_sys_recovery_requests_admin_only_for_privileged_actions() {
             (rt, crate::action::managed_file_rollback_path(&dest))
         };
         let host = rt.host().clone();
-        let journal = rt
-            .context()
-            .shine_dir
-            .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let journal = sys_journal_path(&rt);
         let evidence = host.read(&journal).await.unwrap();
         let current = host.read(&resource).await.unwrap();
         let frontend = || {
@@ -2809,13 +2690,7 @@ async fn f18_sys_recovery_requests_admin_only_for_privileged_actions() {
 async fn interrupted_profile_switch() -> (CoreRuntime<InMemoryHost>, PathBuf, PathBuf, Vec<u8>) {
     let (mut runtime, request) = profile_toggle_fixture();
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &plan).await;
     let root = runtime.context().shine_dir.clone();
     let bash = runtime.context().home_dir.join(".bashrc");
     let zsh = runtime.context().home_dir.join(".zshrc");
@@ -2827,7 +2702,7 @@ async fn interrupted_profile_switch() -> (CoreRuntime<InMemoryHost>, PathBuf, Pa
     host.fail_write_after(root.join("sys-manifest.toml"), 0);
     assert!(
         runtime
-            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .set_sys_profile_approved(request, &approval_for(&plan))
             .await
             .is_err()
     );
@@ -2839,16 +2714,13 @@ async fn f18_sys_profile_rechecks_all_blocks_before_cleanup() {
     for keep_blocks in [false, true] {
         let (rt, bash, zsh, original) = interrupted_profile_switch().await;
         let host = rt.host();
-        let journal = rt
-            .context()
-            .shine_dir
-            .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+        let journal = sys_journal_path(&rt);
         let mut later = if keep_blocks { original } else { Vec::new() };
         later.extend_from_slice(b"\n# later personal line\n");
         host.save_after_write(&zsh, &bash, &later);
         let plan = rt.plan_sys_operation_recovery().await.unwrap();
         let result = rt
-            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .recover_sys_operation_approved(&approval_for(&plan))
             .await;
         if keep_blocks {
             result.unwrap();
@@ -2879,19 +2751,16 @@ async fn f18_sys_profile_rechecks_all_blocks_before_cleanup() {
 async fn f18_sys_profile_save_during_completion_keeps_both_backups() {
     let (rt, bash, zsh, original) = interrupted_profile_switch().await;
     let host = rt.host();
-    let journal = rt
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&rt);
     // The retry already has a durable restoring-profile marker.
     let plan = rt.plan_sys_operation_recovery().await.unwrap();
     host.fail_write_after(&zsh, 0);
-    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+    rt.recover_sys_operation_approved(&approval_for(&plan))
         .await
         .unwrap_err();
     let retry = rt.plan_sys_operation_recovery().await.unwrap();
     host.save_after_write(&journal, &bash, b"# saved during completion\n");
-    rt.recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&retry).unwrap())
+    rt.recover_sys_operation_approved(&approval_for(&retry))
         .await
         .unwrap_err();
     assert!(host.metadata(&journal).await.is_ok());
@@ -2902,7 +2771,7 @@ async fn f18_sys_profile_save_during_completion_keeps_both_backups() {
                 .is_ok()
         );
     }
-    assert!(!rt.plan_sys_operation_recovery().await.unwrap().is_ready());
+    assert!(!pending_sys_recovery(&rt).await.is_ready());
     host.put_file(&bash, original);
     recover_pending_sys_operation(&rt).await;
 }
@@ -2915,7 +2784,7 @@ async fn f18_sys_profile_preserves_later_save_and_mode() {
     let plan = rt.plan_sys_operation_recovery().await.unwrap();
     host.save_after_write(&zsh, &zsh, b"later save");
     let result = rt
-        .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .recover_sys_operation_approved(&approval_for(&plan))
         .await;
     assert_eq!(host.metadata(&zsh).await.unwrap().unix_mode, Some(0o100644));
     assert_eq!(host.read(&zsh).await.unwrap(), b"later save");
@@ -2937,7 +2806,7 @@ async fn f18_sys_partial_profile_keeps_each_reviewed_decision() {
     host.fail_write_after(&zsh, 0);
     assert!(
         runtime
-            .recover_sys_operation_approved(&PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .recover_sys_operation_approved(&approval_for(&plan))
             .await
             .is_err()
     );
@@ -3037,10 +2906,7 @@ async fn f18_sys_recovery_reports_cleanup_only_when_rollback_material_remains() 
 async fn committed_sys_file_recovery_verifies_final_resource_after_cleanup() {
     let (runtime, dest, backup) = legacy_with_backup().await;
     let rollback = crate::action::managed_file_rollback_path(&dest);
-    let journal = runtime
-        .context()
-        .shine_dir
-        .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+    let journal = sys_journal_path(&runtime);
     runtime.host().fail_remove_after(&journal, 0);
     assert!(
         run_reviewed_sys_file(&runtime, LifecycleOperation::Uninstall)
@@ -3048,39 +2914,19 @@ async fn committed_sys_file_recovery_verifies_final_resource_after_cleanup() {
             .is_err()
     );
     assert!(runtime.host().read(&rollback).await.is_err());
-    assert!(
-        runtime
-            .inspect_sys_run_manifest()
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(sys_manifest(&runtime).await.entries.is_empty());
     assert_eq!(runtime.host().read(&dest).await.unwrap(), b"original");
     // An exact pre-action file layout is also invalid beyond the commit marker.
     runtime.host().put_file(&dest, b"desired".to_vec());
     runtime.host().put_file(&backup, b"original".to_vec());
-    assert!(
-        !runtime
-            .plan_sys_operation_recovery()
-            .await
-            .unwrap()
-            .is_ready()
-    );
+    assert!(!pending_sys_recovery(&runtime).await.is_ready());
     runtime.host().remove_file(&backup).await.unwrap();
     runtime.host().put_file(&dest, b"original".to_vec());
     let report = recover_pending_sys_operation(&runtime).await;
     assert_eq!(report.summary, crate::runtime::RecoverySummary::default());
     assert_eq!(runtime.host().read(&dest).await.unwrap(), b"original");
     assert!(runtime.host().read(&journal).await.is_err());
-    assert!(
-        runtime
-            .inspect_sys_run_manifest()
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    assert!(sys_manifest(&runtime).await.entries.is_empty());
 }
 
 #[tokio::test]
@@ -3134,13 +2980,7 @@ path = '$HOME/.tool/bin'
                 enabled: true,
             };
             let first = runtime.plan_sys_profile(request.clone()).await.unwrap();
-            runtime
-                .set_sys_profile_approved(
-                    request.clone(),
-                    &PlanApprovalV1::for_reviewed_plan(&first).unwrap(),
-                )
-                .await
-                .unwrap();
+            approve_and_set_profile(&runtime, request.clone(), &first).await;
             let receipt = SysRunManifest::load(runtime.host(), &runtime.context().shine_dir)
                 .await
                 .unwrap();
@@ -3156,10 +2996,7 @@ path = '$HOME/.tool/bin'
                 .host()
                 .put_file_with_mode(&bashrc, original_bash.clone(), 0o100640);
             let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-            let journal = runtime
-                .context()
-                .shine_dir
-                .join(crate::runtime::SYS_OPERATION_JOURNAL_FILE);
+            let journal = sys_journal_path(&runtime);
             match failure {
                 "staged-removal" => runtime.host().fail_write_after(&bashrc, 0),
                 "partial-rollback" | "rollback-marker" | "rollback-cleanup" | "receipt"
@@ -3175,10 +3012,7 @@ path = '$HOME/.tool/bin'
                 _ => {}
             }
             let result = runtime
-                .set_sys_profile_approved(
-                    request,
-                    &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-                )
+                .set_sys_profile_approved(request, &approval_for(&plan))
                 .await;
             if failure == "none" {
                 result.unwrap();
@@ -3285,9 +3119,7 @@ path = '$HOME/.tool/bin'
                     }
                     assert!(
                         runtime
-                            .recover_sys_operation_approved(
-                                &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap()
-                            )
+                            .recover_sys_operation_approved(&approval_for(&recovery))
                             .await
                             .is_err()
                     );
@@ -3303,9 +3135,7 @@ path = '$HOME/.tool/bin'
                     recovery
                 };
                 let report = runtime
-                    .recover_sys_operation_approved(
-                        &PlanApprovalV1::for_reviewed_plan(&recovery).unwrap(),
-                    )
+                    .recover_sys_operation_approved(&approval_for(&recovery))
                     .await
                     .unwrap();
                 assert_eq!(
@@ -3439,11 +3269,7 @@ async fn profile_binding_plan(
 ) -> PlanV1 {
     match operation {
         PlanOperationV1::SysInit => runtime
-            .plan_sys_init(SysInitPlanRequest {
-                attached_only: false,
-                migrate: false,
-                os_id: "ubuntu".into(),
-            })
+            .plan_sys_init(sys_refresh_request("ubuntu"))
             .await
             .unwrap(),
         PlanOperationV1::SysBootstrap => runtime
@@ -3474,14 +3300,7 @@ async fn profile_binding_apply(
     match operation {
         PlanOperationV1::SysInit => {
             runtime
-                .init_sys_profile_approved(
-                    SysInitPlanRequest {
-                        attached_only: false,
-                        migrate: false,
-                        os_id: "ubuntu".into(),
-                    },
-                    approval,
-                )
+                .init_sys_profile_approved(sys_refresh_request("ubuntu"), approval)
                 .await?;
         }
         PlanOperationV1::SysBootstrap => {
@@ -3518,13 +3337,9 @@ async fn profile_binding_apply(
 async fn attach_for_disable(rt: &CoreRuntime<InMemoryHost>, op: PlanOperationV1) {
     if op == PlanOperationV1::SysProfileDisable {
         let plan = profile_binding_plan(rt, PlanOperationV1::SysInit, false).await;
-        profile_binding_apply(
-            rt,
-            PlanOperationV1::SysInit,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+        profile_binding_apply(rt, PlanOperationV1::SysInit, &approval_for(&plan))
+            .await
+            .unwrap();
     }
 }
 
@@ -3548,13 +3363,9 @@ async fn sys_profile_approval_binds_unselected_path_integrations() {
                 let control = profile_binding_fixture(enabled);
                 attach_for_disable(&control, operation).await;
                 let current = profile_binding_plan(&control, operation, false).await;
-                profile_binding_apply(
-                    &control,
-                    operation,
-                    &PlanApprovalV1::for_reviewed_plan(&current).unwrap(),
-                )
-                .await
-                .unwrap();
+                profile_binding_apply(&control, operation, &approval_for(&current))
+                    .await
+                    .unwrap();
                 let output = control
                     .host()
                     .read(
@@ -3676,7 +3487,7 @@ async fn interrupted_app_creation_blocks_sys_profile_before_app_receipt_exists()
     assert!(
         app.install_apps_approved(
             install,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &approval_for(&plan),
             &mut crate::runtime::NullObserver,
             &mut Interaction
         )
@@ -3688,7 +3499,7 @@ async fn interrupted_app_creation_blocks_sys_profile_before_app_receipt_exists()
     let blocked = runtime.plan_sys_profile(request).await.unwrap();
     assert_plan_diagnostic(&blocked, "app_sys_file_ownership_conflict");
     let recovery = app.plan_app_operation_recovery().await.unwrap();
-    app.recover_app_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+    app.recover_app_operation_approved(&approval_for(&recovery))
         .await
         .unwrap();
     assert!(
@@ -3707,10 +3518,7 @@ async fn disabling_unrecorded_sys_profile_is_a_receipt_free_noop() {
     let since = runtime.host().operations().len();
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
     assert!(plan.steps.iter().all(|s| s.action == PlanActionV1::None));
-    let report = runtime
-        .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    let report = approve_and_set_profile(&runtime, request, &plan).await;
     assert_eq!(
         report.outcome.unwrap().status,
         crate::runtime::SysItemStatus::Skipped
@@ -3720,31 +3528,10 @@ async fn disabling_unrecorded_sys_profile_is_a_receipt_free_noop() {
 
 #[tokio::test]
 async fn sys_profile_reorders_unchanged_phases_and_recovers_their_prior_order() {
-    let (runtime, request) = profile_toggle_fixture();
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file(
-            "sys/ubuntu/shine.toml",
-            runtime
-                .presets()
-                .get("sys/ubuntu/shine.toml")
-                .unwrap()
-                .to_vec(),
-        )
-        .file(
-            "sys/ubuntu/profile/base.pre.sh",
-            b"export BASE=1\n".to_vec(),
-        )
-        .build();
-    let runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    let (runtime, request) = profile_with_pre_and_post();
     let profile = runtime.context().home_dir.join(".bashrc");
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &plan).await;
     let ordered = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
     let post = ordered.find("# >>> shine ubuntu sys post >>>").unwrap();
     let reversed = format!(
@@ -3763,10 +3550,7 @@ async fn sys_profile_reorders_unchanged_phases_and_recovers_their_prior_order() 
                 .fail_write_after(runtime.context().shine_dir.join("sys-manifest.toml"), 0);
         }
         let result = runtime
-            .set_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
+            .set_sys_profile_approved(request.clone(), &approval_for(&plan))
             .await;
         let updated = String::from_utf8(runtime.host().read(&profile).await.unwrap()).unwrap();
         assert!(
@@ -3833,13 +3617,7 @@ async fn mirror_blocks_sys_profile_even_without_foreign_receipts() {
 async fn composed_sys_profile_checks_app_claims_even_with_current_startup_blocks() {
     let (runtime, mut request) = profile_toggle_fixture();
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &plan).await;
     request.enabled = false;
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
@@ -3881,13 +3659,7 @@ async fn composed_sys_profile_checks_app_claims_even_with_current_startup_blocks
 async fn occupied_sys_profile_rollback_blocks_before_phase_publication() {
     let (runtime, mut request) = profile_toggle_fixture();
     let setup = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&setup).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &setup).await;
     request.enabled = false;
     let path = runtime.context().home_dir.join(".bashrc");
     let startup = String::from_utf8(runtime.host().read(&path).await.unwrap()).unwrap();
@@ -4031,7 +3803,7 @@ async fn pending_shell_profile_reserves_files_for_app_and_sys_until_recovery() {
         .fail_write_after(runtime.context().shine_dir.join("shell-manifest.toml"), 0);
     assert!(
         runtime
-            .uninstall_shells_approved(remove, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .uninstall_shells_approved(remove, &approval_for(&plan))
             .await
             .is_err()
     );
@@ -4085,11 +3857,7 @@ async fn pending_shell_profile_reserves_files_for_app_and_sys_until_recovery() {
             assert_plan_diagnostic(&sys, "shell_profile_recovery_required");
         }
     }
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let init = sys_refresh_request("macos");
     let mut context = other.context().clone();
     context.platform = RuntimePlatform::Macos;
     context.shell = crate::runtime::ShellType::Zsh;
@@ -4097,7 +3865,7 @@ async fn pending_shell_profile_reserves_files_for_app_and_sys_until_recovery() {
     assert!(!mac.plan_sys_init(init.clone()).await.unwrap().is_ready());
     let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
     runtime
-        .recover_shell_operation_approved(&PlanApprovalV1::for_reviewed_plan(&recovery).unwrap())
+        .recover_shell_operation_approved(&approval_for(&recovery))
         .await
         .unwrap();
     assert!(mac.plan_sys_init(init).await.unwrap().is_ready());
@@ -4138,22 +3906,7 @@ async fn bootstrap_rejects_linked_startup_file_before_install_or_admin() {
 
 #[tokio::test]
 async fn position_only_profile_change_restores_original_layout_after_interruption() {
-    let (runtime, request) = profile_toggle_fixture();
-    let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
-        .file(
-            "sys/ubuntu/shine.toml",
-            runtime
-                .presets()
-                .get("sys/ubuntu/shine.toml")
-                .unwrap()
-                .to_vec(),
-        )
-        .file(
-            "sys/ubuntu/profile/base.pre.sh",
-            b"export BASE=1\n".to_vec(),
-        )
-        .build();
-    let runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
+    let (runtime, request) = profile_with_pre_and_post();
     let path = runtime.context().home_dir.join(".bashrc");
     let review = async || {
         PlanApprovalV1::for_reviewed_plan(&runtime.plan_sys_profile(request.clone()).await.unwrap())
@@ -4215,13 +3968,7 @@ async fn position_only_profile_change_restores_original_layout_after_interruptio
 async fn profile_enable_reports_receipt_only_change_and_preserves_noop_timestamp() {
     let (mut runtime, request) = profile_toggle_fixture();
     let first = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&first).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &first).await;
     // Keep the generated integration but simulate a lost enablement record.
     runtime.host().put_file(
         runtime.context().shine_dir.join("sys-manifest.toml"),
@@ -4229,13 +3976,8 @@ async fn profile_enable_reports_receipt_only_change_and_preserves_noop_timestamp
     );
     let apply = async |runtime: &CoreRuntime<InMemoryHost>| {
         let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-        runtime
-            .set_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
+        approve_and_set_profile(runtime, request.clone(), &plan)
             .await
-            .unwrap()
             .outcome
             .unwrap()
             .status
@@ -4300,13 +4042,7 @@ async fn disabling_revoked_integration_checks_only_remaining_profile_code() {
         .map(crate::trust::TrustGrantV1::for_reviewed_requirement)
         .collect();
     let plan = installed.plan_sys_profile(request.clone()).await.unwrap();
-    installed
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&installed, request.clone(), &plan).await;
     let profile = context.home_dir.join(".shine/profile/ubuntu-sys.post.sh");
     assert!(
         String::from_utf8(installed.host().read(&profile).await.unwrap())
@@ -4332,10 +4068,7 @@ async fn disabling_revoked_integration_checks_only_remaining_profile_code() {
                     .any(|b| b.target == "sys/profile/ubuntu")
             );
         } else {
-            let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
-            next.set_sys_profile_approved(request.clone(), &approval)
-                .await
-                .unwrap();
+            approve_and_set_profile(&next, request.clone(), &plan).await;
             let manifest = next.inspect_sys_run_manifest().await.unwrap();
             assert!(!manifest.entries[0].profile_enabled);
             assert!(
@@ -4354,13 +4087,7 @@ async fn switching_shells_keeps_empty_and_whitespace_only_startup_files() {
         let (mut runtime, request) = profile_toggle_fixture();
         let path = runtime.context().home_dir.join(".bashrc");
         let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-        runtime
-            .set_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
-            .await
-            .unwrap();
+        approve_and_set_profile(&runtime, request.clone(), &plan).await;
         let original = format!(
             "{}{remaining}",
             String::from_utf8(runtime.host().read(&path).await.unwrap()).unwrap()
@@ -4370,10 +4097,7 @@ async fn switching_shells_keeps_empty_and_whitespace_only_startup_files() {
             .put_file_with_mode(&path, original.into_bytes(), 0o100600);
         runtime.context_mut_for_test().shell = crate::runtime::ShellType::Zsh;
         let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-        runtime
-            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .unwrap();
+        approve_and_set_profile(&runtime, request, &plan).await;
         assert_eq!(
             runtime.host().read(&path).await.unwrap(),
             remaining.as_bytes()
@@ -4390,10 +4114,8 @@ async fn disabling_last_phase_releases_owner_idempotently() {
     let (runtime, mut request) = profile_toggle_fixture();
     let apply = async |request: SysProfilePlanRequest| {
         let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-        runtime
-            .set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        approve_and_set_profile(&runtime, request, &plan)
             .await
-            .unwrap()
             .outcome
             .unwrap()
     };
@@ -4422,20 +4144,10 @@ async fn configs_sharing_home_cannot_take_over_sys_profile() {
     let mut context = first.context().clone();
     context.shine_dir = context.home_dir.join("another-config");
     let other = CoreRuntime::new(first.host().clone(), context, first.presets().clone());
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "ubuntu".into(),
-    };
+    let init = sys_refresh_request("ubuntu");
     let old = first.plan_sys_init(init.clone()).await.unwrap();
     let plan = other.plan_sys_profile(request.clone()).await.unwrap();
-    other
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&other, request.clone(), &plan).await;
     let profile = first
         .context()
         .home_dir
@@ -4466,10 +4178,7 @@ async fn configs_sharing_home_cannot_take_over_sys_profile() {
     );
     assert!(
         first
-            .init_sys_profile_approved(
-                init.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&old).unwrap()
-            )
+            .init_sys_profile_approved(init.clone(), &approval_for(&old))
             .await
             .is_err()
     );
@@ -4500,7 +4209,7 @@ async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
         runtime
             .uninstall_apps_approved(
                 request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&previous).unwrap(),
+                &approval_for(&previous),
                 &mut crate::runtime::NullObserver,
                 &mut Interaction
             )
@@ -4510,7 +4219,7 @@ async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
     runtime
         .uninstall_apps_approved(
             request,
-            &PlanApprovalV1::for_reviewed_plan(&protected).unwrap(),
+            &approval_for(&protected),
             &mut crate::runtime::NullObserver,
             &mut Interaction,
         )
@@ -4523,13 +4232,7 @@ async fn app_cache_purge_preflights_nested_sys_files_before_removal() {
 async fn removed_bootstrap_item_can_still_be_disabled_by_receipt() {
     let (runtime, mut request) = profile_toggle_fixture();
     let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-    runtime
-        .set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+    approve_and_set_profile(&runtime, request.clone(), &plan).await;
     let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(
             "sys/ubuntu/shine.toml",
@@ -4546,13 +4249,7 @@ async fn removed_bootstrap_item_can_still_be_disabled_by_receipt() {
         request.enabled = false;
         let plan = retired.plan_sys_profile(request.clone()).await.unwrap();
         assert!(plan.is_ready() && plan.code_boundaries.iter().all(|b| b.target != "sys/tool"));
-        retired
-            .set_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
-            .await
-            .unwrap();
+        approve_and_set_profile(&retired, request.clone(), &plan).await;
         assert!(!retired.inspect_sys_run_manifest().await.unwrap().entries[0].profile_enabled);
         let active = retired
             .context()
@@ -4561,13 +4258,7 @@ async fn removed_bootstrap_item_can_still_be_disabled_by_receipt() {
         assert!(retired.host().metadata(&active).await.is_err());
         request.enabled = true;
         let plan = runtime.plan_sys_profile(request.clone()).await.unwrap();
-        runtime
-            .set_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
-            .await
-            .unwrap();
+        approve_and_set_profile(&runtime, request.clone(), &plan).await;
     }
 }
 
@@ -4575,11 +4266,7 @@ async fn removed_bootstrap_item_can_still_be_disabled_by_receipt() {
 async fn composed_profile_plans_do_not_require_git() {
     let (runtime, _) = profile_toggle_fixture();
     let init = runtime
-        .plan_sys_init(SysInitPlanRequest {
-            attached_only: false,
-            migrate: false,
-            os_id: "ubuntu".into(),
-        })
+        .plan_sys_init(sys_refresh_request("ubuntu"))
         .await
         .unwrap();
     let bootstrap = runtime
@@ -4636,12 +4323,7 @@ async fn missing_catalog_cannot_silently_disable_another_enabled_integration() {
     for name in ["other", "tool"] {
         request.item_id = name.into();
         let plan = full.plan_sys_profile(request.clone()).await.unwrap();
-        full.set_sys_profile_approved(
-            request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-        )
-        .await
-        .unwrap();
+        approve_and_set_profile(&full, request.clone(), &plan).await;
     }
     request.enabled = false;
     let plan = full.plan_sys_profile(request.clone()).await.unwrap();
@@ -4844,11 +4526,7 @@ async fn plain_legacy_receipt_only_blocks_when_a_generated_section_exists() {
         .build();
     let runtime = CoreRuntime::new(runtime.host().clone(), runtime.context().clone(), snapshot);
     runtime.host().put_file(runtime.context().shine_dir.join("sys-manifest.toml"), b"[[entries]]\nos_id='ubuntu'\nitem_id='tool'\nlabel='Tool'\nstatus='installed'\nupdated_at='1'\n".to_vec());
-    let request = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "ubuntu".into(),
-    };
+    let request = sys_refresh_request("ubuntu");
     assert!(
         runtime
             .plan_sys_init(request.clone())
@@ -4979,11 +4657,7 @@ async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
     let host = rt.host();
     let path = home.join(".zprofile");
     let script = home.join(".shine/profile/macos-sys.login.sh");
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let init = sys_refresh_request("macos");
     let plan = rt.plan_sys_init(init.clone()).await.unwrap();
     assert!(
         !plan
@@ -4994,12 +4668,9 @@ async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
                 path: review_path(rt.context(), &path),
             })
     );
-    rt.init_sys_profile_approved(
-        init.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    rt.init_sys_profile_approved(init.clone(), &approval_for(&plan))
+        .await
+        .unwrap();
     assert!(host.metadata(&path).await.is_err() && host.metadata(&script).await.is_err());
     let personal = "\u{feff}export PERSONAL=1\r\n";
     host.put_file_with_mode(&path, personal.as_bytes().to_vec(), 0o100600);
@@ -5012,12 +4683,7 @@ async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
             (FilesystemAccessV1::Write, &script),
         ],
     );
-    rt.set_sys_profile_approved(
-        req.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    approve_and_set_profile(&rt, req.clone(), &plan).await;
     let installed = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
     assert!(
         installed.starts_with(personal)
@@ -5033,22 +4699,13 @@ async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
     assert!(code.contains("LOGIN_TOOL") && !code.contains("INTERACTIVE_TOOL"));
     let plan = rt.plan_sys_init(init.clone()).await.unwrap();
     let outcome = rt
-        .init_sys_profile_approved(init, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .init_sys_profile_approved(init, &approval_for(&plan))
         .await
         .unwrap();
     assert_eq!(outcome.status, crate::runtime::SysItemStatus::Skipped);
 
     req.enabled = false;
-    let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
-    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
-    assert!(
-        rt.set_sys_profile_approved(
-            req.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap()
-        )
-        .await
-        .is_err()
-    );
+    interrupt_profile_manifest_write(&rt, req.clone()).await;
     assert_eq!(host.read(&path).await.unwrap(), personal.as_bytes());
     let edited = format!("{personal}# later edit\n");
     host.put_file_with_mode(&path, edited.as_bytes().to_vec(), 0o100600);
@@ -5057,9 +4714,7 @@ async fn sys_login_is_optional_and_disable_recovers_only_the_owned_loader() {
     let restored = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
     assert_eq!(restored, installed.replacen(personal, &edited, 1));
     let plan = rt.plan_sys_profile(req.clone()).await.unwrap();
-    rt.set_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_set_profile(&rt, req, &plan).await;
     let disabled = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
     assert_eq!(disabled, edited);
     assert_eq!(
@@ -5076,7 +4731,7 @@ async fn sys_login_binds_profile_inputs_and_does_not_attach_conflicting_code() {
         rt.host()
             .put_file(rt.context().home_dir.join(name), b"edited".to_vec());
         let err = rt
-            .set_sys_profile_approved(req, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+            .set_sys_profile_approved(req, &approval_for(&plan))
             .await
             .unwrap_err();
         assert!(
@@ -5105,12 +4760,8 @@ async fn sys_login_binds_profile_inputs_and_does_not_attach_conflicting_code() {
 
 async fn enabled_login_fixture() -> (CoreRuntime<InMemoryHost>, SysProfilePlanRequest) {
     let (rt, request) = login_fixture();
-    let approval =
-        PlanApprovalV1::for_reviewed_plan(&rt.plan_sys_profile(request.clone()).await.unwrap())
-            .unwrap();
-    rt.set_sys_profile_approved(request.clone(), &approval)
-        .await
-        .unwrap();
+    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
+    approve_and_set_profile(&rt, request.clone(), &plan).await;
     (rt, request)
 }
 
@@ -5166,11 +4817,7 @@ async fn sys_login_init_checks_previous_owner_before_taking_over_a_linked_profil
     let host = first.host();
     let home = &first.context().home_dir;
     let second = second_login_config(&first);
-    let request = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let request = sys_refresh_request("macos");
     let plan = second.plan_sys_init(request.clone()).await.unwrap();
     assert_plan_diagnostic(&plan, "sys_profile_configuration_conflict");
     let path = home.join(".zprofile");
@@ -5215,11 +4862,7 @@ async fn sys_login_missing_receipts_cannot_clear_a_linked_loader() {
     let receipt = first.context().shine_dir.join("sys-manifest.toml");
     let mut manifest = first.inspect_sys_run_manifest().await.unwrap();
     host.remove_file(&receipt).await.unwrap();
-    let request = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let request = sys_refresh_request("macos");
     let check = async |rt: &CoreRuntime<InMemoryHost>| {
         let since = host.operations().len();
         let error = rt.plan_sys_init(request.clone()).await.unwrap_err();
@@ -5278,12 +4921,7 @@ async fn sys_login_unrelated_link_is_untouched_without_active_login_items() {
     // A retained login script by itself does not prove that a loader is still active.
     toggle.enabled = false;
     let plan = rt.plan_sys_profile(toggle.clone()).await.unwrap();
-    rt.set_sys_profile_approved(
-        toggle.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    approve_and_set_profile(&rt, toggle.clone(), &plan).await;
     let home = &rt.context().home_dir;
     assert!(
         rt.host()
@@ -5296,20 +4934,13 @@ async fn sys_login_unrelated_link_is_untouched_without_active_login_items() {
     rt.host().put_file(&target, b"personal\n".to_vec());
     rt.host().remove_file(&path).await.unwrap();
     rt.host().symlink(&target, &path).await.unwrap();
-    let request = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let request = sys_refresh_request("macos");
     let other = second_login_config(&rt);
     for config in [&rt, &other] {
         let plan = config.plan_sys_init(request.clone()).await.unwrap();
         assert!(plan.is_ready());
         config
-            .init_sys_profile_approved(
-                request.clone(),
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-            )
+            .init_sys_profile_approved(request.clone(), &approval_for(&plan))
             .await
             .unwrap();
         assert_eq!(
@@ -5330,13 +4961,7 @@ async fn sys_login_enable_recovery_preserves_edited_personal_trailing_blank_line
     let path = rt.context().home_dir.join(".zprofile");
     let personal = "export ORIGINAL=1\n\n";
     host.put_file(&path, personal.as_bytes().to_vec());
-    let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
-    host.fail_write_after(rt.context().shine_dir.join("sys-manifest.toml"), 0);
-    assert!(
-        rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-            .await
-            .is_err()
-    );
+    interrupt_profile_manifest_write(&rt, request).await;
     let interrupted = String::from_utf8(host.read(&path).await.unwrap()).unwrap();
     assert!(interrupted.contains("sys login >>>"));
     host.put_file(
@@ -5392,9 +5017,7 @@ async fn disabled_login_bootstrap() -> (CoreRuntime<InMemoryHost>, SysBootstrapP
     let (rt, mut toggle) = enabled_login_fixture().await;
     toggle.enabled = false;
     let plan = rt.plan_sys_profile(toggle.clone()).await.unwrap();
-    rt.set_sys_profile_approved(toggle, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_set_profile(&rt, toggle, &plan).await;
     let request = SysBootstrapPlanRequest {
         os_id: "macos".into(),
         sys_shell: "zsh".into(),
@@ -5419,7 +5042,7 @@ async fn sys_login_bootstrap_receipt_failure_keeps_a_disabled_loader_detached() 
     let error = rt
         .run_sys_bootstrap_approved(
             request,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &approval_for(&plan),
             &mut Interaction,
             &mut crate::runtime::NullObserver,
         )
@@ -5442,14 +5065,10 @@ async fn sys_login_bootstrap_receipt_failure_keeps_a_disabled_loader_detached() 
     host.rename(&path, &target).await.unwrap();
     host.symlink(&target, &path).await.unwrap();
     let second = second_login_config(&rt);
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let init = sys_refresh_request("macos");
     let plan = second.plan_sys_init(init.clone()).await.unwrap();
     second
-        .init_sys_profile_approved(init, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
+        .init_sys_profile_approved(init, &approval_for(&plan))
         .await
         .unwrap();
     assert!(host.read(&target).await.unwrap().is_empty());
@@ -5467,7 +5086,7 @@ async fn sys_login_bootstrap_loader_failure_keeps_enabled_intent_for_init() {
     let error = rt
         .run_sys_bootstrap_approved(
             request,
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &approval_for(&plan),
             &mut Interaction,
             &mut crate::runtime::NullObserver,
         )
@@ -5478,18 +5097,11 @@ async fn sys_login_bootstrap_loader_failure_keeps_enabled_intent_for_init() {
     assert!(rt.inspect_sys_run_manifest().await.unwrap().entries[0].profile_enabled);
     let manifest = rt.context().shine_dir.join("sys-manifest.toml");
     let saved = host.read(&manifest).await.unwrap();
-    let init = SysInitPlanRequest {
-        attached_only: false,
-        migrate: false,
-        os_id: "macos".into(),
-    };
+    let init = sys_refresh_request("macos");
     let plan = rt.plan_sys_init(init.clone()).await.unwrap();
-    rt.init_sys_profile_approved(
-        init.clone(),
-        &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
-    )
-    .await
-    .unwrap();
+    rt.init_sys_profile_approved(init.clone(), &approval_for(&plan))
+        .await
+        .unwrap();
     assert_eq!(host.read(&manifest).await.unwrap(), saved);
     assert!(
         String::from_utf8(host.read(&path).await.unwrap())
@@ -5530,7 +5142,7 @@ async fn sys_login_bootstrap_cannot_detach_a_loader_restored_during_installation
     let result = rt
         .run_sys_bootstrap_approved(
             request.clone(),
-            &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+            &approval_for(&plan),
             &mut Interaction,
             &mut observer,
         )
@@ -5580,7 +5192,7 @@ async fn sys_login_bootstrap_composes_only_successful_integrations() {
         let report = rt
             .run_sys_bootstrap_approved(
                 request,
-                &PlanApprovalV1::for_reviewed_plan(&plan).unwrap(),
+                &approval_for(&plan),
                 &mut Interaction,
                 &mut PlainInstaller {
                     runtime: &rt,
@@ -5626,9 +5238,7 @@ async fn sys_login_bootstrap_composes_only_successful_integrations() {
 async fn sys_attached_upgrade_never_reconnects_after_approval() {
     let (rt, request) = profile_toggle_fixture();
     let plan = rt.plan_sys_profile(request.clone()).await.unwrap();
-    rt.set_sys_profile_approved(request, &PlanApprovalV1::for_reviewed_plan(&plan).unwrap())
-        .await
-        .unwrap();
+    approve_and_set_profile(&rt, request, &plan).await;
     let req = SysInitPlanRequest {
         os_id: "ubuntu".into(),
         attached_only: true,
@@ -5699,13 +5309,7 @@ async fn sys_removal_binds_original_and_managed_modes_across_admin_wait() {
         if change == "none" {
             assert_eq!(result.unwrap().summary.failed, 0);
             assert_eq!(host.read(&dest).await.unwrap(), b"original");
-            assert!(
-                rt.inspect_sys_run_manifest()
-                    .await
-                    .unwrap()
-                    .entries
-                    .is_empty()
-            );
+            assert!(sys_manifest(&rt).await.entries.is_empty());
         } else {
             assert!(result.is_err(), "{change} was accepted");
             assert!(
@@ -5784,15 +5388,7 @@ async fn sys_unrecorded_backup_is_outside_removal_approval() {
         let other = dest.with_file_name("personal");
         host.put_file(&other, b"other".to_vec());
         host.symlink(&other, &backup).await.unwrap();
-        let result = rt
-            .run_managed_sys_approved(
-                request,
-                &approval,
-                &mut Interaction,
-                &mut crate::runtime::NullObserver,
-            )
-            .await
-            .unwrap();
+        let result = run_sys_approved(&rt, request, &approval).await.unwrap();
         assert_eq!(result.summary.failed, 0);
         assert!(
             !host.operations()[since..]
@@ -5804,13 +5400,7 @@ async fn sys_unrecorded_backup_is_outside_removal_approval() {
             crate::runtime::FileKind::Symlink
         );
         assert_eq!(host.read(&other).await.unwrap(), b"other");
-        assert!(
-            rt.inspect_sys_run_manifest()
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        assert!(sys_manifest(&rt).await.entries.is_empty());
     }
 }
 

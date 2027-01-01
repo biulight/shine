@@ -44,6 +44,9 @@ App 文件级 `dest` 还支持 `{ base = "data-dir", path = "com.example.app" }`
 适用于 Shell 的 `files.runtime` 以及 App 的脚本 hook、生成器和 artifact。
 Sys 安装器没有 `runtime` 字段。Bun Shell 入口不能与 `needs_source = true` 组合。
 
+在 Windows 上，每个 App 生成器、脚本 hook 或 artifact 同时最多运行 32 个进程，
+包括脚本自身及其所有后代进程。请据此限制并行任务数。生成器结束时，Shine 会终止其余的生成器进程。
+
 Bun 的安装与语言行为见 [Bun 官方文档](https://bun.sh/docs)。外部预设使用 registry 包的方法见
 [锁定依赖](../guides/author-presets.md#在外部-bun-预设中使用锁定依赖)。
 

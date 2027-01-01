@@ -67,8 +67,7 @@ where
         let mut rolled_back_actions = Vec::new();
         let mut summary = crate::runtime::RecoverySummary::default();
         for action in journal.action_ir.actions.clone().iter().rev() {
-            self.check_mirror_paths(&crate::runtime::file_claims::app_action_paths(&action.kind))
-                .await?;
+            self.check_mirror_paths(&app_action_paths(action)).await?;
             let action_state = journal.action_state(&action.action_id)?;
             // Only creation has no rollback material to clean after receipt commit.
             if matches!(

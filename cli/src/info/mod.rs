@@ -478,6 +478,7 @@ fn print_shell_update_row(file: &collect::ShellInfoFile) {
 
 fn app_update_visible(file: &collect::AppInfoFile) -> bool {
     file.manual.is_some()
+        || file.restore
         || matches!(
             file.status,
             FileStatus::UpdateAvail
@@ -500,9 +501,12 @@ fn print_app_update_row(config: &Config, file: &collect::AppInfoFile) {
         println!("  !  {}  user modified; relocation skipped", label);
     } else if file.restore {
         let target = crate::shell_quote::command_arg(&format!("app/{}", file.category.name));
-        println!(
-            "  !  {label}  destination missing. Review restoration with `shine upgrade {target}`."
-        );
+        let reason = if file.status == FileStatus::Partial {
+            "missing managed keys"
+        } else {
+            "destination missing"
+        };
+        println!("  !  {label}  {reason}. Review restoration with `shine upgrade {target}`.");
     } else if file.status == FileStatus::UserModified && file.secret.is_none() {
         println!(
             "  ~  {label}  Local changes preserved. Use `shine info <TARGET> --diff` to compare."

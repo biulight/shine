@@ -199,6 +199,7 @@ pub(crate) async fn review_plans(
         requests,
         yes,
         false,
+        false,
         if crate::presentation::security_plan_verbose() {
             PlanRenderMode::Detailed
         } else {
@@ -219,6 +220,7 @@ pub(crate) async fn review_bootstrap_plans(
         requests,
         yes,
         false,
+        false,
         if verbose {
             PlanRenderMode::Detailed
         } else {
@@ -234,12 +236,14 @@ pub(crate) async fn review_upgrade_plans(
     yes: bool,
     verbose: bool,
     review_keys: bool,
+    skip_admin: bool,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
-    review_plans_with_render_mode(
+    let reviewed = review_plans_with_render_mode(
         config,
         requests,
         yes,
         review_keys,
+        skip_admin,
         if verbose {
             if crate::presentation::full_upgrade_plan() {
                 PlanRenderMode::Detailed
@@ -250,38 +254,35 @@ pub(crate) async fn review_upgrade_plans(
             PlanRenderMode::Compact
         },
     )
-    .await
+    .await?;
+    if skip_admin
+        && reviewed.iter().any(|p| {
+            p.permissions()
+                .contains(&shine_core::plan::PermissionV1::Administrator)
+        })
+    {
+        bail!("Privilege requirements changed. Retry --skip-admin.");
+    }
+    Ok(reviewed)
 }
 
 /// Observe only. Non-converged requests still use the existing human review and
 /// fresh approval path; no reviewed request or approval leaves this fast path.
-pub(crate) async fn finish_converged_upgrade(
+pub(crate) async fn render_converged_upgrade(
     config: &Config,
-    service: &crate::core_runtime::ConfiguredFrontend,
-    requests: Vec<LifecyclePlanRequest>,
+    planned: &[PlanV1],
     verbose: bool,
     review_keys: bool,
 ) -> Result<bool> {
-    let mut planned = Vec::new();
-    for request in requests {
-        let report = service
-            .review(&request.service_request())
-            .await
-            .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
-        planned.push((request, report.plan));
-    }
-    if !planned.iter().all(|(_, plan)| plan.is_converged_upgrade()) {
+    if !planned.iter().all(|plan| plan.is_converged_upgrade()) {
         return Ok(false);
     }
     if review_keys
-        && (!planned
-            .iter()
-            .any(|(request, _)| matches!(request, LifecyclePlanRequest::App(_)))
-            || planned.iter().any(|(_, plan)| {
-                plan.steps
-                    .iter()
-                    .any(|step| json_keys::offers_choice(step, true))
-            }))
+        && planned.iter().any(|plan| {
+            plan.steps
+                .iter()
+                .any(|step| json_keys::offers_choice(step, true))
+        })
     {
         return Ok(false);
     }
@@ -291,14 +292,13 @@ pub(crate) async fn finish_converged_upgrade(
     if verbose {
         crate::config::print_presets_note(config);
         if crate::presentation::full_upgrade_plan() {
-            for (_, plan) in &planned {
+            for plan in planned {
                 for line in render_plan_lines(plan, &config_digest)? {
                     println!("{line}");
                 }
             }
         }
     }
-    println!("{}", crate::colors::dim("Nothing to upgrade."));
     Ok(true)
 }
 
@@ -315,6 +315,7 @@ async fn review_plans_with_render_mode(
     requests: impl IntoIterator<Item = LifecyclePlanRequest>,
     yes: bool,
     review_keys: bool,
+    skip_admin: bool,
     render_mode: PlanRenderMode,
 ) -> Result<Vec<ReviewedLifecyclePlan>> {
     let code_confirmation =
@@ -368,18 +369,16 @@ async fn review_plans_with_render_mode(
                 .into_trusted();
             // Adopting a saved key can add rollback and hook observations to a formerly
             // converged plan. Check the original request against the same inputs first.
-            if review_keys {
-                let original = trusted
-                    .review_with_code_confirmation(shine_core::frontend::ReviewRequest::App(
-                        app.clone(),
-                    ))
-                    .await
-                    .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
-                if original.report().plan != *initial {
-                    bail!(
-                        "App settings changed during JSON ownership review. Review the upgrade again."
-                    );
-                }
+            let original = trusted
+                .review_with_code_confirmation(shine_core::frontend::ReviewRequest::App(
+                    app.clone(),
+                ))
+                .await
+                .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
+            if original.report().plan != *initial {
+                bail!(
+                    "App settings changed during JSON ownership review. Review the upgrade again."
+                );
             }
             app.adopt_json_keys.extend(choices.keys().cloned());
             let selected = trusted
@@ -388,10 +387,21 @@ async fn review_plans_with_render_mode(
                 .map_err(shine_core::frontend::FrontendServiceError::into_source)?;
             if !json_keys::matches_selection(&selected.report().plan, choices)
                 || selected.report().plan.inputs.preset != initial.inputs.preset
-                || (!review_keys && selected.report().plan.inputs != initial.inputs)
             {
                 bail!(
                     "App settings changed during JSON ownership review. Review the upgrade again."
+                );
+            }
+            let plan = &selected.report().plan;
+            if skip_admin
+                && plan.is_ready()
+                && plan
+                    .permissions
+                    .required
+                    .contains(&shine_core::plan::PermissionV1::Administrator)
+            {
+                bail!(
+                    "Taking over these settings requires administrator access. Keep personal keys or rerun without --skip-admin."
                 );
             }
             runtime = trusted.into_runtime();
@@ -771,6 +781,8 @@ fn blocked_plan_error(
     }
 }
 
+pub(crate) const ADMIN_JSON_HANDOFF_NOTICE: &str = "An administrator-managed JSON file cannot take over a retiring path. Review the old installation separately before installing the replacement.";
+
 fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'static str {
     if diagnostics.contains("app_recovery_required") {
         "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
@@ -800,6 +812,8 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "App recovery is blocked because the interrupted operation contains an action that cannot be rolled back automatically; no changes were made"
     } else if diagnostics.contains("app_backup_restore_unavailable") {
         "Backup restoration requires the installed file and its recorded backup. Recover the missing file at its recorded path, then retry."
+    } else if diagnostics.contains("app_admin_json_handoff_unsupported") {
+        ADMIN_JSON_HANDOFF_NOTICE
     } else if diagnostics.contains("app_relocation_unsupported") {
         "This static App move has no supported relocation action. Uninstall the old installation before installing at the new destination."
     } else if diagnostics.contains("app_strategy_json_key_occupied") {
@@ -852,10 +866,20 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
         "The installed receipt covers only selected JSON keys. Preserve the other settings before switching this destination to whole-file copy."
     } else if diagnostics.contains("app_json_receipt_with_backup") {
         "The installed JSON merge receipt also claims a whole-file backup. Inspect the original backup and destination before repairing the receipt."
+    } else if diagnostics.contains("app_strategy_privilege_changed") {
+        "Cannot switch App file strategies and administrator requirements together. Restore the original administrator requirements before retrying."
+    } else if diagnostics.contains("app_json_destination_invalid") {
+        "App JSON merge blocked. Back up the existing file and check that it contains a valid JSON object."
+    } else if diagnostics.contains("app_recreation_privilege_changed") {
+        "Cannot restore a missing App file or managed keys with changed administrator requirements. Restore the original preset permissions before retrying."
+    } else if diagnostics.contains("app_personal_receipt_requires_upgrade") {
+        "Only personal settings remain. Run `shine upgrade app/<category>` to update the installation record without creating a file."
     } else if diagnostics.contains("app_backup_occupied") {
         "security Plan is blocked because the App backup path already exists or is reserved by another resource; check the preset destinations and installation receipts"
     } else if diagnostics.contains("app_copy_destination_not_regular") {
         "App copy blocked. The destination must be a regular file. Symbolic links and directories are preserved."
+    } else if diagnostics.contains("app_json_destination_not_regular") {
+        "App JSON merge blocked. The destination must be a regular file. Symbolic links and directories are preserved."
     } else if diagnostics.contains("app_backup_source_not_regular") {
         "security Plan is blocked because backup-aware App creation requires an unowned regular file; the destination was preserved"
     } else if diagnostics.contains("app_update_rollback_occupied") {
@@ -873,7 +897,7 @@ pub(crate) async fn legacy_removal(
         && let Some(id) = &request.target
     {
         return Ok(
-            shine_core::runtime::SysRunManifest::load(&RealHost, config.shine_dir())
+            shine_core::runtime::SysRunManifest::inspect(&RealHost, config.shine_dir())
                 .await?
                 .unique_entry(&request.os_id, id)?
                 .is_some_and(|e| e.legacy_file().is_some()),
@@ -1049,7 +1073,15 @@ pub(crate) fn ensure_preview_ready(plan: &PlanV1) -> Result<()> {
             .iter()
             .flat_map(|step| step.diagnostic_codes.iter().cloned())
             .collect();
-        bail!("{}", blocked_plan_error(&[plan], &diagnostics));
+        let mut reason = blocked_plan_error(&[plan], &diagnostics);
+        // A blocked upgrade can stop in --skip-admin selection, before normal rendering.
+        if plan.operation == shine_core::plan::PlanOperationV1::Upgrade {
+            for line in render_compact_steps(plan) {
+                reason.push('\n');
+                reason.push_str(&line);
+            }
+        }
+        bail!(reason);
     }
     Ok(())
 }

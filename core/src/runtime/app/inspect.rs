@@ -9,8 +9,27 @@ enum AppInspectionMode {
     Evaluated,
 }
 
+impl AppFileInspection {
+    pub(crate) fn static_restore_available(&self) -> bool {
+        self.secret.is_none()
+            && self.file.generator.is_none()
+            && self.desired_content.is_some()
+            && (self.status == InspectionFileStatus::Missing
+                || (self.status == InspectionFileStatus::Partial
+                    && !self.file.install_strategy.is_copy()
+                    && !self.file.install_strategy.has_only_personal_keys()
+                    && self
+                        .manifest_entry
+                        .as_ref()
+                        .is_some_and(|e| e.requires_admin == self.file.requires_admin)))
+    }
+}
+
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
-    async fn app_destination_metadata(&self, path: &Path) -> Result<Option<FileMetadata>> {
+    pub(super) async fn app_destination_metadata(
+        &self,
+        path: &Path,
+    ) -> Result<Option<FileMetadata>> {
         match self.host.metadata(path).await {
             Ok(metadata) => Ok(Some(metadata)),
             Err(error) if error.is_not_found() => Ok(None),
@@ -24,7 +43,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     ) -> Result<Option<FileMetadata>> {
         let metadata = self.app_destination_metadata(path).await?;
         if metadata.as_ref().is_some_and(|m| m.kind != FileKind::File) {
-            bail!("App copy blocked. The destination must be a regular file.");
+            bail!("App write blocked. The destination must be a regular file.");
         }
         Ok(metadata)
     }
@@ -46,7 +65,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
     }
     /// Receipt-owned resources absent from the effective App metadata. No code is evaluated.
     pub(crate) async fn missing_app_sources(&self) -> Result<Vec<(String, String)>> {
-        let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_app_manifest().await?;
         let mut receipts = BTreeMap::<&str, BTreeSet<&str>>::new();
         for entry in manifest.effective_entries(None) {
             if let Some((category, resource)) = app_source_parts(&entry.source) {
@@ -86,7 +105,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .filter_map(|name| self.parse_app_category(name).transpose())
                 .collect::<Result<Vec<_>>>()?
         };
-        let manifest = load_manifest(&self.host, &self.context.shine_dir).await?;
+        let manifest = self.inspect_app_manifest().await?;
         if self.secret_observer().is_none()
             && categories
                 .iter()
@@ -112,7 +131,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             let entry = manifest.find_by_source(&source);
             let relocating = entry.is_some_and(|entry| entry.destination != assessment.destination);
             let manual = assessment.file.generator.as_ref().is_some_and(|g| !g.auto);
-            let kind = if relocating || (entry.is_some() && assessment.file.is_static_copy()) {
+            let kind = if relocating
+                || (!manual && entry.is_some_and(|e| !assessment.file.only_saved_personal_keys(e)))
+            {
                 self.app_destination_metadata(&assessment.destination)
                     .await?
                     .map(|m| m.kind)
@@ -161,6 +182,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         None,
                     )
                 });
+            let mut use_static = assessment.file.generator.is_none();
             if let Some(entry) = entry
                 && let Some(review) = super::super::app_change::json_key_review(
                     &assessment.file.install_strategy,
@@ -171,10 +193,20 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 )?
             {
                 assessment.file.apply_json_review(&review);
+                if review.uses_static_fallback(entry)
+                    && let Some(g) = &assessment.file.generator
+                    && !super::super::app_change::app_file_modified(
+                        Some(entry),
+                        current_content.as_deref(),
+                        &assessment.destination,
+                    )
+                {
+                    let selected = g.selected(&self.context.env);
+                    use_static =
+                        selected.auto && !self.context.env.contains_key(&selected.when_env);
+                }
             }
-            if assessment.file.generator.is_none()
-                && matches!(assessment.content, AppContentAssessment::NotEvaluated)
-            {
+            if use_static && matches!(assessment.content, AppContentAssessment::NotEvaluated) {
                 assessment.content = AppContentAssessment::Ready(
                     self.static_app_content(&assessment.category.name, &assessment.file)?,
                 );
@@ -184,7 +216,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 &assessment.category.name,
                 &assessment.file.source_rel,
             );
-            let mut inspection = project_app_inspection(
+            let mut inspection = match project_app_inspection(
                 assessment,
                 source_path,
                 entry.cloned(),
@@ -192,9 +224,23 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 current_content,
                 &installed_categories,
                 mode,
-            )?;
+            ) {
+                Ok(file) => file,
+                Err(error) => {
+                    if let Some(entry) = entry
+                        && self
+                            .pending_app_file_paths()
+                            .await
+                            .is_ok_and(|paths| paths.contains(&entry.destination))
+                    {
+                        return Err(error.context(APP_RECOVERY_HINT));
+                    }
+                    return Err(error);
+                }
+            };
             if non_regular {
-                inspection.assessment_diagnostic = Some("app_copy_destination_not_regular");
+                inspection.assessment_diagnostic =
+                    Some(inspection.file.install_strategy.non_regular_diagnostic());
             }
             if inspection.manual == Some(Guide::Refresh)
                 && let Some(code) = refresh_blocker
@@ -206,6 +252,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     self.app_external_source_kinds(&inspection.category.name);
             }
             if mode == AppInspectionMode::Evaluated
+                && inspection.assessment_diagnostic != Some("app_personal_keys_only")
                 && let Some(generator) = inspection
                     .file
                     .generator
@@ -229,14 +276,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             }
             // An install of a new sibling would also revisit every installed generator.
             // Keep this observation with the category before any frontend filters by source.
-            if occupied || relocating {
+            if relocating || inspection.status == InspectionFileStatus::DestinationConflict {
                 install_blockers.insert(
                     inspection.category.name.clone(),
-                    AppInstallBlocker::Destination,
+                    (AppInstallBlocker::Destination, false),
                 );
+            } else if inspection.status == InspectionFileStatus::UpdateAvail
+                && inspection.assessment_diagnostic == Some("app_personal_keys_only")
+            {
+                install_blockers
+                    .entry(inspection.category.name.clone())
+                    .or_insert((AppInstallBlocker::Destination, true));
             } else if entry
                 .is_some_and(|entry| !inspection.file.has_unchanged_personal_ownership(entry))
-                && let Some(generator) = inspection.file.generator.as_ref().filter(|g| !g.auto)
+                && let Some(generator) = inspection.file.generator.as_ref()
+                && (!generator.auto || inspection.current_content.is_some())
                 && !self
                     .context
                     .env
@@ -244,9 +298,14 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             {
                 install_blockers
                     .entry(inspection.category.name.clone())
-                    .or_insert_with(|| AppInstallBlocker::MissingTrigger {
-                        source: inspection.file.source_rel.clone(),
-                        key: generator.when_env.clone(),
+                    .or_insert_with(|| {
+                        (
+                            AppInstallBlocker::MissingTrigger {
+                                source: inspection.file.source_rel.clone(),
+                                key: generator.when_env.clone(),
+                            },
+                            true,
+                        )
                     });
             }
             files.push(inspection);
@@ -256,13 +315,19 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             .await?
         {
             if file.status == InspectionFileStatus::DestinationConflict {
-                install_blockers.insert(file.category.name.clone(), AppInstallBlocker::Destination);
+                install_blockers.insert(
+                    file.category.name.clone(),
+                    (AppInstallBlocker::Destination, false),
+                );
             }
             files.push(file);
         }
         for file in &mut files {
-            if let Some(blocker) = install_blockers.get(&file.category.name) {
+            if let Some((blocker, can_upgrade)) = install_blockers.get(&file.category.name) {
                 file.category_install_blocked = true;
+                if *can_upgrade && file.static_restore_available() {
+                    file.assessment_diagnostic = Some("app_restore_requires_upgrade");
+                }
                 if file.manual == Some(Guide::Install) {
                     file.manual = Some(Guide::InstallBlocked(blocker.clone()));
                 }
@@ -367,8 +432,18 @@ impl AppFile {
 fn strategy_label(strategy: &AppInstallStrategy) -> String {
     match strategy {
         AppInstallStrategy::Copy => "copy".into(),
-        AppInstallStrategy::JsonMerge { managed_keys, .. } => {
-            format!("json-merge ({})", managed_keys.join(", "))
+        AppInstallStrategy::JsonMerge {
+            managed_keys,
+            personal_keys,
+        } => {
+            let mut label = format!("json-merge ({})", managed_keys.join(", "));
+            if !personal_keys.is_empty() {
+                label.push_str(&format!(
+                    " personal ({})",
+                    personal_keys.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            label
         }
     }
 }
@@ -390,12 +465,38 @@ fn project_app_inspection(
     let personal_only = entry
         .as_ref()
         .is_some_and(|entry| assessment.file.has_unchanged_personal_ownership(entry));
-    let trigger_missing = mode == AppInspectionMode::Evaluated
-        && manual_generator
+    let missing = !occupied
+        && !personal_only
+        && assessment.content.error().is_none()
+        && current_content.is_none()
+        && entry
+            .as_ref()
+            .is_some_and(|e| e.destination == assessment.destination);
+    let receipt_only = missing && assessment.file.install_strategy.has_only_personal_keys();
+    let privilege_conflict = entry
+        .as_ref()
+        .filter(|e| {
+            !receipt_only
+                && !occupied
+                && e.destination == assessment.destination
+                && (missing || current_content.is_some())
+        })
+        .and_then(|e| {
+            assessment
+                .file
+                .privilege_conflict(e, current_content.as_deref())
+        });
+    let trigger_missing = !receipt_only
+        && privilege_conflict.is_none()
+        && mode == AppInspectionMode::Evaluated
+        && assessment.file.generator.is_some()
         && !personal_only
         && matches!(assessment.content, AppContentAssessment::NotEvaluated);
     let mut changes = Vec::new();
-    let status = if occupied {
+    let mut matching_receipt = false;
+    let status = if receipt_only {
+        InspectionFileStatus::UpdateAvail
+    } else if occupied || privilege_conflict.is_some() {
         InspectionFileStatus::DestinationConflict
     } else if entry
         .as_ref()
@@ -448,16 +549,25 @@ fn project_app_inspection(
                     .transpose()?;
                 let desired_strategy = &assessment.file.install_strategy;
                 let current_for_comparison = if &entry.install_strategy != desired_strategy {
-                    changes.push(InspectionChange::DeploymentChanged {
-                        field: "install strategy",
-                        from: strategy_label(&entry.install_strategy),
-                        to: strategy_label(desired_strategy),
-                    });
-                    current_content.as_deref().and_then(|bytes| {
+                    let current = current_content.as_deref().and_then(|bytes| {
                         installed_strategy_hash(desired_strategy, bytes)
                             .ok()
                             .flatten()
-                    })
+                    });
+                    matching_receipt = matches!(assessment.content, AppContentAssessment::Ready(_))
+                        && desired.is_some()
+                        && desired == current
+                        && assessment.file.can_reduce_ownership_without_write(entry);
+                    changes.push(InspectionChange::DeploymentChanged {
+                        field: if matching_receipt {
+                            "installation record only"
+                        } else {
+                            "install strategy"
+                        },
+                        from: strategy_label(&entry.install_strategy),
+                        to: strategy_label(desired_strategy),
+                    });
+                    current
                 } else {
                     Some(entry.content_hash)
                 };
@@ -507,8 +617,8 @@ fn project_app_inspection(
         InspectionFileStatus::NotInstalled
     };
     let content = assessment.content;
-    let manual = if !manual_generator {
-        None
+    let manual = if !manual_generator || receipt_only {
+        trigger_missing.then_some(Guide::MissingTrigger)
     } else if let Some((from, to)) = changes.iter().find_map(|change| match change {
         InspectionChange::DestinationRelocated { from, to } => Some((from, to)),
         _ => None,
@@ -547,11 +657,19 @@ fn project_app_inspection(
         code_analysis: None,
         generator_trust_sources: Default::default(),
         assessment_error: content.error().map(str::to_owned),
-        assessment_diagnostic: if manual_generator
-            && personal_only
-            && matches!(content, AppContentAssessment::NotEvaluated)
+        assessment_diagnostic: if privilege_conflict.is_some() {
+            privilege_conflict
+        } else if matching_receipt {
+            Some("app_matching_receipt_update")
+        } else if receipt_only
+            || (personal_only && matches!(content, AppContentAssessment::NotEvaluated))
         {
             Some("app_personal_keys_only")
+        } else if personal_only
+            && status == InspectionFileStatus::UpdateAvail
+            && content.bytes().is_some()
+        {
+            Some("app_personal_receipt_relocation")
         } else if trigger_missing {
             Some("app_generator_trigger_missing")
         } else {

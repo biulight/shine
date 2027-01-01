@@ -6,6 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static AUTHORIZED: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn skip_admin_hint(error: anyhow::Error, skip_admin: bool) -> anyhow::Error {
+    if !skip_admin && error.is::<shine_core::runtime::AdminAuthorizationDenied>() {
+        error.context("To defer privileged changes, retry the same command with --skip-admin.")
+    } else {
+        error
+    }
+}
+
 pub async fn ensure_admin(action_count: usize) -> Result<bool> {
     if AUTHORIZED.load(Ordering::Acquire) {
         return Ok(true);

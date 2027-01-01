@@ -48,10 +48,8 @@ impl<H> CoreRuntime<H> {
             for file in &category.files {
                 let destination = self.app_destination(category, file)?;
                 let entry = manifest.find_by_source(&file.logical_source(&category.name));
-                let defer_generator = entry.is_some_and(|entry| {
-                    entry.install_strategy.has_only_personal_keys()
-                        && file.declares_only_saved_personal_keys(entry)
-                });
+                let defer_generator =
+                    entry.is_some_and(|entry| file.only_saved_personal_keys(entry));
                 let defer = match mode {
                     StaticAssessmentMode::Inspect => {
                         file.generator.is_some() || needs_ownership_observation(file, entry)
@@ -93,40 +91,42 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             );
         }
         let preserve_errors = policy == AppAssessmentPolicy::InspectEvaluated;
+        let mut ran_generator = false;
         let mut assessed = Vec::new();
         for category in categories {
             for file in &category.files {
                 self.check_analysis_command()?;
                 let destination = self.app_destination(category, file)?;
                 let entry = manifest.find_by_source(&file.logical_source(&category.name));
-                if (preserve_errors && needs_ownership_observation(file, entry))
+                let row = |destination, content| AssessedAppFile {
+                    category: category.clone(),
+                    file: file.clone(),
+                    destination,
+                    content,
+                };
+                let deferred = match policy {
+                    AppAssessmentPolicy::Upgrade(plan) => file
+                        .plan_steps(plan, &format!("app/{}", category.name))
+                        .any(|step| {
+                            step.kind == Some(PlanStepKindV1::AppPersonalReceiptUpdate)
+                                || step.action == PlanActionV1::Preserve
+                                || (file.generator.is_some() && step.action == PlanActionV1::None)
+                        }),
+                    _ => false,
+                };
+                if deferred
+                    || (preserve_errors && needs_ownership_observation(file, entry))
                     || (file.generator.is_some()
                         && !preserve_errors
                         && entry.is_some_and(|entry| file.has_unchanged_personal_ownership(entry)))
                 {
-                    assessed.push(AssessedAppFile {
-                        category: category.clone(),
-                        file: file.clone(),
-                        destination,
-                        content: AppContentAssessment::NotEvaluated,
-                    });
+                    assessed.push(row(destination, AppContentAssessment::NotEvaluated));
                     continue;
                 }
-                if let AppAssessmentPolicy::Upgrade(plan) = policy
-                    && plan_preserves_app_file(
-                        plan,
-                        &format!("app/{}", category.name),
-                        &file.source_rel.display().to_string(),
-                    )
-                {
-                    assessed.push(AssessedAppFile {
-                        category: category.clone(),
-                        file: file.clone(),
-                        destination,
-                        content: AppContentAssessment::NotEvaluated,
-                    });
-                    continue;
-                }
+                let fallback = || {
+                    self.static_app_content(&category.name, file)
+                        .map(AppContentAssessment::Ready)
+                };
                 let content = if let Some(generator) = &file.generator {
                     let generator = generator.selected(&self.context.env);
                     let explicit = match policy {
@@ -137,47 +137,45 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                     };
                     let triggered = self.context.env.contains_key(&generator.when_env)
                         && (explicit || generator.auto);
-                    // Install may use the static source. It cannot predict a manual refresh.
-                    if preserve_errors
-                        && !generator.auto
-                        && generator.refresh_input_missing(&self.context.env)
-                    {
-                        assessed.push(AssessedAppFile {
-                            category: category.clone(),
-                            file: file.clone(),
-                            destination,
-                            content: AppContentAssessment::NotEvaluated,
-                        });
+                    // A new automatic file can use the static fallback. A manual
+                    // refresh requires a nonblank input even for a new file.
+                    let missing = if generator.auto {
+                        entry.is_some() && !triggered
+                    } else {
+                        generator.refresh_input_missing(&self.context.env)
+                    };
+                    let receipt_only = preserve_errors
+                        && triggered
+                        && entry.is_some_and(|e| {
+                            e.destination == destination
+                                && file.declares_only_saved_personal_keys(e)
+                        })
+                        && self.app_destination_metadata(&destination).await?.is_none();
+                    if receipt_only || (preserve_errors && missing) {
+                        assessed.push(row(destination, AppContentAssessment::NotEvaluated));
                         continue;
                     }
                     if preserve_errors && triggered {
-                        let binding = self.generator_analysis(
-                            category,
-                            file.source_rel
-                                .to_str()
-                                .context("App source is not UTF-8")?,
-                            generator,
-                        )?;
-                        self.prepare_code_analysis(&[binding]).await?;
-                        let binding = self.generator_analysis(
-                            category,
-                            file.source_rel
-                                .to_str()
-                                .context("App source is not UTF-8")?,
-                            generator,
-                        )?;
-                        if let Err(error) = self.require_code_analysis(&binding) {
+                        let binding = || {
+                            self.generator_analysis(
+                                category,
+                                file.source_rel
+                                    .to_str()
+                                    .context("App source is not UTF-8")?,
+                                generator,
+                            )
+                        };
+                        self.prepare_code_analysis(&[binding()?]).await?;
+                        if let Err(error) = self.require_code_analysis(&binding()?) {
                             if error.is::<crate::analysis::TerminalFailure>() {
                                 return Err(error);
                             }
-                            assessed.push(AssessedAppFile {
-                                category: category.clone(),
-                                file: file.clone(),
+                            assessed.push(row(
                                 destination,
-                                content: AppContentAssessment::EvaluationFailed {
+                                AppContentAssessment::EvaluationFailed {
                                     error: format!("{error:#}"),
                                 },
-                            });
+                            ));
                             continue;
                         }
                     }
@@ -186,17 +184,16 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                         && let Err(error) =
                             self.ensure_app_code_allowed(&category.name, "generator")
                     {
-                        assessed.push(AssessedAppFile {
-                            category: category.clone(),
-                            file: file.clone(),
+                        assessed.push(row(
                             destination,
-                            content: AppContentAssessment::TrustRequired {
+                            AppContentAssessment::TrustRequired {
                                 error: format!("{error:#}"),
                             },
-                        });
+                        ));
                         continue;
                     }
-                    let raw = match self
+                    ran_generator |= triggered;
+                    let content = match self
                         .run_app_generator(
                             AppGeneratorRequest {
                                 category: category.name.clone(),
@@ -208,9 +205,25 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                         )
                         .await
                     {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) => self.app_source_bytes(&category.name, file)?.to_vec(),
+                        Ok(Some(bytes)) => AppContentAssessment::Generated(
+                            crate::install::transforms::apply(
+                                &file.transforms,
+                                &bytes,
+                                &self.context.env,
+                            )
+                            .with_context(|| {
+                                format!("transform failed: {}", file.transforms.join(", "))
+                            })?,
+                        ),
+                        Ok(None) => fallback()?,
                         Err(error) if error.is::<crate::analysis::TerminalFailure>() => {
+                            return Err(error);
+                        }
+                        // A new source cannot fall back to a file the same upgrade will prune.
+                        Err(error)
+                            if matches!(policy, AppAssessmentPolicy::Upgrade(_))
+                                && entry.is_none() =>
+                        {
                             return Err(error);
                         }
                         Err(error)
@@ -218,32 +231,37 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                                 || (manifest.find_by_dest(&destination).is_some()
                                     && self.host.metadata(&destination).await.is_ok()) =>
                         {
-                            assessed.push(AssessedAppFile {
-                                category: category.clone(),
-                                file: file.clone(),
+                            assessed.push(row(
                                 destination,
-                                content: AppContentAssessment::EvaluationFailed {
+                                AppContentAssessment::EvaluationFailed {
                                     error: format!("{error:#}"),
                                 },
-                            });
+                            ));
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
-                    crate::install::transforms::apply(&file.transforms, &raw, &self.context.env)
-                        .with_context(|| {
-                            format!("transform failed: {}", file.transforms.join(", "))
-                        })?
+                    // Validate the effective output (including fallback) before pruning its donor.
+                    if matches!(policy, AppAssessmentPolicy::Upgrade(_))
+                        && generator.auto
+                        && entry.is_none()
+                        && !file.install_strategy.is_copy()
+                    {
+                        desired_app_hash(
+                            file,
+                            content.bytes().context("missing evaluated App content")?,
+                        )?;
+                    }
+                    content
                 } else {
-                    self.static_app_content(&category.name, file)?
+                    fallback()?
                 };
-                assessed.push(AssessedAppFile {
-                    category: category.clone(),
-                    file: file.clone(),
-                    destination,
-                    content: AppContentAssessment::Ready(content),
-                });
+                assessed.push(row(destination, content));
             }
+        }
+        // A generator can change the reviewed source even without a lock wait.
+        if ran_generator && !preserve_errors {
+            self.verify_configuration().await?;
         }
         Ok(assessed)
     }

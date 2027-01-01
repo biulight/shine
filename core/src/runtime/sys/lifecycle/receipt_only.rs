@@ -75,8 +75,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost + SplitDnsHost> CoreRuntime<H>
                     _guard = self.action_io().acquire_privileged_operation().await?;
                     if file.backup.is_some()
                         || self.sys_operation_journal_bytes().await?.is_some()
-                        || load_manifest_with_host(&self.host, &self.context.shine_dir).await?
-                            != *manifest
+                        || self.inspect_sys_run_manifest().await? != *manifest
                     {
                         bail!("Sys state changed; review removal again");
                     }

@@ -17,20 +17,28 @@ where
         action_ir: ActionIrV1,
         content: &[u8],
     ) -> Result<AppOperationExecutionV1> {
-        if plan.operation != PlanOperationV1::Install {
-            bail!("App managed-file creation requires an install Plan");
+        if !matches!(
+            plan.operation,
+            PlanOperationV1::Install | PlanOperationV1::Upgrade
+        ) {
+            bail!("App managed-file creation requires an install or upgrade Plan");
         }
         let action = validate_app_action_authority(self.context(), plan, approval, &action_ir)?;
+        let recreate = is_app_recreation(action);
         if !plan.steps.iter().any(|step| {
             step.target == action.target
-                && step.resource.as_deref() == Some(action.resource.as_str())
-                && step.action == PlanActionV1::Create
+                && step.resource.as_deref() == Some(action.app_resource().as_ref())
+                && if recreate {
+                    step.action == PlanActionV1::Update
+                        && step.kind == Some(PlanStepKindV1::AppFileRecreation)
+                } else {
+                    step.action == PlanActionV1::Create
+                }
         }) {
             bail!("App managed-file action was not described by the approved security Plan");
         }
-        let kind = action.kind.clone();
         let (destination, backup, original_hash, desired_hash, requires_admin) = match (
-            &kind,
+            &action.kind,
             &action.rollback,
         ) {
             (
@@ -39,7 +47,9 @@ where
                     desired_hash,
                     requires_admin,
                 },
-                RollbackSupportV1::RemoveCreatedIfUnchanged,
+                RollbackSupportV1::RemoveCreatedIfUnchanged
+                | RollbackSupportV1::RemoveRecreatedIfUnchanged { .. }
+                | RollbackSupportV1::RestoreAppStrategy { .. },
             ) => (
                 destination.clone(),
                 None,
@@ -56,7 +66,7 @@ where
                     requires_admin,
                 },
                 RollbackSupportV1::RestoreBackupIfUnchanged,
-            ) => (
+            ) if plan.operation == PlanOperationV1::Install => (
                 destination.clone(),
                 Some(backup.clone()),
                 Some(*original_hash),
@@ -81,13 +91,20 @@ where
         }
         let manifest =
             load_app_manifest_for_action(self.host(), &self.context().shine_dir, action).await?;
-        let source = action_source_identity(action);
-        if manifest.find_by_source(&source).is_some() || manifest.claims_path(&destination) {
+        if recreate {
+            if !matching_previous_app_receipt(&manifest, action) {
+                bail!("managed-file recreation requires its exact previous App receipt");
+            }
+        } else if manifest
+            .find_by_source(&action_source_identity(action))
+            .is_some()
+            || manifest.claims_path(&destination)
+        {
             bail!("managed-file creation requires an unowned destination");
         }
         match (&backup, original_hash) {
             (None, None) => {
-                if read_optional(self.host(), &destination).await?.is_some() {
+                if path_exists(self.host(), &destination).await? {
                     bail!("managed-file creation requires an absent destination");
                 }
             }
@@ -126,14 +143,20 @@ where
             )
             .await?;
         }
-        write_app_managed_path(
-            &self.io(),
-            &destination,
-            content,
-            requires_admin,
-            "failed to create managed App file",
-        )
-        .await?;
+        if recreate {
+            self.action_io()
+                .create_app_file(&destination, content, requires_admin, None)
+                .await?;
+        } else {
+            write_app_managed_path(
+                &self.io(),
+                &destination,
+                content,
+                requires_admin,
+                "failed to create managed App file",
+            )
+            .await?;
+        }
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
 
@@ -150,7 +173,7 @@ impl<H> CoreRuntime<H>
 where
     H: FileSystemHost + PrivilegedFileSystemHost,
 {
-    /// Replace one existing static Copy receipt while retaining
+    /// Replace one existing Copy receipt while retaining
     /// the previous managed bytes at a same-directory transaction path until
     /// the new receipt is durable.
     pub(in crate::runtime) async fn execute_app_managed_file_update_approved(
@@ -169,7 +192,7 @@ where
         let action = validate_app_action_authority(self.context(), plan, approval, &action_ir)?;
         if !plan.steps.iter().any(|step| {
             step.target == action.target
-                && step.resource.as_deref() == Some(action.resource.as_str())
+                && step.resource.as_deref() == Some(action.app_resource().as_ref())
                 && step.action == PlanActionV1::Update
         }) {
             bail!("App managed-file update was not described by the approved security Plan");
@@ -193,7 +216,9 @@ where
                     desired_hash,
                     requires_admin,
                 },
-                RollbackSupportV1::RestorePreviousIfUnchanged,
+                RollbackSupportV1::RestorePreviousIfUnchanged
+                | RollbackSupportV1::RestoreEditedCopy { .. }
+                | RollbackSupportV1::RestoreAppStrategy { .. },
             ) => (
                 destination.clone(),
                 rollback.clone(),
@@ -260,24 +285,10 @@ where
             "failed to stage previous managed App file",
         )
         .await?;
-        write_app_managed_path(
-            &self.io(),
-            &destination,
-            content,
-            requires_admin,
-            "failed to update managed App file",
-        )
-        .await?;
-        if let Some(mode) = original_mode {
-            set_app_managed_mode(
-                &self.io(),
-                &destination,
-                mode,
-                requires_admin,
-                "failed to preserve managed App file mode",
-            )
-            .await?;
-        }
+        self.io()
+            .create_app_file(&destination, content, requires_admin, original_mode)
+            .await
+            .context("failed to update managed App file")?;
         journal.mark_applied(&action_id)?;
         save_app_operation_journal(&self.io(), &self.context().shine_dir, &journal).await?;
 

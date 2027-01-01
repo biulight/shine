@@ -1,5 +1,86 @@
 # Lessons Learned
 
+## Isolate Windows test tools before replacing the user profile
+
+An inherited mise shim could select itself after a fixture replaced `LOCALAPPDATA`. Select
+the native Bun in the final working directory before invoking tests. Keep mise shims out
+of isolated child paths. Verify cleanup with one finite child and inspect Job limits directly.
+Never reproduce a runaway process tree to test the guard.
+
+## Verify App recovery across different file operations
+
+An earlier JSON write lost its receipt when the next Copy failed. Pruning the last receipt
+also removed a category from retry selection. [Exercise both failures](../../core/src/runtime/planner/tests/app_recovery.rs)
+and check the files and receipts after recovery and retry. A successful retry alone can mean
+that no category remained installed. Check the last receipt on disk even if journal
+cleanup failed before the in-memory change list advanced. A Secret removal can also
+commit before ordinary generator assessment fails. Test receipt failure and cleanup
+failure separately. After a successful handoff, [change the generated output again](../../core/src/runtime/planner/tests/app_transactions.rs)
+and verify that recovery restores the prior receipt and owned content without rerunning code.
+Repeat with only the old receipt present. For a missing file there are no old bytes to
+move back. Check that losing the receipt blocks rollback and that recovery preserves
+new personal keys before a fresh upgrade. Interrupt both reinstall and upgrade during
+a same-hash write and after a changed-hash repair when the next file fails. A partial
+write or an outdated first receipt can make a retry report an apparent user edit.
+Exercise first generation through refresh, reinstall and upgrade. Include matching bytes,
+an absent file, a JSON object containing only personal settings and an approved replacement
+of edited keys. Fail receipt and file writes separately, then retry with the original input.
+Static fallback must neither invent generation history nor erase it during same-value repair.
+Combine the repair and a new personal exception in one operation, then compare with doing
+them separately. In a mixed refresh, fail the final save and check each durable marker.
+Remove the trigger and introduce an occupied JSON key. Check that the next upgrade preserves
+the generated value. Exercise
+both a manual and an automatic generator when retiring keys. Delete the target before
+retiring the last managed JSON key as well as after it. An empty key set cannot prove that
+recovery removed a newly created empty object.
+
+## Interrupt strategy changes after file publication
+
+A complete Copy can be unreadable under the old JSON receipt after a failed manifest save.
+Interrupt both directions after writing the target and again during recovery cleanup. Verify
+the old Copy byte for byte, including whitespace. A JSON subset hash alone cannot prove this
+restoration. Check the first visible mode of the replacement as well. A later chmod can
+leave the file outside the recovery contract after interruption.
+See [ADR 0239](decisions/0239-app-strategy-recovery.md).
+
+## Keep upgrade observations consistent and diagnostics private
+
+Exercise exact proxy streams with both schema 2 and 3. A migration reminder can
+corrupt the target's stderr even when status and stdout are correct.
+
+Resolving an App target against a later capture let an earlier Plan report no change.
+Use one snapshot per preflight and count manifest reads as well as Git calls. Check
+[source identity changes during capture](../../cli/src/core_runtime.rs) even when file bytes match.
+
+An empty resource in `app/demo/` made a privileged batch disappear from the inventory.
+Reject incomplete selection even with valid siblings. A valid receipt whose Preset has
+disappeared or has no applicable files still needs stale review. Test both orders of
+[a schema-changing upgrade and an ordinary update](../../tests/cli_dispatch.rs).
+Pair a real update with an unchanged administrator-owned JSON file and a manual generator.
+Neither should request administrator access during an ordinary upgrade. For a destination
+transfer, check both receipts after deferral and after the eventual handoff. Inject
+failure at the new owner's receipt write as well as the old owner's removal. Recovery
+must undo only the unfinished operation.
+An automatic generator can succeed with unusable JSON. Test both invalid output and a
+fallback missing a managed key. A valid output still needs a journal for its own receipt
+write. Check that recovery keeps any personal key added before rollback and that a fresh
+Plan refuses to take over the remaining file.
+Check the saved receipt after `Preserve` too. The ordinary JSON remover treats a missing
+managed key as absent even when the destination still exists.
+
+Keep raw parse errors at the [reader boundary](decisions/0145-domain-owned-manifest-schema-normalization.md).
+Adding context alone leaves TOML source lines in the error chain. Check inventory, direct
+inspection, targeted plans and receipt commits as well as aggregate upgrades and recovery.
+
+## 2026-12-31 — Distinguish denied privileges, skipped work and convergence
+
+A missing `app/sudo-test` triggered an administrator retry hint because its name appeared
+in an error. Use the authorization result and keep the original command's scope. When
+`--skip-admin` excluded the only update, ordinary upgrade still created locks and
+`--review-keys` reported nothing to upgrade. A terminal also started the advisory worker.
+[Check the skip count and runtime tree](../../tests/cli_dispatch.rs) in both modes and include
+a mixed upgrade that must still apply the unprivileged changes.
+
 ## Check the current driver's destination after a refused upgrade
 
 When the [managed upgrade test](../../core/src/runtime/planner/tests/sys.rs) switched to
@@ -2924,6 +3005,10 @@ a previously captured function so removing one false blocker cannot hide the oth
   resolve a version in the repository but not in the fixture.
 - **Fix**: install pinned Rust and Bun in every matrix job and run nextest through `mise exec`
   so its child processes inherit concrete tool paths across working-directory changes.
+- **Windows**: a directory change can put the mise shim back ahead of Bun. Check
+  `(Get-Command bun.exe).Source` in the final working directory before running tests.
+  With an isolated home the shim can invoke itself recursively. Use the pinned Bun
+  executable directory and exclude shims from the test process PATH in that case.
 
 ## 2026-10-15 — Uninstall routing must retain receipt-only targets
 

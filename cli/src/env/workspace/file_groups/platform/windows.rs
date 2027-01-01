@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+    System::Threading::*,
 };
 use windows_sys::core::BOOL;
 
@@ -342,77 +342,6 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-struct Job(OwnedHandle);
-impl Job {
-    fn create() -> Result<Self> {
-        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        ensure!(!raw.is_null(), "cannot create process job");
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
-        let mut limits = unsafe { std::mem::zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        unsafe {
-            checked(SetInformationJobObject(
-                job.0.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                ptr::addr_of!(limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ))?;
-        }
-        Ok(job)
-    }
-    fn terminate(&self) -> Result<()> {
-        unsafe { checked(TerminateJobObject(self.0.as_raw_handle(), 130)) }
-    }
-    async fn drain(&self) -> Result<()> {
-        self.terminate()?;
-        for _ in 0..250 {
-            let mut info = unsafe { std::mem::zeroed::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() };
-            unsafe {
-                checked(QueryInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectBasicAccountingInformation,
-                    ptr::addr_of_mut!(info).cast(),
-                    std::mem::size_of_val(&info) as u32,
-                    ptr::null_mut(),
-                ))?;
-            }
-            if info.ActiveProcesses == 0 {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        bail!("command descendants did not terminate")
-    }
-}
-
-fn resume(pid: u32) -> Result<()> {
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        ensure!(
-            snapshot != INVALID_HANDLE_VALUE,
-            "cannot inspect suspended command"
-        );
-        let snapshot = OwnedHandle::from_raw_handle(snapshot);
-        let mut entry = std::mem::zeroed::<THREADENTRY32>();
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut valid = Thread32First(snapshot.as_raw_handle(), &mut entry);
-        while valid != 0 {
-            if entry.th32OwnerProcessID == pid {
-                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                ensure!(!thread.is_null(), "cannot resume command");
-                let thread = OwnedHandle::from_raw_handle(thread);
-                ensure!(
-                    ResumeThread(thread.as_raw_handle()) != u32::MAX,
-                    "cannot resume command"
-                );
-                return Ok(());
-            }
-            valid = Thread32Next(snapshot.as_raw_handle(), &mut entry);
-        }
-    }
-    bail!("suspended command thread not found")
-}
-
 pub(crate) async fn command_status(
     command: &[OsString],
     values: &BTreeMap<String, String>,
@@ -421,26 +350,11 @@ pub(crate) async fn command_status(
 ) -> Result<std::process::ExitStatus> {
     let mut interrupt = tokio::signal::windows::ctrl_c()?;
     let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
-    let job = Job::create()?;
     let mut builder = command_builder(command, values, override_env, explicit)?;
-    builder
-        .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP)
-        .kill_on_drop(true);
-    let mut child = builder.spawn().context("starting file-group command")?;
-    let result = (|| {
-        let handle = child
-            .raw_handle()
-            .context("child process handle required")?;
-        unsafe {
-            checked(AssignProcessToJobObject(job.0.as_raw_handle(), handle))?;
-        }
-        resume(child.id().context("child PID required")?)
-    })();
-    if let Err(error) = result {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(error);
-    }
+    let (job, mut child) =
+        shine_core::runtime::WindowsJob::spawn(&mut builder, CREATE_NEW_PROCESS_GROUP, None)
+            .await
+            .context("starting file-group command")?;
     let status = tokio::select! {
         status = child.wait() => status?,
         _ = interrupt.recv() => { job.terminate()?; child.wait().await? },

@@ -86,6 +86,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     }
                 };
                 if matches!(action, PlanActionV1::Create | PlanActionV1::Update) {
+                    let start = permissions.required.len();
                     self.secret_plan_permissions(permissions, &category.name, &target, false);
                     permissions.implicit(PermissionV1::System {
                         capability: "secret-file-permissions".into(),
@@ -105,6 +106,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     if file.permissions.uid.is_some() || file.permissions.gid.is_some() {
                         permissions.implicit(PermissionV1::Administrator);
                     }
+                    permissions.record_app_admin(&category.name, start);
                     permissions.implicit(PermissionV1::System {
                         capability: "decrypt-secret-files".into(),
                         resource: Some(format!(
@@ -123,11 +125,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         }
         let mut remaining = store.entries.len();
         for entry in &store.entries {
-            if request
-                .target
-                .as_ref()
-                .is_some_and(|c| c != &entry.category)
-            {
+            if !request.selects_category(&entry.category) {
                 continue;
             }
             let current = self.secret_observe(&entry.target).await?;
@@ -148,7 +146,9 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             };
             if action == PlanActionV1::Remove {
                 remaining -= 1;
+                let start = permissions.required.len();
                 self.secret_plan_permissions(permissions, &entry.category, &entry.target, true);
+                permissions.record_app_admin(&entry.category, start);
             }
             steps.push(
                 PlanStepV1::new(

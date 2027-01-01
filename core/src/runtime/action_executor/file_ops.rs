@@ -89,27 +89,6 @@ where
     }
 }
 
-pub(super) async fn set_app_managed_mode<H>(
-    host: &H,
-    path: &Path,
-    mode: u32,
-    requires_admin: bool,
-    failure_context: &'static str,
-) -> Result<()>
-where
-    H: FileSystemHost + PrivilegedFileSystemHost,
-{
-    if requires_admin {
-        host.set_mode_privileged(path, mode)
-            .await
-            .with_context(|| failure_context)
-    } else {
-        host.set_mode(path, mode)
-            .await
-            .map_err(|error| error.into_anyhow(failure_context))
-    }
-}
-
 pub(super) async fn remove_app_operation_journal(
     host: &impl FileSystemHost,
     shine_dir: &Path,

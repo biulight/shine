@@ -60,8 +60,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         state.public("os-id", &request.os_id)?;
         state.public("item-id", &request.item_id)?;
         state.public("enabled", request.enabled.to_string())?;
-        let (manifest, manifest_bytes) =
-            load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, manifest_bytes) = self.planned_sys_manifest().await?;
         manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let existing = manifest.entries.iter().find(|entry| {
             entry.os_id == request.os_id && entry.item_id == request.item_id && !entry.managed
@@ -403,8 +402,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         )?;
         capture_proxy_env(self.context(), &mut state)?;
 
-        let (run_manifest, manifest_bytes) =
-            load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        let (run_manifest, manifest_bytes) = self.planned_sys_manifest().await?;
         for item in &selected {
             run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &item.id)?;
         }
@@ -687,7 +685,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await;
         }
-        let (manifest, bytes) = load_sys_manifest(self.host(), &self.context().shine_dir).await?;
+        let (manifest, bytes) = self.planned_sys_manifest().await?;
         state.bytes("manifest:sys-init", bytes.as_deref())?;
         let enabled = self
             .enabled_profile_items(&loaded.manifest, &manifest, &request.os_id, None)

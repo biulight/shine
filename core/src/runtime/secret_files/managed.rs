@@ -468,15 +468,11 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         installed_categories: &BTreeSet<String>,
     ) -> Result<Option<PreparedSecrets>> {
         let store = self.observed_secret_store().await?;
-        let mut categories = if request.operation == LifecycleOperation::Uninstall {
-            Vec::new()
-        } else {
-            self.app_categories(request.target.as_deref())?
-        };
+        let mut categories = self.app_plan_categories(request)?;
         if request.operation == LifecycleOperation::Upgrade {
             categories.retain(|category| installed_categories.contains(&category.name));
         }
-        let selected = |e: &SecretEntry| request.target.as_ref().is_none_or(|c| c == &e.category);
+        let selected = |e: &SecretEntry| request.selects_category(&e.category);
         if !store.entries.iter().any(selected)
             && categories.iter().all(|c| c.secret_files.is_empty())
         {
@@ -719,14 +715,13 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
     pub(crate) async fn apply_secrets(
         &self,
         prepared: Option<PreparedSecrets>,
-    ) -> Result<BTreeSet<String>> {
-        let Some(prepared) = prepared else {
-            return Ok(BTreeSet::new());
+        changed: &mut BTreeSet<String>,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let mut single_effect = BTreeSet::new();
+        let Some(prepared) = prepared.filter(|p| p.has_changes()) else {
+            return Ok(single_effect);
         };
         let io = self.secret_provider().context("secret provider missing")?;
-        if prepared.pending.is_empty() {
-            return Ok(BTreeSet::new());
-        }
         let writes = prepared
             .pending
             .iter()
@@ -735,7 +730,6 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
         self.check_mirror_paths(&writes).await?;
         io.prepare_key()?;
         let mut store = SecretStore::load(io)?;
-        let mut changed = BTreeSet::new();
         for item in prepared.pending {
             self.verify_action_inputs().await?;
             ensure!(
@@ -788,25 +782,29 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
                     matches(entry, &observed),
                     "secret changed before receipt commit"
                 );
-                journal.applied = Some(observed.clone());
+                journal.applied = Some(observed);
                 io.save_state(JOURNAL, Some(&serde_json::to_vec(&journal)?))?;
-                let mut entry = entry.clone();
-                entry.permissions = observed.permissions;
-                store.entries.retain(|e| e.target != journal.target);
-                store.entries.push(entry.clone());
-                changed.insert(entry.category);
             } else {
                 ensure!(
                     io.observe(&journal.target)?.is_none(),
                     "removed secret target was replaced"
                 );
-                if let Some(entry) = &journal.previous {
-                    changed.insert(entry.category.clone());
-                }
-                store.entries.retain(|e| e.target != journal.target);
             }
             self.check_mirror_paths(&paths).await?;
-            store.save(io)?;
+            // With an identical receipt, the durable applied observation already proves commit.
+            if journal.previous != journal.desired {
+                store.entries.retain(|e| e.target != journal.target);
+                store.entries.extend(journal.desired.clone());
+                store.save(io)?;
+            }
+            if journal.previous == journal.desired
+                || (journal.desired.is_none() && journal.before.is_none())
+            {
+                single_effect.insert(item.target);
+            }
+            if let Some(entry) = journal.desired.as_ref().or(journal.previous.as_ref()) {
+                changed.insert(entry.category.clone());
+            }
             ensure!(
                 io.observe(&journal.target)? == journal.applied,
                 "secret changed after receipt commit; recovery required"
@@ -825,7 +823,7 @@ impl<H: crate::runtime::FileSystemObservationHost> CoreRuntime<H> {
             self.check_mirror_paths(&paths).await?;
             io.save_state(JOURNAL, None)?;
         }
-        Ok(changed)
+        Ok(single_effect)
     }
 
     async fn pending_secret_journal(&self) -> Result<Option<Journal>> {
@@ -1140,10 +1138,17 @@ impl<H> CoreRuntime<H> {
     pub(crate) fn secret_report_outcome(
         &self,
         row: &crate::runtime::AppFileLifecycleReport,
+        single_effect: &BTreeSet<PathBuf>,
     ) -> crate::lifecycle::LifecycleOutcomeV1 {
         use crate::lifecycle::{LifecycleEffect as Effect, LifecycleOutcomeV1};
         use crate::runtime::AppFileAction;
         let effects = match row.action {
+            AppFileAction::Removed if single_effect.contains(&row.destination) => {
+                vec![Effect::ReceiptRemoved]
+            }
+            AppFileAction::Installed if single_effect.contains(&row.destination) => {
+                vec![Effect::ResourceWritten]
+            }
             AppFileAction::Installed => vec![Effect::ResourceWritten, Effect::ReceiptWritten],
             AppFileAction::Removed => vec![Effect::ResourceRemoved, Effect::ReceiptRemoved],
             AppFileAction::UserModified => vec![Effect::UserResourcePreserved],

@@ -56,7 +56,6 @@ async fn shell_and_sys_plans_use_only_observation_operations() {
             .file("shell/demo/shine.toml", b"[[files]]\nsource = 'demo.sh'\ntarget = 'demo'\nplatforms = ['unix']\n[files.permissions]\nschema_version = 1\n".to_vec())
             .file("shell/demo/demo.sh", b"#!/bin/sh\n".to_vec())
             .file(format!("sys/{os_id}/shine.toml"), b"version = 2\n[[items]]\nid = 'managed'\nlabel = 'Managed'\nmode = 'managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\npermissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n".to_vec())
-            .file(format!("sys/{os_id}/managed.txt"), b"managed".to_vec())
             .build();
     let (mut runtime, host) = observation_runtime(snapshot);
     runtime.context_mut_for_test().env.extend([

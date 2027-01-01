@@ -23,12 +23,9 @@ pub use refresh::handle_refresh_approved;
 pub use uninstall::handle_uninstall_approved;
 pub(crate) use uninstall::uninstall_reviewed;
 pub use upgrade::AppUpgradeReport;
-pub(crate) use upgrade::handle_upgrade_installed_with_output_with_result_prepared;
 #[cfg(all(test, unix))]
-pub(crate) use upgrade::{
-    handle_upgrade_installed_target_with_result,
-    handle_upgrade_installed_target_with_result_approved,
-};
+pub(crate) use upgrade::handle_upgrade_installed_target_with_result;
+pub(crate) use upgrade::handle_upgrade_installed_with_output_with_result_prepared;
 
 use anyhow::Result;
 #[cfg(test)]
@@ -326,16 +323,9 @@ mod tests {
         prune_stale: bool,
     ) -> Result<AppUpgradeReport> {
         let mut sep = crate::output::SectionSeparator::new();
-        let (report, _) = handle_upgrade_installed_target_with_result_approved(
-            config,
-            None,
-            prune_stale,
-            false,
-            true,
-            false,
-            &mut sep,
-        )
-        .await?;
+        let (report, _) =
+            handle_upgrade_installed_target_with_result(config, None, prune_stale, false, &mut sep)
+                .await?;
         Ok(report)
     }
 

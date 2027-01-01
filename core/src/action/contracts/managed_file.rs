@@ -5,11 +5,65 @@ pub(super) fn validate(
     kind: &ActionKindV1,
     rollback: &RollbackSupportV1,
 ) -> Result<(), ActionIrError> {
+    if let RollbackSupportV1::RestoreAppStrategy { previous, desired } = rollback {
+        let valid = match kind {
+            ActionKindV1::CreateManagedFile {
+                destination,
+                desired_hash,
+                requires_admin,
+            }
+            | ActionKindV1::UpdateManagedFile {
+                destination,
+                desired_hash,
+                requires_admin,
+                ..
+            } => {
+                !destination.as_os_str().is_empty()
+                    && previous.destination == *destination
+                    && desired.destination == *destination
+                    && previous.matches_source(&desired.source)
+                    && previous.requires_admin == *requires_admin
+                    && desired.requires_admin == *requires_admin
+                    && previous.install_strategy.is_copy() != desired.install_strategy.is_copy()
+                    && previous.backup == desired.backup
+                    && previous.backup.as_ref().is_none_or(|p| {
+                        desired.install_strategy.is_copy()
+                            && *p == crate::install::backup_path(destination)
+                    })
+                    && (!desired.install_strategy.is_copy()
+                        || desired.content_hash == *desired_hash)
+                    && !matches!(kind, ActionKindV1::UpdateManagedFile { rollback, previous_backup, .. }
+                        if *rollback != managed_file_rollback_path(destination) || *previous_backup != previous.backup)
+            }
+            _ => false,
+        };
+        return if valid {
+            Ok(())
+        } else {
+            Err(ActionIrError::Invalid(
+                "inconsistent App strategy transition".into(),
+            ))
+        };
+    }
+    if let RollbackSupportV1::RestoreEditedCopy { previous_hash, .. } = rollback
+        && !matches!(kind, ActionKindV1::UpdateManagedFile { original_hash, desired_hash, .. }
+            if previous_hash != original_hash && previous_hash != desired_hash)
+    {
+        return Err(ActionIrError::Invalid(
+            "inconsistent edited Copy receipt".into(),
+        ));
+    }
     match (kind, rollback) {
             (
                 ActionKindV1::CreateManagedFile { destination, .. },
                 RollbackSupportV1::RemoveCreatedIfUnchanged,
             ) if !destination.as_os_str().is_empty() => Ok(()),
+            (
+                ActionKindV1::CreateManagedFile { destination, desired_hash, .. },
+                RollbackSupportV1::RemoveRecreatedIfUnchanged { previous_hash, previous_backup, .. },
+            ) if !destination.as_os_str().is_empty()
+                && previous_hash != desired_hash
+                && previous_backup.as_ref().is_none_or(|path| *path == crate::install::backup_path(destination)) => Ok(()),
             (ActionKindV1::CreateManagedFile { destination, .. }, _)
                 if destination.as_os_str().is_empty() =>
             {
@@ -18,7 +72,7 @@ pub(super) fn validate(
                 ))
             }
             (ActionKindV1::CreateManagedFile { .. }, _) => Err(ActionIrError::Invalid(
-                "managed-file creation must use remove-created-if-unchanged rollback".to_string(),
+                "managed-file creation requires valid creation or recreation rollback".to_string(),
             )),
             (
                 ActionKindV1::CreateManagedFileWithBackup {
@@ -46,7 +100,7 @@ pub(super) fn validate(
                     previous_backup,
                     ..
                 },
-                RollbackSupportV1::RestorePreviousIfUnchanged,
+                RollbackSupportV1::RestorePreviousIfUnchanged | RollbackSupportV1::RestoreEditedCopy { .. },
             ) if !destination.as_os_str().is_empty()
                 && *rollback == managed_file_rollback_path(destination)
                 && previous_backup.as_ref() != Some(rollback) =>

@@ -1,3 +1,4 @@
+use super::file_claims::app_action_paths;
 use super::managed_json::{
     installed_json_hash, managed_json_hash, managed_json_keys_absent, managed_json_keys_match,
     merge_managed_json_bytes, parse_json_object, remove_managed_json_bytes,
@@ -445,7 +446,7 @@ pub(super) fn migration_paths(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     let journal = parse_app_journal(bytes)?;
     let mut paths = Vec::new();
     for action in &journal.action_ir.actions {
-        let claims = super::file_claims::app_action_paths(&action.kind);
+        let claims = app_action_paths(action);
         if claims.is_empty() {
             bail!("unknown App recovery dependencies");
         }

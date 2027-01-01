@@ -1,18 +1,46 @@
 //! Static file planning from captured App preflight facts.
 use super::*;
 impl<H: FileSystemObservationHost> CoreRuntime<H> {
+    pub(super) fn static_app_file_action(
+        &self,
+        file: &AppFile,
+        inputs: &AppFilePlanInputs<'_>,
+        observed: &ObservedAppFile<'_>,
+    ) -> Result<(PlanActionV1, u64)> {
+        let desired = self.static_app_content(&inputs.category.name, file)?;
+        let desired_hash = desired_app_hash(file, &desired)?;
+        let action = match observed.entry {
+            None if observed.occupied => PlanActionV1::Update,
+            None => PlanActionV1::Create,
+            Some(entry)
+                if !(inputs.request.operation == LifecycleOperation::Install
+                    && inputs.request.force)
+                    && entry.destination == observed.destination
+                    && observed.current.as_deref().and_then(|bytes| {
+                        installed_strategy_hash(&entry.install_strategy, bytes)
+                            .ok()
+                            .flatten()
+                    }) == Some(entry.content_hash)
+                    && entry.install_strategy == file.install_strategy
+                    && desired_hash == entry.content_hash =>
+            {
+                PlanActionV1::None
+            }
+            Some(_) => PlanActionV1::Update,
+        };
+        Ok((action, desired_hash))
+    }
+
     pub(super) async fn plan_static_app_file(
         &self,
         file: &AppFile,
         inputs: AppFilePlanInputs<'_>,
         observed: ObservedAppFile<'_>,
+        (action, desired_hash): (PlanActionV1, u64),
         planning: &mut AppFilePlanning<'_>,
     ) -> Result<bool> {
         let AppFilePlanInputs {
-            request,
-            category,
-            manifest,
-            ..
+            request, manifest, ..
         } = inputs;
         let ObservedAppFile {
             source,
@@ -30,36 +58,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             steps,
         } = planning;
 
-        if !file.transforms.is_empty() && !file.install_strategy.has_only_personal_keys() {
-            capture_declared_env_inputs(
-                self.context(),
-                &request.input_versions,
-                category.permissions.as_ref(),
-                request.operation,
-                state,
-                permissions,
-            )?;
-        }
-        let desired = self.static_app_content(&category.name, file)?;
-        let desired_hash = desired_app_hash(file, &desired)?;
-        let action = match entry {
-            None if occupied => PlanActionV1::Update,
-            None => PlanActionV1::Create,
-            Some(entry)
-                if !(request.operation == LifecycleOperation::Install && request.force)
-                    && entry.destination == destination
-                    && current.as_deref().and_then(|bytes| {
-                        installed_strategy_hash(&entry.install_strategy, bytes)
-                            .ok()
-                            .flatten()
-                    }) == Some(entry.content_hash)
-                    && entry.install_strategy == file.install_strategy
-                    && desired_hash == entry.content_hash =>
-            {
-                PlanActionV1::None
-            }
-            Some(_) => PlanActionV1::Update,
-        };
         if action != PlanActionV1::None {
             add_app_typed_permissions(
                 self.context(),
@@ -69,6 +67,10 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 request.operation,
             );
         }
+        let file_step =
+            |action| PlanStepV1::new(&target, Some(file.source_rel.display().to_string()), action);
+        let blocked =
+            |code: &'static str| file_step(PlanActionV1::Blocked).with_diagnostic_code(code);
         let relocation = entry.and_then(|entry| {
             (action == PlanActionV1::Update)
                 .then(|| {
@@ -83,27 +85,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                 .flatten()
         });
         if entry.is_some_and(|entry| entry.destination != destination) && relocation.is_none() {
-            steps.push(
-                PlanStepV1::new(
-                    &target,
-                    Some(file.source_rel.display().to_string()),
-                    PlanActionV1::Blocked,
-                )
-                .with_diagnostic_code("app_relocation_unsupported"),
-            );
+            steps.push(blocked("app_relocation_unsupported"));
             return Ok(false);
         }
         let relocation_entry = entry.filter(|_| relocation.is_some());
         let relocation_rollback = if let Some(entry) = relocation_entry {
             if current.is_none() && entry.backup.is_some() {
-                steps.push(
-                    PlanStepV1::new(
-                        &target,
-                        Some(file.source_rel.display().to_string()),
-                        PlanActionV1::Blocked,
-                    )
-                    .with_diagnostic_code("app_relocation_backup_source_missing"),
-                );
+                steps.push(blocked("app_relocation_backup_source_missing"));
                 return Ok(false);
             }
             if current.is_some() {
@@ -113,14 +101,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     .await
                     .map_err(|error| error.into_anyhow("observing App relocation source"))?;
                 if metadata.kind != FileKind::File {
-                    steps.push(
-                        PlanStepV1::new(
-                            &target,
-                            Some(file.source_rel.display().to_string()),
-                            PlanActionV1::Blocked,
-                        )
-                        .with_diagnostic_code("app_relocation_source_not_regular"),
-                    );
+                    steps.push(blocked("app_relocation_source_not_regular"));
                     return Ok(false);
                 }
                 if let crate::install::AppInstallStrategy::JsonMerge { managed_keys, .. } =
@@ -132,12 +113,8 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                         .context("observed App JSON relocation source disappeared")?;
                     if installed_json_hash(current, managed_keys)? != Some(entry.content_hash) {
                         steps.push(
-                            PlanStepV1::new(
-                                &target,
-                                Some(file.source_rel.display().to_string()),
-                                PlanActionV1::Preserve,
-                            )
-                            .with_diagnostic_code("app_user_modified"),
+                            file_step(PlanActionV1::Preserve)
+                                .with_diagnostic_code("app_user_modified"),
                         );
                         return Ok(false);
                     }
@@ -160,27 +137,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     }
                 };
                 if *backup != canonical || !backup_regular {
-                    steps.push(
-                        PlanStepV1::new(
-                            &target,
-                            Some(file.source_rel.display().to_string()),
-                            PlanActionV1::Blocked,
-                        )
-                        .with_diagnostic_code("app_relocation_backup_unsupported"),
-                    );
+                    steps.push(blocked("app_relocation_backup_unsupported"));
                     return Ok(false);
                 }
             }
             let rollback = crate::action::managed_file_rollback_path(&entry.destination);
             if rollback == destination {
-                steps.push(
-                    PlanStepV1::new(
-                        &target,
-                        Some(file.source_rel.display().to_string()),
-                        PlanActionV1::Blocked,
-                    )
-                    .with_diagnostic_code("app_relocation_path_conflict"),
-                );
+                steps.push(blocked("app_relocation_path_conflict"));
                 return Ok(false);
             }
             capture_path_state(
@@ -191,14 +154,7 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             )
             .await?;
             if manifest.claims_path(&rollback) || path_exists(self.host(), &rollback).await? {
-                steps.push(
-                    PlanStepV1::new(
-                        &target,
-                        Some(file.source_rel.display().to_string()),
-                        PlanActionV1::Blocked,
-                    )
-                    .with_diagnostic_code("app_relocation_rollback_occupied"),
-                );
+                steps.push(blocked("app_relocation_rollback_occupied"));
                 return Ok(false);
             }
             Some(rollback)
@@ -206,18 +162,16 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             None
         };
         let update_action_candidate = action == PlanActionV1::Update
-            && entry.is_some_and(|entry| {
-                entry.destination == destination && entry.install_strategy.is_copy()
-            })
-            && current.as_deref().is_some_and(|bytes| {
-                entry.is_some_and(|entry| crate::install::hash_content(bytes) == entry.content_hash)
-            })
             && file.is_static_copy()
-            && !request.force;
-        let json_action_candidate = matches!(
-            file.install_strategy,
-            crate::install::AppInstallStrategy::JsonMerge { .. }
-        ) && file.generator.is_none()
+            && current.is_some()
+            && entry.is_some_and(|entry| {
+                entry.destination == destination
+                    && entry.install_strategy.is_copy()
+                    && entry.requires_admin == file.requires_admin
+                    && entry.content_hash != desired_hash
+            });
+        let json_action_candidate = !file.install_strategy.is_copy()
+            && file.generator.is_none()
             && !file.requires_admin
             && matches!(action, PlanActionV1::Create | PlanActionV1::Update)
             && entry.is_none_or(|entry| {
@@ -225,69 +179,34 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     && !entry.install_strategy.is_copy()
                     && !entry.requires_admin
             });
-        let json_destination_regular = if json_action_candidate && current.is_some() {
-            let metadata = self
-                .host()
-                .metadata(&destination)
-                .await
-                .map_err(|error| error.into_anyhow("observing managed JSON destination"))?;
-            metadata.kind == FileKind::File
-        } else {
-            true
-        };
-        if json_action_candidate && !json_destination_regular {
-            steps.push(
-                PlanStepV1::new(
-                    &target,
-                    Some(file.source_rel.display().to_string()),
-                    PlanActionV1::Blocked,
-                )
-                .with_diagnostic_code("app_json_destination_not_regular"),
-            );
+        if json_action_candidate
+            && current.is_some()
+            && !self.regular_app_json_destination(&destination).await?
+        {
+            steps.push(blocked("app_json_destination_not_regular"));
             return Ok(false);
         }
         if json_action_candidate
+            && entry.is_some()
             && current.as_deref().is_some_and(|bytes| {
                 installed_strategy_hash(&file.install_strategy, bytes).is_err()
             })
         {
-            steps.push(
-                PlanStepV1::new(
-                    &target,
-                    Some(file.source_rel.display().to_string()),
-                    PlanActionV1::Blocked,
-                )
-                .with_diagnostic_code("app_json_destination_invalid"),
-            );
+            steps.push(blocked("app_json_destination_invalid"));
             return Ok(false);
         }
         // Older JSON receipts may carry a persistent backup the typed merge cannot represent.
         let journaled_json =
             json_action_candidate && entry.is_none_or(|entry| entry.backup.is_none());
-        let update_rollback = (update_action_candidate || journaled_json)
-            .then(|| crate::action::managed_file_rollback_path(&destination));
-        if let Some(rollback) = &update_rollback {
-            capture_path_state(
-                self.host(),
-                state,
-                format!("update-rollback:{source}"),
-                rollback,
-            )
-            .await?;
-            if manifest.claims_path(rollback) || path_exists(self.host(), rollback).await? {
-                steps.push(
-                    PlanStepV1::new(
-                        &target,
-                        Some(file.source_rel.display().to_string()),
-                        PlanActionV1::Blocked,
-                    )
-                    .with_diagnostic_code("app_update_rollback_occupied"),
-                );
-                return Ok(false);
-            }
+        if (update_action_candidate || journaled_json)
+            && !self
+                .plan_app_update_rollback(manifest, &source, &destination, state, permissions)
+                .await?
+        {
+            steps.push(blocked("app_update_rollback_occupied"));
+            return Ok(false);
         }
-        let mut step =
-            PlanStepV1::new(&target, Some(file.source_rel.display().to_string()), action);
+        let mut step = file_step(action);
         if relocation_rollback.is_some() {
             step = step
                 .with_kind(
@@ -302,11 +221,13 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
             step = step.with_diagnostic_code("app_destination_occupation_override");
         }
         let changed = matches!(action, PlanActionV1::Create | PlanActionV1::Update);
-        if request.operation == LifecycleOperation::Install
-            && action == PlanActionV1::Create
+        if matches!(
+            request.operation,
+            LifecycleOperation::Install | LifecycleOperation::Upgrade
+        ) && action == PlanActionV1::Create
             && file.install_strategy == crate::install::AppInstallStrategy::Copy
         {
-            // A generator-backed fallback still uses the existing direct installer.
+            // Generated upgrades already captured journal permissions before fallback selection.
             if file.generator.is_none() {
                 add_app_journal_permissions(self.context(), permissions);
             }
@@ -318,9 +239,6 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
                     backup,
                 );
             }
-        } else if let Some(rollback) = &update_rollback {
-            add_app_journal_permissions(self.context(), permissions);
-            add_app_update_permissions(self.context(), permissions, &destination, rollback);
         } else if let (Some(entry), Some(rollback)) =
             (relocation_entry, relocation_rollback.as_ref())
         {

@@ -5,6 +5,10 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/output.rs"]
+mod output;
+use output::{assert_failed_with, assert_stderr_contains};
+
 struct Fixture(PathBuf);
 
 // Keep source and trust checks independent of the live release service.
@@ -383,6 +387,17 @@ fn dot_preset_pull_does_not_update_a_trimmed_neighbor() {
     }
 }
 
+fn write_static_app(base: &Path, name: &str) {
+    let app = base.join("app").join(name);
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("shine.toml"),
+        "metadata_schema_version=2\ndest='~/selected'\n[[files]]\nsource='config.txt'\n",
+    )
+    .unwrap();
+    fs::write(app.join("config.txt"), name).unwrap();
+}
+
 #[test]
 fn source_priority_saved_link_beats_custom_default_but_invocation_wins() {
     let f = Fixture::new();
@@ -391,14 +406,7 @@ fn source_priority_saved_link_beats_custom_default_but_invocation_wins() {
         ("state/presets", "fallback"),
         ("outside", "invocation"),
     ] {
-        let app = f.0.join(base).join("app").join(name);
-        fs::create_dir_all(&app).unwrap();
-        fs::write(
-            app.join("shine.toml"),
-            "metadata_schema_version=2\ndest='~/selected'\n[[files]]\nsource='config.txt'\n",
-        )
-        .unwrap();
-        fs::write(app.join("config.txt"), name).unwrap();
+        write_static_app(&f.0.join(base), name);
     }
     let config = f.0.join("state/config.toml");
     fs::write(&config, "schema_version=3\npresets_dir='../manual'\n").unwrap();
@@ -431,10 +439,7 @@ fn source_priority_saved_link_beats_custom_default_but_invocation_wins() {
     assert_eq!(f.read("selected/config.txt"), b"saved");
     fs::write(&config, "presets_dir='../absent'\n").unwrap();
     let out = f.run(false, &["app", "list"]);
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("absent"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "absent");
     assert!(!f.0.join("absent").exists());
 }
 
@@ -686,31 +691,81 @@ fn relinking_explicit_user_overlay_preserves_bytes_and_mtime() {
     );
 }
 
+fn trace_top_level_git(command: &mut Command, trace: &Path) -> (Output, Vec<serde_json::Value>) {
+    let out = command
+        .env_remove("GIT_TRACE2_PARENT_SID")
+        .env("GIT_TRACE2_EVENT", trace)
+        .output()
+        .unwrap();
+    let events = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|e| !e["sid"].as_str().unwrap().contains('/'))
+        .collect();
+    (out, events)
+}
+
 #[test]
 fn converged_upgrade_checks_managed_overlay_before_and_after_one_runtime_capture() {
     let f = Fixture::new();
     assert!(f.link_git(false).status.success());
-    let trace = f.0.join("upgrade-trace.jsonl");
-    let out = f
-        .command(false)
-        .env_remove("GIT_TRACE2_PARENT_SID")
-        .env("GIT_TRACE2_EVENT", &trace)
-        .arg("upgrade")
-        .output()
-        .unwrap();
+    let traced_upgrade = |trace: &Path, args: &[&str]| {
+        let (out, events) = trace_top_level_git(f.command(false).arg("upgrade").args(args), trace);
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"] == "start")
+            .map(|e| e["argv"][1].as_str().unwrap().to_owned())
+            .collect();
+        (out, calls)
+    };
+    let check = ["rev-parse", "config", "rev-parse"];
+    let assert_converged = |trace: &str, args: &[&str]| {
+        let (out, calls) = traced_upgrade(&f.0.join(trace), args);
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("Nothing to upgrade."),
+            "{args:?}: {out:?}"
+        );
+        assert_eq!(calls, check.repeat(2), "{args:?}");
+    };
+    assert_converged("all.jsonl", &[]);
+    let invalid = f.0.join("invalid.jsonl");
+    fs::write(&invalid, "").unwrap();
+    for target in ["sys/", "sys/ ", "sys/bad.id", "sys/å"] {
+        let (out, calls) = traced_upgrade(&invalid, &[target, "--pull"]);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("invalid system target"),
+            "{target}: {out:?}"
+        );
+        assert!(calls.is_empty(), "{target}: {calls:?}");
+    }
+    let (out, calls) = traced_upgrade(&invalid, &["shell/tools", "--prune-stale", "--pull"]);
+    assert_failed_with(&out, "`--prune-stale` applies only to app targets");
+    assert!(calls.is_empty(), "{calls:?}");
+    // A missing item reaches both preflight and formal review. Parsing its
+    // selector must not capture a third runtime.
+    let (out, calls) = traced_upgrade(&f.0.join("sys.jsonl"), &["sys/Missing-1_item"]);
+    assert_failed_with(&out, "unknown sys item");
+    assert_eq!(calls, check.repeat(4));
+
+    write_static_app(&f.0.join("state/overlay"), "demo");
+    assert_converged("target.jsonl", &["app/demo", "--skip-admin"]);
+
+    // An absent implicit base is allowed. Git's first trace write turns it into
+    // a regular file, so capture must fail between the two source checks.
+    let base = f.0.join("state/presets");
+    if base.exists() {
+        fs::remove_dir(&base).unwrap();
+    }
+    let (out, calls) = traced_upgrade(&base, &[]);
     assert!(
-        out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains("Nothing to upgrade."),
+        !out.status.success()
+            && !String::from_utf8_lossy(&out.stdout).contains("Nothing to upgrade."),
         "{out:?}"
     );
-    let calls: Vec<_> = fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter(|e| e["event"] == "start" && !e["sid"].as_str().unwrap().contains('/'))
-        .map(|e| e["argv"][1].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(calls, ["rev-parse", "config", "rev-parse"].repeat(2));
+    assert_eq!(calls, check);
 }
 
 #[test]
@@ -719,31 +774,21 @@ fn localized_pull_skips_plain_base_and_updates_git_overlay() {
     let expected = f.prepare_manual_overlay_update();
     let trace = f.0.join("git-trace.jsonl");
     let locale = "zh_CN.UTF-8";
-    let output = f
-        .command(true)
-        .env("LC_ALL", locale)
-        .env("LANGUAGE", "zh_CN")
-        .env_remove("GIT_TRACE2_PARENT_SID")
-        .env("GIT_TRACE2_EVENT", &trace)
-        .env("GIT_TRACE2_ENV_VARS", "LC_ALL")
-        .args(["preset", "pull"])
-        .output()
-        .unwrap();
+    let (output, events) = trace_top_level_git(
+        f.command(true)
+            .env("LC_ALL", locale)
+            .env("LANGUAGE", "zh_CN")
+            .env("GIT_TRACE2_ENV_VARS", "LC_ALL")
+            .args(["preset", "pull"]),
+        &trace,
+    );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(f.git(&["-C", "../manual", "rev-parse", "HEAD"]), expected);
 
     // Real Git records its incoming environment even when it has no Chinese catalog.
-    let events: Vec<serde_json::Value> = fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     let mut saw_probe = false;
     let mut saw_pull = false;
-    for start in events
-        .iter()
-        .filter(|e| e["event"] == "start" && !e["sid"].as_str().unwrap().contains('/'))
-    {
+    for start in events.iter().filter(|e| e["event"] == "start") {
         let args = &start["argv"].as_array().unwrap()[1..];
         let probe = args == ["rev-parse", "--show-toplevel"];
         saw_probe |= probe;
@@ -779,10 +824,7 @@ fn repository_probe_error_stops_pull_before_overlay_sync() {
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("invalid gitfile format"),
-        "{output:?}"
-    );
+    assert_stderr_contains(&output, "invalid gitfile format");
     assert_eq!(f.git(&["-C", "../manual", "rev-parse", "HEAD"]), original);
     assert!(!f.0.join("manual/.git/FETCH_HEAD").exists());
 }
@@ -910,10 +952,7 @@ fn failed_git_overlay_rebind_preserves_existing_checkout_and_config() {
         .arg(fixture.0.join("manual"))
         .output()
         .unwrap();
-    assert!(
-        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("lock"),
-        "{output:?}"
-    );
+    assert_failed_with(&output, "lock");
     assert_eq!(entries(), before, "left a staged clone");
     assert_eq!(fixture.read("state/config.toml"), global);
     assert_eq!(fixture.read("state/overlay/local-edit"), b"retain\n");
@@ -933,10 +972,7 @@ fn f16_bad_link_lock_stops_before_directory_creation() {
         &["preset", "overlay", "link", "new", "--create"],
     ] {
         let out = f.run(false, args);
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "lock");
         assert!(!f.0.join("outside/new").exists(), "{args:?}");
         assert_eq!(f.read("state/config.toml"), before);
     }
@@ -952,10 +988,7 @@ fn f16_bad_link_lock_stops_before_refreshing_a_matching_mirror() {
     fs::write(f.0.join("remote/marker"), "different").unwrap();
     f.git(&["commit", "-qam", "changed"]);
     let out = f.link_git(false);
-    assert!(
-        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lock"),
-        "{out:?}"
-    );
+    assert_failed_with(&out, "lock");
     assert_eq!(f.read("state/overlay/marker"), b"original\n");
 }
 
@@ -1075,11 +1108,7 @@ fn historical_implicit_code_needs_an_explicit_source_even_with_saved_trust() {
         let before = f.read("state/trust.toml");
         for args in [&grant[..], &["install", target, "--yes"]] {
             let rejected = f.run(false, args);
-            assert!(
-                !rejected.status.success()
-                    && String::from_utf8_lossy(&rejected.stderr).contains("SHINE_PRESETS"),
-                "{rejected:?}"
-            );
+            assert_failed_with(&rejected, "SHINE_PRESETS");
         }
         assert_eq!(before, f.read("state/trust.toml"));
     }
@@ -1189,11 +1218,7 @@ fn rebind_manual_config_mismatch_cannot_reuse_the_old_checkout_after_failed_pull
     assert_eq!(f.read("state/overlay/shell/demo/example.ts"), b"first");
     for args in [&grant[..], &["env", "get", "FROM_MIRROR"]] {
         let out = f.run(false, args);
-        assert!(
-            !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("does not match"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "does not match");
     }
     assert_eq!(before, f.read("state/trust.toml"));
     assert!(
@@ -1228,11 +1253,7 @@ fn rebind_protects_direct_launchers_but_allows_installed_snapshots() {
     };
     seed(state.join("overlay/marker"));
     let rejected = switch();
-    assert!(
-        !rejected.status.success()
-            && String::from_utf8_lossy(&rejected.stderr).contains("installed Shell command"),
-        "{rejected:?}"
-    );
+    assert_failed_with(&rejected, "installed Shell command");
     let file = state.join("installed/shell/demo/run.sh");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, b"existing").unwrap();
@@ -1412,11 +1433,7 @@ fn killed_overlay_switch_restores_previous_checkout_offline_without_pulling() {
     fs::rename(f.0.join("remote"), f.0.join("offline")).unwrap();
     assert_eq!(f.read("state/config.toml"), before);
     let blocked = f.run(false, &["app", "list"]);
-    assert!(
-        !blocked.status.success()
-            && String::from_utf8_lossy(&blocked.stderr).contains("shine preset pull"),
-        "{blocked:?}"
-    );
+    assert_failed_with(&blocked, "shine preset pull");
     // Even independent CLI writers must preserve the original digest until recovery.
     let copy = bin.join(format!("shine{}", std::env::consts::EXE_SUFFIX));
     let install = || {
@@ -1519,11 +1536,7 @@ fn f15_unlinked_mirror_is_not_a_local_development_root() {
             cmd.env("SHINE_PRESETS", path);
         }
         let out = cmd.args(grant).output().unwrap();
-        assert!(
-            !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("development trust"),
-            "{out:?}"
-        );
+        assert_failed_with(&out, "development trust");
         assert!(!f.0.join("state/trust.toml").exists());
     }
     let out = f.run(false, &["trust", "grant", "shell/demo/example", "--yes"]);
@@ -1585,11 +1598,7 @@ fn f15_managed_env_needs_checkout_evidence() {
         ),
     ] {
         let rejected = f.run(false, args);
-        assert!(
-            !rejected.status.success()
-                && String::from_utf8_lossy(&rejected.stderr).contains(expected),
-            "{rejected:?}"
-        );
+        assert_failed_with(&rejected, expected);
         assert_eq!(
             f.read("state/overlay/shine.env.toml"),
             b"FROM_MIRROR='fixture'\n"

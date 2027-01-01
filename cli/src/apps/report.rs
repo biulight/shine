@@ -205,11 +205,25 @@ pub(super) fn artifact_apply_hint_text(category: &str) -> String {
 
 pub(super) fn artifact_apply_categories(
     artifact_categories: &BTreeSet<String>,
-    changed_categories: BTreeSet<String>,
+    lifecycle: &shine_core::lifecycle::LifecycleResultV1,
 ) -> BTreeSet<String> {
-    artifact_categories
-        .intersection(&changed_categories)
-        .cloned()
+    use shine_core::lifecycle::LifecycleEffect::{
+        BackupRestored, ManagedKeysRemoved, ResourceRemoved, ResourceWritten,
+    };
+    lifecycle
+        .outcomes
+        .iter()
+        .filter(|row| {
+            row.effects.iter().any(|e| {
+                matches!(
+                    e,
+                    ResourceWritten | ResourceRemoved | BackupRestored | ManagedKeysRemoved
+                )
+            })
+        })
+        .filter_map(|row| row.target.strip_prefix("app/"))
+        .filter(|name| artifact_categories.contains(*name))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -509,12 +523,35 @@ mod tests {
 
     #[test]
     fn artifact_apply_categories_only_returns_changed_artifact_categories() {
-        let artifacts = BTreeSet::from(["artifact".to_string(), "unchanged".to_string()]);
-        let changed = BTreeSet::from(["artifact".to_string(), "ordinary".to_string()]);
-
+        use shine_core::lifecycle::{
+            LifecycleEffect::*, LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1,
+            LifecycleStatus,
+        };
+        let mut result = LifecycleResultV1::new(LifecycleOperation::Upgrade, false);
+        let artifacts = BTreeSet::from(
+            ["mix", "removed", "restored", "record", "keys", "unchanged"].map(String::from),
+        );
+        for (name, effect) in [
+            ("ordinary", ResourceWritten),
+            ("record", ReceiptWritten),
+            ("record", ReceiptRemoved),
+            ("mix", ReceiptWritten),
+            ("mix", ResourceWritten),
+            ("mix", ResourceWritten),
+            ("removed", ResourceRemoved),
+            ("restored", BackupRestored),
+            ("keys", ManagedKeysRemoved),
+        ] {
+            result.push(LifecycleOutcomeV1::new(
+                format!("app/{name}"),
+                None::<String>,
+                LifecycleStatus::Changed,
+                [effect],
+            ));
+        }
         assert_eq!(
-            artifact_apply_categories(&artifacts, changed),
-            BTreeSet::from(["artifact".to_string()])
+            artifact_apply_categories(&artifacts, &result),
+            BTreeSet::from(["mix", "removed", "restored", "keys"].map(String::from))
         );
     }
 

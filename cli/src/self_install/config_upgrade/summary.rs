@@ -143,6 +143,7 @@ pub(super) fn preserved_app_resources(result: &shine_core::lifecycle::LifecycleR
                 shine_core::lifecycle::LifecycleStatus::Preserved
                     | shine_core::lifecycle::LifecycleStatus::Conflict
             ) && is_app_file_outcome(outcome)
+                && outcome.effects != [LifecycleEffect::ManagedResourcePreserved]
         })
         .count()
 }

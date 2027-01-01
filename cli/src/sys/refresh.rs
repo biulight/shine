@@ -46,7 +46,8 @@ pub async fn handle_item(
     yes: bool,
 ) -> Result<()> {
     let os = detect_os_id().await?;
-    let manifest = shine_core::runtime::SysRunManifest::load(&RealHost, config.shine_dir()).await?;
+    let manifest =
+        shine_core::runtime::SysRunManifest::inspect(&RealHost, config.shine_dir()).await?;
     let entry = manifest.unique_entry(&os, id)?;
     if !enabled && entry.is_some_and(|e| e.managed) {
         return handle_uninstall_approved(config, id, dry_run, yes).await;
@@ -237,7 +238,8 @@ pub async fn handle_refresh(
                         escape_controls(&row.detail)
                     );
                 }
-                let summary = managed_summary(&report.lifecycle, "sys refresh")?;
+                let summary = managed_summary(&report.lifecycle)
+                    .map_err(|error| crate::privilege::skip_admin_hint(error, skip_admin))?;
                 updated += summary.changed;
                 current += summary.unchanged;
                 skipped += summary.skipped;
@@ -279,7 +281,6 @@ pub(crate) fn print_deferred(plan: &shine_core::plan::PlanV1) {
 
 pub(crate) fn managed_summary(
     report: &shine_core::lifecycle::LifecycleResultV1,
-    command: &str,
 ) -> Result<shine_core::lifecycle::LifecycleSummaryV1> {
     ensure!(
         !report
@@ -287,7 +288,7 @@ pub(crate) fn managed_summary(
             .iter()
             .flat_map(|o| &o.diagnostic_codes)
             .any(|code| code == "sys_admin_not_authorized"),
-        "Administrator access was not authorized. Run shine {command} --skip-admin to defer privileged changes."
+        shine_core::runtime::AdminAuthorizationDenied
     );
     Ok(report.summary())
 }

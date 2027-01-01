@@ -320,10 +320,17 @@ fn app_action_status_text(
 }
 
 pub(crate) fn app_destination_conflict(diagnostic: Option<&str>) -> &'static str {
-    if diagnostic == Some("app_copy_destination_not_regular") {
-        "destination blocked (symbolic link or directory)"
-    } else {
-        "destination occupied"
+    match diagnostic {
+        Some("app_copy_destination_not_regular" | "app_json_destination_not_regular") => {
+            "destination blocked (symbolic link or directory)"
+        }
+        Some("app_strategy_privilege_changed") => {
+            "strategy change blocked. Restore the preset's original administrator requirements before retrying."
+        }
+        Some("app_recreation_privilege_changed") => {
+            "destination or managed keys missing. Restore the preset's original administrator requirements before retrying."
+        }
+        _ => "destination occupied",
     }
 }
 
@@ -337,7 +344,8 @@ pub(crate) fn app_status_presentation(status: FileStatus) -> (&'static str, &'st
         FileStatus::GeneratorEvaluationFailed => ("!", "generator evaluation failed"),
         FileStatus::GeneratorTrustRequired => ("!", "generator trust required"),
         FileStatus::UpToDate => ("✓", "up-to-date"),
-        FileStatus::NotInstalled | FileStatus::Partial => ("✗", "not installed"),
+        FileStatus::Partial => ("~", "missing managed keys"),
+        FileStatus::NotInstalled => ("✗", "not installed"),
     }
 }
 

@@ -102,24 +102,32 @@ impl Case {
     }
 }
 
-#[test]
-#[ignore = "requires trusted SHINE_TEST_V2142"]
-fn h08_old_app_preserves_user_edits_and_restores_the_original_backup() {
+const APP_DEST: &str = "home/managed/data";
+const APP_BACKUP: &str = "home/managed/data.shine.bak";
+
+fn old_app() -> Case {
     let (case, old) = Case::installation();
     case.app_source("runtime/presets", "managed");
-    let dest = "home/managed/data";
-    let backup = "home/managed/data.shine.bak";
     fs::create_dir(case.0.join("home/managed")).unwrap();
-    case.write(dest, "original");
+    case.write(APP_DEST, "original");
     case.invoke(old, &["install", "app/demo", "--yes"], 0);
     let manifest: AppManifest =
         toml::from_str(&fs::read_to_string(case.0.join(APP)).unwrap()).unwrap();
     assert_eq!(manifest.entries.len(), 1);
     let entry = &manifest.entries[0];
     assert_eq!(entry.source, "app/demo/data");
-    assert_eq!(entry.destination, case.0.join(dest));
-    assert_eq!(entry.backup.as_ref(), Some(&case.0.join(backup)));
-    assert_eq!(case.bytes(dest), b"managed");
+    assert_eq!(entry.destination, case.0.join(APP_DEST));
+    assert_eq!(entry.backup.as_ref(), Some(&case.0.join(APP_BACKUP)));
+    assert_eq!(case.bytes(APP_DEST), b"managed");
+    assert_eq!(case.bytes(APP_BACKUP), b"original");
+    case
+}
+
+#[test]
+#[ignore = "requires trusted SHINE_TEST_V2142"]
+fn h08_old_app_preserves_user_edits_and_restores_the_original_backup() {
+    let case = old_app();
+    let (dest, backup) = (APP_DEST, APP_BACKUP);
     let receipt = case.bytes(APP);
     fs::rename(
         case.0.join("runtime/presets/app/demo"),
@@ -137,6 +145,25 @@ fn h08_old_app_preserves_user_edits_and_restores_the_original_backup() {
     case.current(&uninstall, 0);
     assert_eq!(case.bytes(dest), b"original");
     assert!(!case.0.join(backup).exists());
+    case.removed(APP);
+}
+
+#[test]
+#[ignore = "requires trusted SHINE_TEST_V2142"]
+fn h08_missing_old_app_rebuild_keeps_the_original_backup_through_uninstall() {
+    let case = old_app();
+    fs::remove_file(case.0.join(APP_DEST)).unwrap();
+    case.app_source("runtime/presets", "updated");
+    case.current(&["upgrade", "app/demo", "--yes"], 0);
+    let manifest: AppManifest = toml::from_slice(&case.bytes(APP)).unwrap();
+    let entry = manifest.find_by_source("app/demo/data").unwrap();
+    assert_eq!(entry.backup, Some(case.0.join(APP_BACKUP)));
+    assert_eq!(case.bytes(APP_DEST), b"updated");
+    assert_eq!(case.bytes(APP_BACKUP), b"original");
+    assert!(!case.0.join("runtime/app-operation-journal.toml").exists());
+    case.current(&["uninstall", "app/demo", "--yes"], 0);
+    assert_eq!(case.bytes(APP_DEST), b"original");
+    assert!(!case.0.join(APP_BACKUP).exists());
     case.removed(APP);
 }
 
@@ -439,19 +466,22 @@ fn h10_live_upgrade_binds_rendering_but_keeps_project_inputs() {
         "choose an ASCII temp directory for 2.14.2 Shell launchers"
     );
     live_sources(&case);
-    for name in LIVE {
-        case.invoke(
-            old,
-            &[
-                "trust",
-                "grant",
-                &format!("shell/demo/{name}"),
-                "--development",
-                "--yes",
-            ],
-            0,
-        );
-    }
+    let grant_live = |binary: &Path| {
+        for name in LIVE {
+            case.invoke(
+                binary,
+                &[
+                    "trust",
+                    "grant",
+                    &format!("shell/demo/{name}"),
+                    "--development",
+                    "--yes",
+                ],
+                0,
+            );
+        }
+    };
+    grant_live(old);
     case.invoke(old, &["install", "shell/demo", "--yes"], 0);
     verify_live(&case, false);
     for (dir, binary) in [("old-bin", old), ("current-bin", Path::new(CURRENT))] {
@@ -472,12 +502,13 @@ fn h10_live_upgrade_binds_rendering_but_keeps_project_inputs() {
         )
     };
     let old_files = evidence();
-    for (name, expected) in LIVE
-        .into_iter()
-        .zip(["plain user", "shared user", "shared"])
-    {
-        launch_live(&case, name, false, false, expected);
-    }
+    let launch = |project, conflict, expected: [&str; 3]| {
+        for (name, value) in LIVE.into_iter().zip(expected) {
+            launch_live(&case, name, project, conflict, value);
+        }
+    };
+    let user = ["plain user", "shared user", "shared"];
+    launch(false, false, user);
     case.current(&["shell", "list"], 0);
     let stale = case.current(&["upgrade", "shell/demo", "--yes"], 1);
     assert!(
@@ -485,18 +516,7 @@ fn h10_live_upgrade_binds_rendering_but_keeps_project_inputs() {
         "{stale}"
     );
     assert!(evidence() == old_files);
-    for name in LIVE {
-        case.current(
-            &[
-                "trust",
-                "grant",
-                &format!("shell/demo/{name}"),
-                "--development",
-                "--yes",
-            ],
-            0,
-        );
-    }
+    grant_live(Path::new(CURRENT));
     let reviewed = evidence();
     assert!(reviewed.0 == old_files.0 && reviewed.2 == old_files.2);
     let denied = case.current(&["upgrade", "shell/demo"], 1);
@@ -507,19 +527,9 @@ fn h10_live_upgrade_binds_rendering_but_keeps_project_inputs() {
     let upgraded = evidence();
     assert!(upgraded.1 == reviewed.1);
     assert!(upgraded.2[0] != old_files.2[0] && upgraded.2[2] != old_files.2[2]);
-    for (name, expected) in LIVE
-        .into_iter()
-        .zip(["plain user", "shared user", "shared"])
-    {
-        launch_live(&case, name, false, true, expected);
-    }
+    launch(false, true, user);
     case.write("runtime/shine.env.toml", "VALUE='updated'\n");
-    for (name, expected) in LIVE
-        .into_iter()
-        .zip(["plain project", "updated project", "updated"])
-    {
-        launch_live(&case, name, true, true, expected);
-    }
+    launch(true, true, ["plain project", "updated project", "updated"]);
     assert!(evidence() == upgraded);
     let native = if cfg!(windows) {
         "native.ps1"

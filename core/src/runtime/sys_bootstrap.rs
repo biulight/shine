@@ -72,8 +72,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
             interaction,
             observer,
         )?;
-        let mut run_manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let mut run_manifest = self.inspect_sys_run_manifest().await?;
         for id in &selection.item_ids {
             run_manifest.ensure_bootstrap_item_unowned(&request.os_id, id)?;
         }
@@ -234,9 +233,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
                 self.bootstrap_profile_snapshot(&request.os_id, &request.sys_shell, login)
                     .await?
                     == snapshot
-                    && super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir)
-                        .await?
-                        == original,
+                    && self.inspect_sys_run_manifest().await? == original,
                 "Sys profile or receipts changed during installation. Review the changes and retry bootstrap."
             );
             Some(
@@ -290,8 +287,7 @@ impl<H: FileSystemHost + ProcessHost> CoreRuntime<H> {
         observer: &mut impl RuntimeObserver,
     ) -> Result<SysBootstrapReport> {
         // Recheck persistent state before each installer in the selected batch.
-        let run_manifest =
-            super::sys::load_manifest_with_host(self.host(), &self.context().shine_dir).await?;
+        let run_manifest = self.inspect_sys_run_manifest().await?;
         let loaded = self.load_sys_preset(&request.os_id).await?;
         run_manifest.ensure_bootstrap_item_unowned(&request.os_id, &request.item_id)?;
         let item = loaded

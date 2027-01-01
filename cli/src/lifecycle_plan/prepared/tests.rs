@@ -83,6 +83,7 @@ async fn reviews(config: &Config, domains: &[&str]) -> Vec<ReviewedLifecyclePlan
         true,
         false,
         false,
+        false,
     )
     .await
     .unwrap()
@@ -94,6 +95,7 @@ async fn upgrade_batch_rejects_missing_extra_duplicate_and_misordered_domains_be
         vec![],
         vec!["shell", "app"],
         vec!["shell", "app", "sys", "sys"],
+        vec!["shell", "app", "app", "sys"],
         vec!["app", "shell", "sys"],
         vec!["shell", "shell", "sys"],
         vec!["shell", "app", "app"],
@@ -166,16 +168,7 @@ async fn prepared_upgrade_rechecks_env_after_waiting_for_the_domain_lock() {
             .acquire_operation_lock(&root.join(format!("{domain}-lifecycle.lock")))
             .await
             .unwrap();
-        let mut observer = NullObserver;
-        let mut interaction = Interaction;
-        let execution = execute_reviewed(
-            &config,
-            runtime,
-            reviewed,
-            Default::default(),
-            &mut observer,
-            &mut interaction,
-        );
+        let execution = execute_prepared(&config, runtime, reviewed);
         tokio::pin!(execution);
         tokio::select! {
             _ = &mut execution => panic!("{domain} finished before acquiring its lock"),
@@ -210,9 +203,7 @@ async fn prepared_domains_return_their_reports_and_still_revalidate_at_apply() {
         .unwrap();
     assert!(shell.runs.is_empty());
     let app = prepared
-        .apps
-        .into_iter()
-        .next()
+        .app
         .unwrap()
         .execute(&config, options, &mut NullObserver, &mut Interaction)
         .await
@@ -237,9 +228,7 @@ async fn prepared_domains_return_their_reports_and_still_revalidate_at_apply() {
     )
     .unwrap();
     let error = prepared
-        .apps
-        .into_iter()
-        .next()
+        .app
         .unwrap()
         .execute(&config, options, &mut NullObserver, &mut Interaction)
         .await
@@ -284,6 +273,22 @@ async fn singleton_handoffs_reject_other_domains_before_capture() {
     }
     assert_only_state_file(&root, "trust.toml");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn execute_prepared(
+    config: &Config,
+    runtime: CoreRuntime<RealHost>,
+    reviewed: ReviewedLifecyclePlan,
+) -> Result<OperationDetails> {
+    execute_reviewed(
+        config,
+        runtime,
+        reviewed,
+        Default::default(),
+        &mut NullObserver,
+        &mut Interaction,
+    )
+    .await
 }
 
 async fn wait_for_app_lock(root: &Path) {
@@ -385,16 +390,7 @@ async fn waiting_shell_rechecks_preset_helper_and_persistent_trust() {
             .acquire_operation_lock(&root.join("shell-lifecycle.lock"))
             .await
             .unwrap();
-        let mut observer = NullObserver;
-        let mut interaction = Interaction;
-        let execution = execute_reviewed(
-            &config,
-            runtime,
-            reviewed,
-            Default::default(),
-            &mut observer,
-            &mut interaction,
-        );
+        let execution = execute_prepared(&config, runtime, reviewed);
         tokio::pin!(execution);
         tokio::select! {
             _ = &mut execution => panic!("finished before Shell lock"),
@@ -457,16 +453,7 @@ async fn waiting_app_rechecks_env_after_admin_lock() {
         config.config_inputs = vec![crate::config::ConfigInput::capture(&env).await.unwrap()];
         let (reviewed, runtime) = prepare_install(&config, "app", false).await;
         let blocker = RealHost.acquire_privileged_operation().await.unwrap();
-        let mut observer = NullObserver;
-        let mut interaction = Interaction;
-        let execution = execute_reviewed(
-            &config,
-            runtime,
-            reviewed,
-            Default::default(),
-            &mut observer,
-            &mut interaction,
-        );
+        let execution = execute_prepared(&config, runtime, reviewed);
         tokio::pin!(execution);
         tokio::select! {
             _ = &mut execution => panic!("finished before admin lock"),
@@ -499,16 +486,7 @@ async fn waiting_app_rechecks_env_after_admin_lock() {
     }
     config.config_inputs = vec![crate::config::ConfigInput::capture(&env).await.unwrap()];
     let (reviewed, runtime) = prepare_install(&config, "app", false).await;
-    execute_reviewed(
-        &config,
-        runtime,
-        reviewed,
-        Default::default(),
-        &mut NullObserver,
-        &mut Interaction,
-    )
-    .await
-    .unwrap();
+    execute_prepared(&config, runtime, reviewed).await.unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"new approved bytes");
     assert!(root.join("app-manifest.toml").exists());
     std::fs::remove_dir_all(root).unwrap();

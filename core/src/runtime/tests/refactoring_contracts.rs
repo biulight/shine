@@ -46,8 +46,11 @@ async fn app_static_actions_and_failed_generated_assessments_keep_independent_re
         let snapshot = PresetSnapshot::builder(PresetSourceKind::Embedded)
             .file("app/demo/shine.toml", br#"metadata_schema_version = 2
 dest = '~/.config/demo'
+post_upgrade = { command = 'reload' }
+post_install = { command = 'reload' }
 [permissions]
 schema_version = 1
+commands = ['reload']
 environment = [{ name = 'ENABLE', sensitivity = 'plain' }]
 [[files]]
 source = 'a-static'
@@ -116,6 +119,12 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'ENABLE', se
             input_versions: Default::default(),
         };
         let plan = runtime.plan_apps(request.clone()).await.unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.resource.as_deref() == Some("hook:0")
+                    && s.action == crate::plan::PlanActionV1::Execute)
+        );
         let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
         runtime.host().queue_process_output(Ok(ProcessOutput {
             exit_code: Some(1),

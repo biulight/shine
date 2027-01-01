@@ -1,6 +1,7 @@
 //! Approved.
 
 use super::*;
+use crate::runtime::app::{AppActions, ApprovedAppInstall};
 
 /// Carries the original plan so frontends can explain a rejected preview
 /// using the same diagnostics as an approval request.
@@ -40,6 +41,42 @@ impl<H> CoreRuntime<H>
 where
     H: FileSystemHost + PrivilegedFileSystemHost + ProcessHost,
 {
+    pub(in crate::runtime) async fn reviewed_app_bytes(
+        &self,
+        approved: &ApprovedAppInstall<'_>,
+        source: &str,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+        let metadata = self.copy_destination_metadata(path).await?;
+        let bytes = read_optional(self.host(), path).await?;
+        let observed = match (&metadata, &bytes) {
+            (Some(meta), Some(bytes)) => {
+                path_observation(meta.kind, meta.unix_mode, &sha256_hex(bytes))
+            }
+            (None, None) => "missing".into(),
+            _ => bail!("App destination changed during installation"),
+        };
+        if approved.reviewed_targets.get(source).map(Vec::as_slice) != Some(observed.as_bytes()) {
+            bail!("App destination changed after Plan approval");
+        }
+        Ok(bytes
+            .zip(metadata)
+            .map(|(bytes, meta)| (bytes, meta.unix_mode)))
+    }
+
+    fn append_secret_rows(
+        &self,
+        rows: Vec<crate::runtime::AppFileLifecycleReport>,
+        single: &BTreeSet<PathBuf>,
+        files: &mut Vec<crate::runtime::AppFileLifecycleReport>,
+        lifecycle: &mut crate::lifecycle::LifecycleResultV1,
+    ) {
+        for row in rows {
+            lifecycle.push(self.secret_report_outcome(&row, single));
+            files.push(row);
+        }
+    }
+
     pub async fn preview_install_apps(
         &self,
         request: AppLifecycleRequest,
@@ -63,12 +100,21 @@ where
         let plan = app_preview_plan(plan)?;
         let rows = self.secret_report_rows(&plan, true)?;
         let mut report = self
-            .install_apps_inner(request, Some(&plan), None, observer, interaction)
+            .install_apps_inner(
+                request,
+                Some(&plan),
+                None,
+                BTreeSet::new(),
+                observer,
+                interaction,
+            )
             .await?;
-        for row in &rows {
-            report.lifecycle.push(self.secret_report_outcome(row));
-        }
-        report.files.extend(rows);
+        self.append_secret_rows(
+            rows,
+            &BTreeSet::new(),
+            &mut report.files,
+            &mut report.lifecycle,
+        );
         Ok(report)
     }
 }
@@ -104,10 +150,12 @@ where
             .await?;
         self.reconcile_empty_app_manifest(&plan, &mut report, true)
             .await?;
-        for row in &rows {
-            report.lifecycle.push(self.secret_report_outcome(row));
-        }
-        report.files.extend(rows);
+        self.append_secret_rows(
+            rows,
+            &BTreeSet::new(),
+            &mut report.files,
+            &mut report.lifecycle,
+        );
         Ok(report)
     }
 }
@@ -122,7 +170,7 @@ where
         request: &AppPlanRequest,
         approval: &PlanApprovalV1,
         interaction: &mut impl RuntimeInteraction,
-    ) -> Result<(PreparedAppPlan, Vec<ActionIrV1>)> {
+    ) -> Result<(PreparedAppPlan, AppActions, BTreeSet<PathBuf>)> {
         self.verify_configuration().await?;
         let prepared = self.plan_apps_with_scope(request.clone()).await?;
         let plan = &prepared.plan;
@@ -148,29 +196,40 @@ where
             && !self.context().running_as_admin
             && !interaction.authorize_admin(1).await?
         {
-            bail!("administrator permission was not granted");
+            bail!(crate::runtime::AdminAuthorizationDenied);
         }
         let prepared_secrets = self
             .prepare_secrets(request, plan, &prepared.installed_categories)
             .await?;
         self.verify_configuration().await?;
         approval.validate(&self.plan_apps_prepared(request.clone()).await?)?;
-        let action_irs = self
+        let files = self
             .approved_app_file_action_irs(request, plan, approval)
             .await?;
         // Secret preparation happens before any category destination mutation. Each
         // secret transaction commits independently and retains durable recovery state.
         if prepared_secrets.as_ref().is_some_and(|p| p.has_changes()) {
-            let manifest =
-                crate::install::AppManifest::load(self.host(), &self.context().shine_dir).await?;
+            let manifest = self.inspect_app_manifest().await?;
             manifest.save(&self.io(), &self.context().shine_dir).await?;
         }
-        let changed = self.apply_secrets(prepared_secrets).await?;
-        *self
-            .secret_changes
-            .lock()
-            .map_err(|_| anyhow::anyhow!("secret change lock poisoned"))? = changed;
-        Ok((prepared, action_irs))
+        let mut changed = BTreeSet::new();
+        let single = match self.apply_secrets(prepared_secrets, &mut changed).await {
+            Ok(single) => single,
+            Err(error) if request.operation == LifecycleOperation::Upgrade => {
+                return Err(self
+                    .upgrade_failure(error, &prepared, &changed, &BTreeSet::new())
+                    .await);
+            }
+            Err(error) => {
+                let error = if request.operation == LifecycleOperation::Install {
+                    Self::app_partial_failure(error, plan, &changed, &BTreeSet::new())
+                } else {
+                    error
+                };
+                return Err(self.app_recovery_hint(error).await);
+            }
+        };
+        Ok((prepared, AppActions { files, changed }, single))
     }
 
     pub async fn install_apps_approved(
@@ -184,33 +243,46 @@ where
             bail!("approved App install requires an install Plan");
         }
         let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
-        let (PreparedAppPlan { plan, .. }, action_irs) = self
+        let (
+            PreparedAppPlan {
+                plan,
+                reviewed_targets,
+                ..
+            },
+            actions,
+            single,
+        ) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
         let result = self
-            .install_apps_with_approved_actions(
+            .install_apps_inner(
                 AppLifecycleRequest {
                     target: request.target,
                     dry_run: false,
                     force: request.force,
                 },
-                &plan,
-                approval,
-                action_irs,
+                Some(&plan),
+                Some(ApprovedAppInstall {
+                    replace_managed: request.force,
+                    reviewed_targets: &reviewed_targets,
+                    plan: &plan,
+                    approval,
+                    action_irs: actions.files,
+                }),
+                actions.changed,
                 observer,
                 interaction,
             )
             .await;
         self.check_analysis_command()?;
-        result.and_then(|mut report| {
-            let rows = self.secret_report_rows(&plan, false)?;
-            for row in &rows {
-                report.lifecycle.push(self.secret_report_outcome(row));
-            }
-            report.files.extend(rows);
-            Ok(report)
-        })
+        let mut report = match result {
+            Ok(report) => report,
+            Err(error) => return Err(self.app_recovery_hint(error).await),
+        };
+        let rows = self.secret_report_rows(&plan, false)?;
+        self.append_secret_rows(rows, &single, &mut report.files, &mut report.lifecycle);
+        Ok(report)
     }
 }
 
@@ -229,7 +301,7 @@ where
             bail!("approved App uninstall requires an uninstall Plan");
         }
         let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
-        let (PreparedAppPlan { plan, .. }, action_irs) = self
+        let (PreparedAppPlan { plan, .. }, actions, single) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -243,7 +315,7 @@ where
                 },
                 &plan,
                 approval,
-                action_irs,
+                actions.files,
                 observer,
                 interaction,
             )
@@ -253,10 +325,7 @@ where
         self.reconcile_empty_app_manifest(&plan, &mut report, false)
             .await?;
         let rows = self.secret_report_rows(&plan, false)?;
-        for row in &rows {
-            report.lifecycle.push(self.secret_report_outcome(row));
-        }
-        report.files.extend(rows);
+        self.append_secret_rows(rows, &single, &mut report.files, &mut report.lifecycle);
         Ok(report)
     }
 }
@@ -277,7 +346,7 @@ where
             bail!("approved App upgrade requires an upgrade Plan");
         }
         let _lifecycle_guard = self.acquire_reviewed_operation(approval).await?;
-        let (prepared, action_irs) = self
+        let (prepared, actions, single) = self
             .prepare_app_actions_and_apply_secrets(&request, approval, interaction)
             .await?;
 
@@ -291,7 +360,7 @@ where
                 },
                 &prepared,
                 approval,
-                action_irs,
+                actions,
                 observer,
                 interaction,
             )
@@ -307,10 +376,7 @@ where
                 .iter()
                 .filter(|r| r.action == crate::runtime::AppFileAction::Unchanged)
                 .count();
-            for row in &rows {
-                report.lifecycle.push(self.secret_report_outcome(row));
-            }
-            report.files.extend(rows);
+            self.append_secret_rows(rows, &single, &mut report.files, &mut report.lifecycle);
             Ok(report)
         })
     }

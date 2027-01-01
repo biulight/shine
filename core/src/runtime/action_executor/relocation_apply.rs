@@ -332,24 +332,15 @@ where
                 "failed to stage previous managed JSON relocation source",
             )
             .await?;
-            write_app_managed_path(
-                &self.io(),
-                &previous_destination,
-                &previous_without_managed,
-                false,
-                "failed to remove managed keys from the previous JSON destination",
-            )
-            .await?;
-            if let Some(mode) = previous_mode {
-                set_app_managed_mode(
-                    &self.io(),
+            self.io()
+                .create_app_file(
                     &previous_destination,
-                    mode,
+                    &previous_without_managed,
                     false,
-                    "failed to preserve previous managed JSON destination mode",
+                    previous_mode,
                 )
-                .await?;
-            }
+                .await
+                .context("failed to remove managed keys from the previous JSON destination")?;
         }
         if let Some(bytes) = desired {
             write_app_managed_path(

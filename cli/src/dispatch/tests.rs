@@ -309,6 +309,53 @@ fn cli_parses_update_flags_and_targets() {
 }
 
 #[test]
+fn upgrade_admin_hint_requires_an_explicit_refusal() {
+    use crate::privilege::skip_admin_hint;
+    use shine_core::runtime::AdminAuthorizationDenied;
+
+    for skip in [false, true] {
+        let cause =
+            anyhow::Error::new(AdminAuthorizationDenied).context("Upgrade stopped during App");
+        let error = skip_admin_hint(cause, skip);
+        let message = format!("{error:#}");
+        assert_eq!(message.matches("--skip-admin").count(), usize::from(!skip));
+        assert!(!message.contains("shine upgrade --skip-admin"));
+        assert!(message.contains("Upgrade stopped during App"));
+        assert!(error.is::<AdminAuthorizationDenied>());
+    }
+    for cause in [
+        anyhow::anyhow!("administrator permission was not granted"),
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+    ] {
+        let error = cause.context("opening /tmp/sudo/elevation");
+        let original = format!("{error:#}");
+        assert_eq!(format!("{:#}", skip_admin_hint(error, false)), original);
+    }
+}
+
+#[test]
+fn sys_admin_hint_depends_on_the_lifecycle_diagnostic() {
+    use shine_core::lifecycle::{
+        LifecycleOperation, LifecycleOutcomeV1, LifecycleResultV1, LifecycleStatus,
+    };
+
+    let mut report = LifecycleResultV1::new(LifecycleOperation::Upgrade, false);
+    report.push(LifecycleOutcomeV1::new(
+        "sys/sudo",
+        None::<String>,
+        LifecycleStatus::Failed,
+        [],
+    ));
+    assert_eq!(sys::managed_summary(&report).unwrap().failed, 1);
+    report.outcomes[0]
+        .diagnostic_codes
+        .push("sys_admin_not_authorized".into());
+    let error = sys::managed_summary(&report).unwrap_err();
+    assert!(error.is::<shine_core::runtime::AdminAuthorizationDenied>());
+    assert!(!format!("{error:#}").contains("--skip-admin"));
+}
+
+#[test]
 fn cli_parses_upgrade_flags_and_targets() {
     let cases: &[(Option<&str>, &[&str])] = &[
         (None, &[]),

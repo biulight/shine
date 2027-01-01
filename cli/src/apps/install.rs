@@ -128,6 +128,7 @@ async fn handle_install_with_reporter(
     let mut skipped = 0usize;
     let mut backed_up = 0usize;
     let mut previewed = 0usize;
+    let mut records = 0usize;
     let mut failed = 0usize;
     let mut restart_hints = BTreeSet::new();
     for file in &core_report.files {
@@ -172,6 +173,19 @@ async fn handle_install_with_reporter(
                     )));
             }
             AppFileAction::PreviewInstall => {
+                if core_report.lifecycle.outcomes.iter().any(|row| {
+                    row.target.strip_prefix("app/") == Some(file.category.as_str())
+                        && row.resource.as_deref() == Some(label.as_str())
+                        && row.effects
+                            == [shine_core::lifecycle::LifecycleEffect::ReceiptWritePreviewed]
+                }) {
+                    records += 1;
+                    observer.reporter.emit(PresentationEvent::stdout(format!(
+                        "  {} would update installation record only",
+                        crate::output::escape_controls(&display_name)
+                    )));
+                    continue;
+                }
                 previewed += 1;
                 observer
                     .reporter
@@ -218,8 +232,14 @@ async fn handle_install_with_reporter(
             | AppFileAction::PreviewRemove => skipped += 1,
         }
     }
-    let summary_parts =
+    let mut summary_parts =
         report::install_summary_parts(installed, backed_up, skipped, previewed, failed);
+    crate::output::push_count(
+        &mut summary_parts,
+        records,
+        crate::colors::cyan,
+        "would update installation record",
+    );
     observer.reporter.emit(PresentationEvent::BlankLine);
     observer
         .reporter
@@ -243,18 +263,8 @@ async fn handle_install_with_reporter(
         .filter(|category| category.artifact.is_some())
         .map(|category| category.name.clone())
         .collect::<BTreeSet<_>>();
-    let changed_categories = core_report
-        .files
-        .iter()
-        .filter(|file| {
-            matches!(
-                file.action,
-                AppFileAction::Installed | AppFileAction::BackedUp
-            )
-        })
-        .map(|file| file.category.clone())
-        .collect();
-    for category in report::artifact_apply_categories(&artifact_categories, changed_categories) {
+    for category in report::artifact_apply_categories(&artifact_categories, &core_report.lifecycle)
+    {
         observer
             .reporter
             .emit(PresentationEvent::stdout(report::artifact_apply_hint_text(
