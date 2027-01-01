@@ -11148,6 +11148,10 @@ fn stage41_install_command(f: &Fixture) -> Command {
     fs::write(f.0.join("manual/shine.env.toml"), "KEY='old'").unwrap();
     fs::write(sources.join("shine.config.toml"), "[env]\nKEY='project'").unwrap();
     let mut cmd = admin_wait_command(f, "install");
+    // This child runs dispatch on a libtest worker. Match the 8 MiB stack that
+    // cli/build.rs reserves for the main thread of shine.exe.
+    #[cfg(all(windows, target_env = "msvc"))]
+    cmd.env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string());
     cmd.current_dir(&sources).env("SHINE_PRESETS", &sources);
     cmd
 }

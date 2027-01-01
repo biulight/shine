@@ -1,5 +1,14 @@
 # Lessons Learned
 
+## Match the Windows CLI stack in the lock contention fixture
+
+The [install probe](../../tests/cli_dispatch.rs) relaunches the test binary and polls
+dispatch on a libtest worker. On Windows MSVC it exited with `0xC00000FD` before
+signaling contention. The [8 MiB stack reserve](../../cli/build.rs) applies only to
+`shine.exe`. Match it with `RUST_MIN_STACK` on the probe child alone. Run both
+`stage41_admin_wait` tests with the runner's default stack to cover the uncontended
+install and the input rechecks under contention.
+
 ## Isolate Windows test tools before replacing the user profile
 
 An inherited mise shim could select itself after a fixture replaced `LOCALAPPDATA`. Select
