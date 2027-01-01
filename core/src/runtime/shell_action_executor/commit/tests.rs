@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::tests::only_reads;
 use crate::runtime::{
     HostOperation, InMemoryHost, PresetSnapshot, PresetSourceKind, RuntimeContext, RuntimePlatform,
 };
@@ -248,11 +249,7 @@ async fn shell_commit_checks_every_resource_before_any_rollback_cleanup() {
     let since = host.operations().len();
     assert!(f.mark_receipt_committed().await.is_err());
     assert!(f.commit().await.is_err());
-    assert!(
-        host.operations()[since..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[since..]));
     assert_eq!(host.read(&f.journal_path).await.unwrap(), journal);
     assert_eq!(host.read(&f.rendered).await.unwrap(), b"user-modified");
     for path in [&f.cache, &f.rendered] {
@@ -326,11 +323,7 @@ async fn shell_commit_entry_points_reject_foreign_actions_without_mutation() {
         );
         assert_eq!(commit.to_string(), marker.to_string());
         assert_eq!(review.to_string(), marker.to_string());
-        assert!(
-            host.operations()[since..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&host.operations()[since..]));
         assert_eq!(host.read(&f.journal_path).await.unwrap(), bytes);
         assert_eq!(
             host.read(&managed_file_rollback_path(&f.cache))

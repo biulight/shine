@@ -73,13 +73,7 @@ async fn filesystem_review_tracks_typed_shell_transactions_without_widening_perm
                 .all(|permission| plan.permissions.required.contains(permission))
         );
     }
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|operation| matches!(operation, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
 }
 
 #[tokio::test]

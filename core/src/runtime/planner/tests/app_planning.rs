@@ -1285,11 +1285,7 @@ async fn stale_app_hashing_preserves_destination_admission_and_prune_semantics()
                 .entries,
             manifest.entries
         );
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[since..]));
     }
 }
 

@@ -504,6 +504,7 @@ fn section(kind: &str, target: String, plan: PlanV1) -> PresetAuthoringPlanSecti
 mod tests {
     use super::*;
     use crate::runtime::HostOperation;
+    use crate::runtime::tests::only_reads;
 
     async fn linux_plan(source: &InMemoryHost, target: &str) -> PresetAuthoringPlanReportV1 {
         plan_preset_path(
@@ -571,11 +572,7 @@ schema_version = 1
                     && step.action == crate::plan::PlanActionV1::Blocked
                     && step.diagnostic_codes == ["shell_template_inputs_missing"]
             }));
-            assert!(
-                host.operations()
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
+            assert!(only_reads(&host.operations()));
             let mut state = PresetAuthoringSyntheticState::empty(InMemoryHost::new());
             state
                 .environment
@@ -591,12 +588,7 @@ schema_version = 1
                     .iter()
                     .any(|code| code == "shell_external_code_not_allowed")
             }));
-            assert!(
-                supplied_host
-                    .operations()
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
+            assert!(only_reads(&supplied_host.operations()));
             let json = serde_json::to_string(&supplied).unwrap();
             let windows = platform == RuntimePlatform::Windows;
             assert_eq!(json.contains("set_proxy.ps1"), windows, "{json}");

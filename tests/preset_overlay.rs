@@ -147,6 +147,76 @@ impl Fixture {
 }
 
 #[test]
+fn manual_and_managed_pulls_report_changes_and_convergence() {
+    let f = Fixture::new();
+    f.git(&["clone", "-q", ".", "../manual"]);
+    let link = f.link_git(false);
+    assert!(link.status.success(), "{link:?}");
+    let before = f.git(&["rev-parse", "--short=7", "HEAD"]);
+    fs::write(f.0.join("remote/marker"), "new revision\n").unwrap();
+    f.git(&["commit", "-qam", "advance upstream"]);
+    let after = f.git(&["rev-parse", "--short=7", "HEAD"]);
+    let stat = f.git(&["diff", "--shortstat", &before, &after]);
+    let updated = format!("updated  {before} → {after}  {stat}");
+    for suffix in [updated.as_str(), "up-to-date"] {
+        let output = f
+            .command(false)
+            .env("SHINE_PRESETS", f.0.join("manual"))
+            .env("NO_COLOR", "1")
+            .args(["preset", "pull"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for label in ["preset source", "overlay source"] {
+            assert_eq!(
+                text.matches(&format!("{label} {suffix}")).count(),
+                1,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_pulls_keep_git_diagnostics_and_source_specific_guidance() {
+    for managed in [false, true] {
+        let f = Fixture::new();
+        if managed {
+            let link = f.link_git(false);
+            assert!(link.status.success(), "{link:?}");
+        } else {
+            f.prepare_manual_overlay_update();
+        }
+        fs::rename(f.0.join("remote"), f.0.join("offline")).unwrap();
+        for verbose in [false, true] {
+            let mut cmd = f.command(false);
+            cmd.env("NO_COLOR", "1").env("LC_ALL", "C");
+            if verbose {
+                cmd.args(["update", "--pull", "--verbose"]);
+            } else {
+                cmd.args(["preset", "pull"]);
+            }
+            let output = cmd.output().unwrap();
+            assert_failed_with(&output, "fatal:");
+            if managed {
+                assert_stderr_contains(&output, "failed to fetch managed overlay from");
+                assert_stderr_contains(&output, "git fetch failed:");
+            } else {
+                assert_stderr_contains(&output, "Git pull failed in");
+                assert_stderr_contains(&output, "Resolve the Git error");
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).contains(": status "),
+                verbose,
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn preset_pull_with_state_base_updates_only_the_selected_overlay_across_projects() {
     let f = Fixture::new();
     let upstream = f.0.join("project-upstream");

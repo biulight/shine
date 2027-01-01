@@ -407,7 +407,7 @@ async fn logical_receipts_never_authorize_even_trusted_replacement_teardown() {
             request,
             &approval,
             &mut NullObserver,
-            &mut super::lifecycle_tests::Interaction,
+            &mut crate::runtime::tests::AllowAdminInteraction,
         )
         .await
         .unwrap();

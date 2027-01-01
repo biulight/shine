@@ -230,11 +230,7 @@ async fn mirror_blocks_shell_launcher_before_locks_and_on_recovery() {
                     .is_err()
             );
         }
-        assert!(
-            runtime.host().operations()[start..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[start..]));
     }
 }
 
@@ -904,6 +900,91 @@ async fn rendered_shell_marker_failure_restores_previous_output_and_receipt() {
             .unwrap(),
         &previous_receipt
     );
+}
+
+async fn prepare_rendered_shell_uninstall()
+-> (CoreRuntime<InMemoryHost>, ShellPlanRequest, PlanApprovalV1) {
+    let runtime = runtime(transformed_shell_snapshot(b"#!/bin/sh\necho rendered\n"));
+    let install = shell_install_request();
+    let plan = runtime.plan_shells(install.clone()).await.unwrap();
+    approve_and_install_shell(&runtime, install, &plan).await;
+    let request = shell_uninstall_request();
+    let plan = runtime.plan_shells(request.clone()).await.unwrap();
+    (runtime, request, approval_for(&plan))
+}
+
+#[tokio::test]
+async fn rendered_uninstall_receipt_failure_restores_file_on_recovery() {
+    let (runtime, request, approval) = prepare_rendered_shell_uninstall().await;
+    let rendered = runtime
+        .context()
+        .shine_dir
+        .join("rendered/shell/demo/demo.sh");
+    let rollback = managed_file_rollback_path(&rendered);
+    let cache = runtime.context().presets_dir.join("shell/demo/demo.sh");
+    let cache_rollback = managed_file_rollback_path(&cache);
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
+    assert!(runtime.host().metadata(&rendered).await.is_err());
+    assert!(runtime.host().metadata(&rollback).await.is_ok());
+    assert!(runtime.host().metadata(&cache).await.is_err());
+    assert!(runtime.host().metadata(&cache_rollback).await.is_ok());
+
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(recovery.is_ready());
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_rendered_file");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_file_bytes!(runtime.host(), &rendered, b"#!/bin/sh\necho rendered\n");
+    assert!(runtime.host().metadata(&rollback).await.is_err());
+    assert_file_bytes!(runtime.host(), &cache, b"#!/bin/sh\necho rendered\n");
+    assert!(runtime.host().metadata(&cache_rollback).await.is_err());
+    assert!(has_demo_receipt(&runtime).await);
+}
+
+#[tokio::test]
+async fn rendered_uninstall_recovery_blocks_modified_rollback() {
+    let (runtime, request, approval) = prepare_rendered_shell_uninstall().await;
+    uninstall_with_failing_receipt(&runtime, request, &approval).await;
+    let rendered = runtime
+        .context()
+        .shine_dir
+        .join("rendered/shell/demo/demo.sh");
+    let rollback = managed_file_rollback_path(&rendered);
+    runtime
+        .host()
+        .put_file(&rollback, b"user changed rollback".to_vec());
+
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(!recovery.is_ready());
+    assert_plan_diagnostic(&recovery, "shell_recovery_rendered_file_removal_changed");
+    assert_file_bytes!(runtime.host(), &rollback, b"user changed rollback");
+}
+
+#[tokio::test]
+async fn rendered_uninstall_marker_failure_reconstructs_receipt_before_restore() {
+    let (runtime, request, approval) = prepare_rendered_shell_uninstall().await;
+    let journal = shell_journal_path(&runtime);
+    runtime.host().fail_write_after(&journal, 4);
+    runtime
+        .uninstall_shells_approved(request, &approval)
+        .await
+        .err()
+        .expect("Shell rendered removal commit marker should fail");
+    let rendered = runtime
+        .context()
+        .shine_dir
+        .join("rendered/shell/demo/demo.sh");
+    let rollback = managed_file_rollback_path(&rendered);
+    assert!(runtime.host().metadata(&rendered).await.is_err());
+    assert!(runtime.host().metadata(&rollback).await.is_ok());
+    assert!(!has_demo_receipt(&runtime).await);
+
+    let recovery = runtime.plan_shell_operation_recovery().await.unwrap();
+    assert!(recovery.is_ready());
+    assert_plan_diagnostic(&recovery, "shell_recovery_restore_removed_rendered_file");
+    approve_and_recover_shell(&runtime, &recovery).await;
+    assert_file_bytes!(runtime.host(), &rendered, b"#!/bin/sh\necho rendered\n");
+    assert!(runtime.host().metadata(&rollback).await.is_err());
+    assert!(has_demo_receipt(&runtime).await);
 }
 
 #[tokio::test]
@@ -2879,11 +2960,7 @@ async fn current_snapshot_edit_during_preparation_cannot_trigger_direct_replacem
             .to_string()
             .contains("unverified Shell snapshot")
     );
-    assert!(
-        runtime.host().operations()[start..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[start..]));
     assert_eq!(
         runtime.host().read(&source).await.unwrap(),
         b"external edit"

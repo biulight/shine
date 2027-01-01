@@ -3,6 +3,7 @@ use super::*;
 use crate::frontend::{
     AppInspection, FrontendService, InspectionOperationV1, app_update_operation,
 };
+use crate::runtime::tests::only_reads;
 use crate::runtime::{
     HostOperation, InMemoryHost, InspectionChange, InspectionFileStatus, PresetSnapshot,
     PresetSourceKind, RuntimeContext, RuntimePlatform,
@@ -100,9 +101,7 @@ async fn inspect(runtime: &CoreRuntime<InMemoryHost>) -> AppInspection {
         .await
         .unwrap();
     assert!(
-        runtime.host().operations()[before..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_))),
+        only_reads(&runtime.host().operations()[before..]),
         "ordinary inspection must only observe"
     );
     assert_eq!(result.files.len(), 1);
@@ -724,11 +723,7 @@ auto = false"#,
         InspectionFileStatus::GeneratorNotEvaluated
     );
     assert!(blocked.report.items[0].operations.is_empty());
-    assert!(
-        runtime.host().operations()[before..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[before..]));
 }
 
 #[tokio::test]
@@ -783,11 +778,7 @@ async fn explicit_manual_evaluation_without_trigger_never_compares_static_bytes(
             ["app_generator_trigger_missing"]
         );
         assert!(dest_file_outcome(&result).effects.is_empty());
-        assert!(
-            runtime.host().operations()[before..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[before..]));
     }
 }
 

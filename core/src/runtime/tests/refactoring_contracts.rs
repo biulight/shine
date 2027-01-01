@@ -1,4 +1,5 @@
 //! Cross-module contracts shared by the six runtime refactorings.
+use super::{assert_only_reads_and_locks, only_reads};
 use crate::frontend::FrontendService;
 use crate::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
 use crate::lifecycle::{LifecycleOperation, LifecycleStatus};
@@ -104,11 +105,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'ENABLE', se
             inspection[1].status,
             InspectionFileStatus::GeneratorNotEvaluated
         );
-        assert!(
-            runtime.host().operations()[before..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[before..]));
         let request = AppPlanRequest {
             operation,
             target: Some("demo".into()),
@@ -235,14 +232,7 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'ENABLE', se
                 .map(|_| ())
         };
         assert!(replay.is_err());
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }
 
@@ -301,11 +291,7 @@ async fn shell_inspection_stays_read_only_across_interruption_recovery_and_fresh
     assert!(!String::from_utf8_lossy(&journal_bytes).contains("captured payload"));
     let since = next.host().operations().len();
     assert_status(&next, InspectionFileStatus::UpdateAvail).await;
-    assert!(
-        next.host().operations()[since..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&next.host().operations()[since..]));
     assert_eq!(next.host().read(&journal).await.unwrap(), journal_bytes);
     let recovery = next.plan_shell_operation_recovery().await.unwrap();
     let recovery_approval = PlanApprovalV1::for_reviewed_plan(&recovery).unwrap();

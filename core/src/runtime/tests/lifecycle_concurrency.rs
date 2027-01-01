@@ -1,41 +1,14 @@
-use super::poll_once;
+use super::{AllowAdminInteraction, poll_once};
 use crate::{
     lifecycle::LifecycleOperation,
     plan::{PlanApprovalError, PlanApprovalV1},
     runtime::{
         CoreRuntime, FileSystemObservationHost, InMemoryHost, NullObserver, PlanningInputVersions,
         PresetSnapshot, PresetSourceKind, PrivilegedFileSystemHost, RuntimeContext,
-        RuntimeInteraction, RuntimePlatform, ShellManifest, ShellPlanRequest, ShellType,
-        SysManagedPlanRequest, SysRunManifest, command_path_for_name,
+        RuntimePlatform, ShellManifest, ShellPlanRequest, ShellType, SysManagedPlanRequest,
+        SysRunManifest, command_path_for_name,
     },
 };
-use anyhow::Result;
-use std::{future::Future, pin::Pin};
-
-struct Interaction;
-
-impl RuntimeInteraction for Interaction {
-    fn confirm(&mut self, _: &'static str, default: bool) -> Result<bool> {
-        Ok(default)
-    }
-
-    fn authorize_admin<'a>(
-        &'a mut self,
-        _: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-        Box::pin(async { Ok(true) })
-    }
-
-    fn select_many(
-        &mut self,
-        _: &'static str,
-        _: &[String],
-        defaults: &[String],
-    ) -> Result<Vec<String>> {
-        Ok(defaults.to_vec())
-    }
-}
-
 fn runtime(snapshot: PresetSnapshot) -> CoreRuntime<InMemoryHost> {
     let home = std::env::temp_dir().join("shine-lifecycle-concurrency");
     let shine = home.join("state");
@@ -74,7 +47,12 @@ async fn concurrent_managed_sys_installs_preserve_receipts_and_revalidate_approv
     };
     let run = async |request, approval: &PlanApprovalV1| {
         runtime
-            .run_managed_sys_approved(request, approval, &mut Interaction, &mut NullObserver)
+            .run_managed_sys_approved(
+                request,
+                approval,
+                &mut AllowAdminInteraction,
+                &mut NullObserver,
+            )
             .await
     };
     let approval_a = review(&a).await;

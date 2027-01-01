@@ -535,7 +535,6 @@ mod tests {
                 b"version = 2\n[[items]]\nid = \"managed\"\nlabel = \"Managed\"\nmode = \"managed\"\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n"
                     .to_vec(),
             )
-            .file("sys/ubuntu/managed.txt", b"managed\n".to_vec())
             .build()
     }
 

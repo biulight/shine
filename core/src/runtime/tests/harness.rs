@@ -1,8 +1,9 @@
+use super::only_reads;
 use crate::frontend::{FrontendService, InspectionOperationV1, InspectionStateV1};
 use crate::install::{AppEntry, AppInstallStrategy, AppManifest, hash_content};
 use crate::runtime::{
-    CoreRuntime, HostOperation, InMemoryHost, InspectionFileStatus, PresetSnapshot,
-    PresetSourceKind, RuntimeContext, RuntimePlatform,
+    CoreRuntime, InMemoryHost, InspectionFileStatus, PresetSnapshot, PresetSourceKind,
+    RuntimeContext, RuntimePlatform,
 };
 use std::path::PathBuf;
 
@@ -65,9 +66,5 @@ async fn core_only_harness_validates_and_inspects_without_real_host_access() {
     assert_eq!(item.target, "app/demo");
     assert_eq!(item.state, InspectionStateV1::UpdateAvailable);
     assert_eq!(item.operations, [InspectionOperationV1::Upgrade]);
-    assert!(
-        host.operations()[before..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[before..]));
 }

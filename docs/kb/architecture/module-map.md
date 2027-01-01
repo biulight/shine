@@ -263,7 +263,7 @@ execution primitives and transforms live in `core/src/install/`.
 | `cli/src/config/env_write.rs` | Directed Env write plans, preflight, context and snapshot checks |
 | `cli/src/config/write.rs` | Runtime configuration lock, target binding and guarded publication across one or more files |
 | `cli/src/presets.rs`, `cli/src/presets/` | Embedded asset selection, prefix copy and output publication. `overlay.rs` owns directory-relative source reads. `destinations.rs` resolves export name collisions on the target filesystem. |
-| `cli/src/preset_commands.rs` | Preset copy/export/link/unlink/overlay commands |
+| `cli/src/preset_commands.rs` | Shared `preset new` template writing and success messages, plus copy/export/link/unlink/overlay commands. App, Shell and Sys own the template contents. |
 | `tests/builtin_presets.rs`, `tests/builtin_presets/` | Built-in preset contracts: inventory, App destinations, Shell scripts, Sys Plans and public capability-document parity through production interfaces |
 | `tests/source_package.rs` | Cargo source-package include-policy regression with required files and dependency-tree sentinels |
 | `cli/src/preset_validation.rs` | Core validation report text/JSON rendering and exit mapping; golden tests consume production reports without a duplicate aggregator |

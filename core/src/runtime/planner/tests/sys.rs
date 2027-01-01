@@ -72,11 +72,7 @@ async fn sys_bootstrap_plan_is_observation_only_and_snapshot_bound() {
                 program: "brew".to_string(),
             })
     );
-    assert!(
-        host.operations()
-            .iter()
-            .all(|operation| matches!(operation, crate::runtime::HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()));
 
     host.put_file(
         runtime.context().home_dir.join(".tool-present"),
@@ -173,11 +169,7 @@ permissions = { schema_version = 1 }
     let mut changed = plan.clone();
     changed.permission_scopes.swap(0, 1);
     assert!(approval.validate(&changed).is_err());
-    assert!(
-        host.operations()
-            .iter()
-            .all(|operation| matches!(operation, crate::runtime::HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()));
 }
 
 #[tokio::test]
@@ -422,13 +414,7 @@ async fn sys_profile_code_classification_preserves_consumer_selection_boundaries
             crate::runtime::pack_preset_path(runtime.host(), &root, Path::new("sys/ubuntu")).await;
         assert!(bundle.report.valid, "{integration}: {:?}", bundle.report);
         assert_eq!(bundle.report.unisolated_code, executable, "{integration}");
-        assert!(
-            runtime
-                .host()
-                .operations()
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()));
     }
 }
 
@@ -476,13 +462,7 @@ path = '$HOME/.tool/bin'
         .unwrap();
     assert_eq!(disable.operation, PlanOperationV1::SysProfileDisable);
     assert!(disable.is_ready());
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|operation| matches!(operation, crate::runtime::HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
 
     let approval = PlanApprovalV1::for_reviewed_plan(&plan).unwrap();
     runtime.host().put_file(
@@ -913,13 +893,7 @@ async fn managed_sys_upgrade_refuses_first_install_in_plan_and_preview() {
         error.to_string().contains("shine sys enable split-dns"),
         "{error:#}"
     );
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
     let (missing, _, _) = installed_managed_file_without_preset();
     let error = missing
         .plan_managed_sys(managed_request(
@@ -1224,11 +1198,7 @@ async fn managed_sys_manifest_failure_restores_file_and_receipt_on_explicit_reco
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[start..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[start..]));
     assert_eq!(runtime.host().read(&journal).await.unwrap(), evidence);
     assert_eq!(runtime.host().read(&rollback).await.unwrap(), b"managed");
     runtime.host().remove_file(parent).await.unwrap();
@@ -3606,11 +3576,7 @@ async fn mirror_blocks_sys_profile_even_without_foreign_receipts() {
             .await
             .is_err()
     );
-    assert!(
-        runtime.host().operations()[start..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[start..]));
 }
 
 #[tokio::test]

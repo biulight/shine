@@ -351,6 +351,11 @@ impl AppManifest {
 pub(crate) const APP_MANIFEST_COMPATIBILITY_CASES: &[Option<&str>] = &[
     None,
     Some("entries = []\n"),
+    Some("# legacy\nentries = []\n"),
+    // Keep both historical spellings for readers that bind the original bytes.
+    Some(
+        "[[entries]]\nsource = 'app/demo/config'\ndestination = '/old/config'\ncontent_hash = 7\n[[entries]]\nsource = 'app/demo/config'\ndestination = '/new/config'\ncontent_hash = 8\n",
+    ),
     Some(
         r#"[[entries]]
 source = "app/demo/config"

@@ -1659,12 +1659,10 @@ fn migration_requires_configured_roots_before_preview_and_apply() {
     }
     fs::write(state.join("config.toml"), "").unwrap();
     fs::write(f.0.join("shine.config.toml"), "broken=[").unwrap();
-    let result = f
-        .command()
-        .env("SHINE_PRESETS", "missing-base")
-        .args(["preset", "migrate", "--dry-run"])
-        .output()
-        .unwrap();
+    let result = f.run_with_presets(
+        std::path::Path::new("missing-base"),
+        &["preset", "migrate", "--dry-run"],
+    );
     assert!(
         !result.status.success()
             && String::from_utf8_lossy(&result.stderr).contains("missing-base")
@@ -1837,12 +1835,7 @@ fn structured_env_migration_is_explicit_backup_first_and_idempotent() {
         "schema_version=3\n[env]\nVALUE='available'\n",
     )
     .unwrap();
-    let unrelated = f
-        .command()
-        .env("SHINE_PRESETS", &root)
-        .args(["env", "get", "VALUE"])
-        .output()
-        .unwrap();
+    let unrelated = f.run_with_presets(&root, &["env", "get", "VALUE"]);
     assert!(unrelated.status.success(), "{unrelated:?}");
     assert_eq!(
         fs::read_to_string(app.join("shine.toml")).unwrap(),
@@ -1850,12 +1843,7 @@ fn structured_env_migration_is_explicit_backup_first_and_idempotent() {
     );
 
     for args in [["app", "list"], ["shell", "list"]] {
-        let output = f
-            .command()
-            .env("SHINE_PRESETS", &root)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = f.run_with_presets(&root, &args);
         let text = combined_output(&output);
         assert!(!output.status.success(), "{text}");
         assert!(text.contains("shine preset migrate --dry-run"), "{text}");
@@ -7752,6 +7740,15 @@ fn preset_lint_summarizes_only_advisory_analysis_without_changing_json_or_exits(
                 &fixture.0,
                 &root,
             ));
+        let resources = core_report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code == "missing_resource_description" && d.target.as_deref() == Some("app/alpha")
+            })
+            .map(|d| d.resource.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(resources, [Some("first.txt"), Some("second.txt")]);
         let expected = serde_json::to_value(&core_report).unwrap();
         for deny in [false, true] {
             let run = |format| {
@@ -10594,14 +10591,7 @@ fn app_mutation_requires_consent_and_preserves_modified_files() {
     fs::write(preset.join("shine.toml"), format!("metadata_schema_version = 2\ndest = {destination_toml}\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'config.txt'\n")).unwrap();
     fs::write(preset.join("config.txt"), "managed").unwrap();
     // An explicit external tree makes this fixture independent of embedded presets.
-    let run = |args: &[&str]| {
-        fixture
-            .command()
-            .env("SHINE_PRESETS", state.join("presets"))
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| fixture.run_with_presets(&state.join("presets"), args);
     let rejected = run(&["app", "install", "demo"]);
     assert!(!rejected.status.success(), "{rejected:?}");
     assert_stderr_contains(&rejected, "approval requires");
@@ -13299,14 +13289,7 @@ fn top_level_uninstall_uses_receipts_after_app_source_removal() {
         let dest = toml::Value::String(destination.to_string_lossy().into_owned()).to_string();
         fs::write(preset.join("shine.toml"), format!("metadata_schema_version = 2\ndest = {dest}\n[permissions]\nschema_version = 1\n[[files]]\nsource = 'config.txt'\n")).unwrap();
         fs::write(preset.join("config.txt"), "managed").unwrap();
-        let run = |args: &[&str]| {
-            fixture
-                .command()
-                .env("SHINE_PRESETS", state.join("presets"))
-                .args(args)
-                .output()
-                .unwrap()
-        };
+        let run = |args: &[&str]| fixture.run_with_presets(&state.join("presets"), args);
         let installed = run(&["install", "app/retired", "--yes"]);
         assert!(installed.status.success(), "{installed:?}");
         fs::remove_dir_all(&preset).unwrap();
@@ -13936,21 +13919,13 @@ mod task_zsh_preview {
 #[test]
 fn task_displays_execute_reserved_program_names_with_original_argv_and_exit_status() {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_cached_version();
     let state = fixture.0.join("state");
     let bin = fixture.0.join("bin");
-    fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&bin).unwrap();
     fs::write(state.join("config.toml"), "schema_version = 3\n").unwrap();
-    // Save/list/info run version checks; keep this regression independent of GitHub releases.
     let update_cache = state.join("update-check.json");
-    let cached_version = serde_json::to_vec(&serde_json::json!({
-        "latest_version": CACHED_STABLE_VERSION,
-        "checked_at_unix_secs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    }))
-    .unwrap();
-    fs::write(&update_cache, &cached_version).unwrap();
+    let cached_version = fs::read(&update_cache).unwrap();
     let mut paths = vec![bin.clone()];
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -14224,6 +14199,36 @@ fn self_upgrade_preserves_error_chain_without_printing_credentials() {
     assert!(!stdout.contains("fixture-secret"), "{output:?}");
 }
 
+fn write_link_sources(sources: [(&std::path::Path, &str); 3]) -> [PathBuf; 3] {
+    let script = if cfg!(windows) { "run.ps1" } else { "run.sh" };
+    sources.map(|(source, category)| {
+        let category = source.join("shell").join(category);
+        fs::create_dir_all(&category).unwrap();
+        fs::write(
+            category.join("shine.toml"),
+            format!("[[files]]\nsource = '{script}'\n"),
+        )
+        .unwrap();
+        let path = category.join(script);
+        fs::write(&path, "# inspection only\n").unwrap();
+        path
+    })
+}
+
+#[track_caller]
+fn assert_link_sources_preserved(state: &std::path::Path, scripts: [PathBuf; 3]) {
+    for script in scripts {
+        assert_eq!(
+            fs::read(&script).unwrap(),
+            b"# inspection only\n",
+            "{script:?}"
+        );
+    }
+    assert!(!state.join("shell-manifest.toml").exists());
+    assert!(!state.join("installed").exists());
+    assert!(!state.join("trust.toml").exists());
+}
+
 #[test]
 fn preset_link_warning_matches_project_and_environment_source_selection() {
     for (project, env_presets, warns, selected) in [
@@ -14238,21 +14243,11 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
         let linked = fixture.0.join("linked");
         let env_source = fixture.0.join("env-source");
         fs::create_dir_all(&project_dir).unwrap();
-        let script = if cfg!(windows) { "run.ps1" } else { "run.sh" };
-        for (source, category) in [
-            (state.join("presets"), "state-source"),
-            (linked.clone(), "linked-source"),
-            (env_source.clone(), "env-source"),
-        ] {
-            let category = source.join("shell").join(category);
-            fs::create_dir_all(&category).unwrap();
-            fs::write(
-                category.join("shine.toml"),
-                format!("[[files]]\nsource = '{script}'\n"),
-            )
-            .unwrap();
-            fs::write(category.join(script), "# inspection only\n").unwrap();
-        }
+        let scripts = write_link_sources([
+            (&state.join("presets"), "state-source"),
+            (&linked, "linked-source"),
+            (&env_source, "env-source"),
+        ]);
         let global_config = "schema_version = 3\n# retain global settings\ncustom = 'keep'\n";
         fs::write(state.join("config.toml"), global_config).unwrap();
         if project {
@@ -14309,19 +14304,7 @@ fn preset_link_warning_matches_project_and_environment_source_selection() {
                 b"# retain project settings\ncustom = 'keep'\npresets_dir = 'old-source'\n"
             );
         }
-        for (source, category) in [
-            (state.join("presets"), "state-source"),
-            (linked, "linked-source"),
-            (env_source, "env-source"),
-        ] {
-            assert_eq!(
-                fs::read(source.join("shell").join(category).join(script)).unwrap(),
-                b"# inspection only\n"
-            );
-        }
-        assert!(!state.join("shell-manifest.toml").exists());
-        assert!(!state.join("installed").exists());
-        assert!(!state.join("trust.toml").exists());
+        assert_link_sources_preserved(&state, scripts);
     }
 }
 
@@ -14496,21 +14479,11 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
         let global_source = fixture.0.join("global-source");
         let env_source = fixture.0.join("env-source");
         fs::create_dir_all(&project_dir).unwrap();
-        let script = if cfg!(windows) { "run.ps1" } else { "run.sh" };
-        for (source, category) in [
-            (state.join("presets"), "state-source"),
-            (global_source.clone(), "global-source"),
-            (env_source.clone(), "env-source"),
-        ] {
-            let category = source.join("shell").join(category);
-            fs::create_dir_all(&category).unwrap();
-            fs::write(
-                category.join("shine.toml"),
-                format!("[[files]]\nsource = '{script}'\n"),
-            )
-            .unwrap();
-            fs::write(category.join(script), "# inspection only\n").unwrap();
-        }
+        let scripts = write_link_sources([
+            (&state.join("presets"), "state-source"),
+            (&global_source, "global-source"),
+            (&env_source, "env-source"),
+        ]);
         let global_config = format!(
             "schema_version = 3\n# retained\ncustom = 'keep'\nexternal_shell_mode = 'live'\npresets_dir = {}\n",
             toml::Value::String(global_source.to_string_lossy().into_owned())
@@ -14577,19 +14550,7 @@ fn preset_unlink_reports_saved_scope_without_promising_the_next_source() {
                 "# retained\ncustom = 'keep'\npresets_dir = 'local-source'\nexternal_shell_mode = 'live'\n"
             );
         }
-        for (source, category) in [
-            (state.join("presets"), "state-source"),
-            (global_source, "global-source"),
-            (env_source, "env-source"),
-        ] {
-            assert_eq!(
-                fs::read(source.join("shell").join(category).join(script)).unwrap(),
-                b"# inspection only\n"
-            );
-        }
-        assert!(!state.join("shell-manifest.toml").exists());
-        assert!(!state.join("installed").exists());
-        assert!(!state.join("trust.toml").exists());
+        assert_link_sources_preserved(&state, scripts);
     }
 }
 

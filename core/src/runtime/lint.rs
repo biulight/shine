@@ -8,7 +8,7 @@ use super::{
 use crate::permission::{DeclaredNetworkScopeV1, PermissionDeclarationV1, PermissionPathBaseV1};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const PRESET_LINT_SCHEMA_VERSION: u32 = 2;
@@ -74,30 +74,30 @@ pub(super) async fn lint_preset_path_with_analysis(
         Err(diagnostic) => {
             return finish(
                 0,
-                vec![PresetLintDiagnosticV1 {
+                BTreeSet::from([PresetLintDiagnosticV1 {
                     severity: PresetLintSeverity::Error,
                     code: diagnostic.code,
                     target: None,
                     resource: None,
                     message: "preset input could not be loaded; run `shine preset validate` for path details"
                         .to_string(),
-                }],
+                }]),
             );
         }
     };
     let validation = validate_preset_source_scope(&scope).await;
+    let mut diagnostics = BTreeSet::new();
     if !validation.valid {
-        let mut diagnostics = Vec::new();
         for diagnostic in validation.diagnostics {
             if diagnostic.severity == super::PresetDiagnosticSeverity::Error {
-                diagnostics.push(validation_error(None, diagnostic.code));
+                diagnostics.insert(validation_error(None, diagnostic.code));
             }
         }
         for category in validation.categories {
             let target = format!("{}/{}", category.kind, category.name);
             for diagnostic in category.diagnostics {
                 if diagnostic.severity == super::PresetDiagnosticSeverity::Error {
-                    diagnostics.push(validation_error(Some(target.clone()), diagnostic.code));
+                    diagnostics.insert(validation_error(Some(target.clone()), diagnostic.code));
                 }
             }
         }
@@ -107,7 +107,6 @@ pub(super) async fn lint_preset_path_with_analysis(
     let root = super::authoring::synthetic_root();
     let home = root.join("home");
     let shine = home.join(".shine");
-    let mut unique = BTreeMap::new();
     for category in &scope.categories {
         for platform in RuntimePlatform::ALL {
             let mut context = RuntimeContext::isolated(
@@ -133,23 +132,16 @@ pub(super) async fn lint_preset_path_with_analysis(
                 _ => unreachable!("validated preset kind"),
             };
             match findings {
-                Ok(findings) => {
-                    for diagnostic in findings {
-                        unique.entry(diagnostic.clone()).or_insert(diagnostic);
-                    }
-                }
+                Ok(findings) => diagnostics.extend(findings),
                 Err(error) => {
                     if let Some(terminal) = error.downcast_ref::<crate::analysis::TerminalFailure>()
                     {
                         // The current category may have completed entries before a later
                         // entry exhausted the shared budget. Preserve their diagnostics too.
                         for scope in analysis.completed_scopes().unwrap_or_default() {
-                            for diagnostic in analysis_diagnostics(scope) {
-                                unique.entry(diagnostic.clone()).or_insert(diagnostic);
-                            }
+                            diagnostics.extend(analysis_diagnostics(scope));
                         }
-                        let mut findings = unique.into_values().collect::<Vec<_>>();
-                        findings.push(PresetLintDiagnosticV1 {
+                        diagnostics.insert(PresetLintDiagnosticV1 {
                             severity: PresetLintSeverity::Error,
                             code: terminal.to_string(),
                             target: Some(format!("{}/{}", category.kind, category.name)),
@@ -157,19 +149,18 @@ pub(super) async fn lint_preset_path_with_analysis(
                             message: "Analysis terminated; remaining entries were not checked."
                                 .into(),
                         });
-                        let mut report = finish(scope.categories.len(), findings);
+                        let mut report = finish(scope.categories.len(), diagnostics);
                         report.complete = false;
                         report.analyzed_entries = analysis.analyzed_entries().unwrap_or_default();
                         return report;
                     }
-                    let diagnostic = PresetLintDiagnosticV1 {
+                    diagnostics.insert(PresetLintDiagnosticV1 {
                         severity: PresetLintSeverity::Error,
                         code: "lint_metadata_unavailable".to_string(),
                         target: Some(format!("{}/{}", category.kind, category.name)),
                         resource: None,
                         message: "validated metadata could not be loaded for linting".to_string(),
-                    };
-                    unique.entry(diagnostic.clone()).or_insert(diagnostic);
+                    });
                 }
             }
             if category.kind == "sys" {
@@ -177,7 +168,7 @@ pub(super) async fn lint_preset_path_with_analysis(
             }
         }
     }
-    let mut report = finish(scope.categories.len(), unique.into_values().collect());
+    let mut report = finish(scope.categories.len(), diagnostics);
     report.analyzed_entries = analysis.analyzed_entries().unwrap_or_default();
     report
 }
@@ -204,6 +195,31 @@ fn analysis_diagnostics(scope: crate::analysis::Scope) -> Vec<PresetLintDiagnost
         .collect()
 }
 
+fn category_warnings(
+    target: &str,
+    uses_metadata: bool,
+    description: Option<&str>,
+) -> Vec<PresetLintDiagnosticV1> {
+    let mut diagnostics = Vec::new();
+    if !uses_metadata {
+        diagnostics.push(warning(
+            "legacy_metadata",
+            target,
+            None,
+            "explicit shine.toml metadata is recommended",
+        ));
+    }
+    if description.is_none_or(str::is_empty) {
+        diagnostics.push(warning(
+            "missing_category_description",
+            target,
+            None,
+            "category has no human-facing description",
+        ));
+    }
+    diagnostics
+}
+
 async fn lint_app(
     runtime: &CoreRuntime<InMemoryHost>,
     name: &str,
@@ -213,23 +229,11 @@ async fn lint_app(
         return Ok(Vec::new());
     };
     let target = format!("app/{name}");
-    let mut diagnostics = Vec::new();
-    if !category.uses_metadata {
-        diagnostics.push(warning(
-            "legacy_metadata",
-            &target,
-            None,
-            "explicit shine.toml metadata is recommended",
-        ));
-    }
-    if category.description.as_deref().is_none_or(str::is_empty) {
-        diagnostics.push(warning(
-            "missing_category_description",
-            &target,
-            None,
-            "category has no human-facing description",
-        ));
-    }
+    let mut diagnostics = category_warnings(
+        &target,
+        category.uses_metadata,
+        category.description.as_deref(),
+    );
     if category
         .destination_root
         .as_deref()
@@ -284,23 +288,11 @@ fn lint_shell(
         .next()
         .expect("validated Shell category");
     let target = format!("shell/{name}");
-    let mut diagnostics = Vec::new();
-    if !category.uses_metadata {
-        diagnostics.push(warning(
-            "legacy_metadata",
-            &target,
-            None,
-            "explicit shine.toml metadata is recommended",
-        ));
-    }
-    if category.description.as_deref().is_none_or(str::is_empty) {
-        diagnostics.push(warning(
-            "missing_category_description",
-            &target,
-            None,
-            "category has no human-facing description",
-        ));
-    }
+    let mut diagnostics = category_warnings(
+        &target,
+        category.uses_metadata,
+        category.description.as_deref(),
+    );
     for file in category.files {
         let resource = file.command_name;
         if file.description.is_empty() {
@@ -414,9 +406,7 @@ fn warning(
     }
 }
 
-fn finish(categories: usize, mut diagnostics: Vec<PresetLintDiagnosticV1>) -> PresetLintReportV1 {
-    diagnostics.sort();
-    diagnostics.dedup();
+fn finish(categories: usize, diagnostics: BTreeSet<PresetLintDiagnosticV1>) -> PresetLintReportV1 {
     let errors = diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.severity == PresetLintSeverity::Error)
@@ -433,7 +423,7 @@ fn finish(categories: usize, mut diagnostics: Vec<PresetLintDiagnosticV1>) -> Pr
             errors,
             warnings,
         },
-        diagnostics,
+        diagnostics: diagnostics.into_iter().collect(),
     }
 }
 
@@ -513,9 +503,15 @@ mod tests {
 
         assert!(report.valid, "{:?}", report.diagnostics);
         assert!(!report.clean);
-        assert!(codes.contains(&"broad_network_permission"));
-        assert!(codes.contains(&"missing_category_description"));
-        assert!(codes.contains(&"missing_resource_description"));
-        assert!(codes.contains(&"private_absolute_path"));
+        assert_eq!(report.summary.warnings, 4);
+        assert_eq!(
+            codes,
+            [
+                "broad_network_permission",
+                "missing_category_description",
+                "missing_resource_description",
+                "private_absolute_path",
+            ]
+        );
     }
 }

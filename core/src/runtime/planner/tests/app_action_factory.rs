@@ -59,11 +59,7 @@ async fn factory_actions(
         .approved_app_file_action_irs(request, plan, &approval)
         .await
         .unwrap();
-    assert!(
-        host.operations()[before..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[before..]));
     for ir in &actions {
         ir.validate().unwrap();
         let permissions = ir.permission_requirements(|path| review_path(runtime.context(), path));
@@ -493,11 +489,7 @@ async fn app_factory_all_update_handlers_recheck_late_rollback_occupants_without
         let before = fixture.host.operations().len();
         let error = fixture.rejected_actions(&fixture.plan, &approval).await;
         assert_eq!(error.to_string(), expected);
-        assert!(
-            fixture.host.operations()[before..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&fixture.host.operations()[before..]));
         assert_eq!(
             fixture.host.read(&rollback).await.unwrap(),
             b"late rollback occupant"

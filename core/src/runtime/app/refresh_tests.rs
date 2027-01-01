@@ -1,6 +1,6 @@
 //! Refresh phase contracts through the approved production entry point.
 use super::*;
-use crate::runtime::tests::{assert_only_reads_and_locks, poll_once};
+use crate::runtime::tests::{assert_only_reads_and_locks, only_reads, poll_once};
 use crate::runtime::{
     AppRefreshPlanRequest, HostOperation, InMemoryHost, NullObserver, PresetSnapshot,
     PresetSourceKind, ProcessOutput, RuntimeContext, RuntimePlatform,
@@ -549,11 +549,7 @@ async fn refresh_selection_preserves_declared_order_and_requires_exact_receipt_o
                 "app 'demo' generated file is not installed: first; run `shine install app/demo` to install it before refreshing"
             );
         }
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|operation| matches!(operation, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[since..]));
         assert_eq!(runtime.host().read(&receipt).await.unwrap(), before);
         for _ in 0..if foreign { 1 } else { 2 } {
             runtime.host().queue_successful_output(b"next");

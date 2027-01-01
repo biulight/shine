@@ -760,11 +760,6 @@ mod manifest_reader_tests {
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }
-            assert!(
-                host.operations()
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
             assert_eq!(
                 host.read(&path).await.ok().as_deref(),
                 input.map(str::as_bytes)

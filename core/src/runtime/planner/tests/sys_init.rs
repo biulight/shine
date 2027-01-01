@@ -62,13 +62,7 @@ async fn sys_init_no_items_preserves_code_and_is_idempotent_without_receipts_or_
     let plan = runtime.plan_sys_init(request()).await.unwrap();
     assert_eq!(plan.operation, PlanOperationV1::SysInit);
     assert!(plan.is_ready());
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
     assert_eq!(
         apply(&runtime).await.status,
         crate::runtime::SysItemStatus::Updated
@@ -730,13 +724,7 @@ async fn sys_init_rejects_invalid_manifests_and_post_fragment_before_publication
         }
         let runtime = runtime(builder.build());
         assert!(runtime.plan_sys_init(request()).await.is_err());
-        assert!(
-            runtime
-                .host()
-                .operations()
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()));
     }
     let preset = PresetSnapshot::builder(PresetSourceKind::Embedded)
         .file(

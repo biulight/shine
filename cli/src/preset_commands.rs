@@ -7,11 +7,20 @@ use crate::output::escape_controls;
 use crate::preset_report::count_phrase;
 use crate::{colors, presets};
 
-pub(crate) fn write_template(force: bool, template: &str) -> Result<(PathBuf, bool)> {
+pub(crate) fn write_template(kind: &str, force: bool, template: &str) -> Result<()> {
     let dir = std::env::current_dir()?;
     let output =
         crate::persist::external_output(&config::early_runtime_dir()?, &dir.join("shine.toml"))?;
-    shine_core::init_template::write_checked_template(&dir, force, template, || output.verify())
+    let (path, overwritten) =
+        shine_core::init_template::write_checked_template(&dir, force, template, || {
+            output.verify()
+        })?;
+    let action = if overwritten { "Updated" } else { "Created" };
+    println!(
+        "{action} {kind} preset template: {}",
+        escape_controls(&path.display().to_string())
+    );
+    Ok(())
 }
 
 pub async fn handle_preset_copy(target: &str, force: bool) -> Result<()> {

@@ -376,11 +376,7 @@ install = { kind = 'package', provider = 'homebrew', package = 'recorded' }
         rich.missing_app_sources().await.unwrap(),
         restricted.missing_app_sources().await.unwrap()
     );
-    assert!(
-        host.operations()[since..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[since..]));
     let safe = serde_json::to_string(&sys.report).unwrap();
     assert!(!safe.contains("sentinel-private-env"));
     assert!(!safe.contains(".config/managed.txt"));
@@ -450,9 +446,5 @@ async fn frontend_observation_only_inspection_retains_safe_manifest_errors() {
     ] {
         assert_manifest_error(domain, error.unwrap().into_source());
     }
-    assert!(
-        host.operations()[since..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[since..]));
 }

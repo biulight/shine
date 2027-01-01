@@ -1,7 +1,8 @@
 use super::*;
+use crate::runtime::tests::{assert_only_reads_and_locks, only_reads};
 use crate::runtime::{
-    HostOperation, InMemoryHost, NullObserver, PresetSnapshot, PresetSourceKind, RuntimeContext,
-    RuntimePlatform, ShellType, SysBootstrapPlanRequest,
+    InMemoryHost, NullObserver, PresetSnapshot, PresetSourceKind, RuntimeContext, RuntimePlatform,
+    ShellType, SysBootstrapPlanRequest,
 };
 
 #[derive(Default)]
@@ -291,13 +292,7 @@ async fn shell_filter_cannot_hide_invalid_manifest_items_or_profile_references()
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
-        assert!(
-            runtime
-                .host()
-                .operations()
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()));
     }
 }
 
@@ -440,13 +435,6 @@ async fn approved_empty_selection_never_expands_a_default_profile() {
         assert_eq!(report.selection.source, SelectionSource::Items);
         assert!(report.previews.is_empty());
         assert!(report.outcomes.is_empty());
-        assert!(
-            runtime.host().operations()[since..]
-                .iter()
-                .all(|op| matches!(
-                    op,
-                    HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-                ))
-        );
+        assert_only_reads_and_locks(&runtime.host().operations()[since..]);
     }
 }

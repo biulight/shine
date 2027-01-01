@@ -622,8 +622,7 @@ fn blocked_plan_error(
     plans: &[&PlanV1],
     diagnostics: &std::collections::BTreeSet<String>,
 ) -> String {
-    let message = blocked_plan_message(diagnostics);
-    if message != "security Plan is blocked; no changes were made" {
+    if let Some(message) = blocked_plan_message(diagnostics) {
         return message.to_string();
     }
 
@@ -662,34 +661,22 @@ fn blocked_plan_error(
     if diagnostics.contains("shell_foreign_launcher_conflict") {
         reasons.push("a Shell launcher has an ownership conflict; inspect the blocked target and resolve the conflict before retrying (existing files were preserved)".to_string());
     }
-    let legacy_overlay_metadata_targets = plans
-        .iter()
-        .flat_map(|plan| &plan.steps)
-        .filter(|step| {
-            step.diagnostic_codes
-                .iter()
-                .any(|code| code == "app_legacy_overlay_metadata")
-        })
-        .map(|step| step.target.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    for target in legacy_overlay_metadata_targets {
-        let target = crate::output::escape_controls(target);
+    let legacy_targets = |diagnostic: &str| {
+        plans
+            .iter()
+            .flat_map(|plan| &plan.steps)
+            .filter(|step| step.diagnostic_codes.iter().any(|code| code == diagnostic))
+            .map(|step| step.target.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(crate::output::escape_controls)
+    };
+    for target in legacy_targets("app_legacy_overlay_metadata") {
         reasons.push(format!(
             "{target}: legacy v1 overlay metadata contains a recursive artifact hook that is incompatible with Shine 2. Remove or migrate only `{target}/shine.toml`; retain overlay payload files such as `merge.yaml` and `rules/`. `shine state migrate` does not modify Preset overlays"
         ));
     }
-    let legacy_metadata_targets = plans
-        .iter()
-        .flat_map(|plan| &plan.steps)
-        .filter(|step| {
-            step.diagnostic_codes
-                .iter()
-                .any(|code| code == "app_legacy_metadata")
-        })
-        .map(|step| step.target.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    for target in legacy_metadata_targets {
-        let target = crate::output::escape_controls(target);
+    for target in legacy_targets("app_legacy_metadata") {
         reasons.push(format!(
             "{target}: legacy v1 App metadata contains a recursive artifact hook that is incompatible with Shine 2. Migrate `{target}/shine.toml` to metadata schema v2 and remove the recursive hook; `shine state migrate` does not modify Preset metadata"
         ));
@@ -771,20 +758,18 @@ fn blocked_plan_error(
         ));
     }
 
+    let message = "security Plan is blocked; no changes were made";
     if reasons.is_empty() {
         message.to_string()
     } else {
-        format!(
-            "security Plan is blocked; no changes were made:\n  - {}",
-            reasons.join("\n  - ")
-        )
+        format!("{message}:\n  - {}", reasons.join("\n  - "))
     }
 }
 
 pub(crate) const ADMIN_JSON_HANDOFF_NOTICE: &str = "An administrator-managed JSON file cannot take over a retiring path. Review the old installation separately before installing the replacement.";
 
-fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'static str {
-    if diagnostics.contains("app_recovery_required") {
+fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> Option<&'static str> {
+    let message = if diagnostics.contains("app_recovery_required") {
         "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
     } else if diagnostics.contains("shell_recovery_required")
         || diagnostics.contains("shell_profile_recovery_required")
@@ -885,8 +870,9 @@ fn blocked_plan_message(diagnostics: &std::collections::BTreeSet<String>) -> &'s
     } else if diagnostics.contains("app_update_rollback_occupied") {
         "security Plan is blocked because the App update rollback path already exists; the destination and existing rollback material were preserved"
     } else {
-        "security Plan is blocked; no changes were made"
-    }
+        return None;
+    };
+    Some(message)
 }
 
 pub(crate) async fn legacy_removal(
@@ -3151,6 +3137,59 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
     }
 
     #[test]
+    fn blocked_plan_falls_back_for_unknown_codes_and_prioritizes_recovery() {
+        let mut codes = std::collections::BTreeSet::from(["future_blocker".into()]);
+        assert_eq!(
+            blocked_plan_error(&[], &codes),
+            "security Plan is blocked; no changes were made"
+        );
+        codes.insert("app_relocation_requires_upgrade".into());
+        assert!(blocked_plan_error(&[], &codes).contains("review the relocation"));
+        codes.insert("shell_recovery_required".into());
+        codes.insert("app_recovery_required".into());
+        assert_eq!(
+            blocked_plan_error(&[], &codes),
+            "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
+        );
+    }
+
+    #[test]
+    fn blocked_plan_groups_legacy_targets_before_escaping_each_name() {
+        let overlay = "app_legacy_overlay_metadata";
+        let app = "app_legacy_metadata";
+        let step = |target: &str| PlanStepV1::new(target, Some("hook:0"), PlanActionV1::Blocked);
+        let plan = PlanV1::new(
+            LifecycleOperation::Upgrade,
+            plan_inputs("preset", "state"),
+            vec![
+                step("app/a").with_diagnostic_code(app),
+                step("app/b-").with_diagnostic_code(overlay),
+                step("app/b\n")
+                    .with_diagnostic_code(overlay)
+                    .with_diagnostic_code(app),
+            ],
+            PermissionSetV1::default(),
+            &PermissionSetV1::default(),
+            std::iter::empty::<String>(),
+        );
+        let codes = std::collections::BTreeSet::from([overlay.into(), app.into()]);
+        let error = blocked_plan_error(&[&plan, &plan], &codes);
+        let mut lines = error.lines().skip(1);
+        for prefix in [
+            "  - app/b\\n: legacy v1 overlay metadata",
+            "  - app/b-: legacy v1 overlay metadata",
+            "  - app/a: legacy v1 App metadata",
+            "  - app/b\\n: legacy v1 App metadata",
+        ] {
+            assert!(
+                lines.next().is_some_and(|line| line.starts_with(prefix)),
+                "{error}"
+            );
+        }
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
     fn blocked_upgrade_error_explains_legacy_overlay_metadata_migration() {
         let plan = PlanV1::new(
             LifecycleOperation::Upgrade,
@@ -3227,58 +3266,46 @@ generator = { script = 'gen.ts', runtime = 'bun', env = [{ source = 'SUBSCRIPTIO
         assert!(!error.contains("shine trust inspect shell/proxy`"));
     }
 
+    fn blocked_message_for(code: &str) -> &'static str {
+        let codes = std::collections::BTreeSet::from([code.to_owned()]);
+        blocked_plan_message(&codes).unwrap_or_else(|| panic!("no message for {code}"))
+    }
+
     #[test]
     fn blocked_plan_messages_point_to_explicit_app_recovery() {
-        let recovery_required =
-            std::collections::BTreeSet::from(["app_recovery_required".to_string()]);
         assert_eq!(
-            blocked_plan_message(&recovery_required),
+            blocked_message_for("app_recovery_required"),
             "security Plan is blocked by an interrupted App operation; run `shine app recover` to review and resolve it"
         );
-
-        let user_modified =
-            std::collections::BTreeSet::from(["app_recovery_user_modified".to_string()]);
-        assert!(blocked_plan_message(&user_modified).contains("operation journal were preserved"));
-
-        let backup_changed =
-            std::collections::BTreeSet::from(["app_recovery_backup_state_changed".to_string()]);
-        assert!(blocked_plan_message(&backup_changed).contains("both paths"));
-
-        let rollback_changed =
-            std::collections::BTreeSet::from(["app_recovery_rollback_state_changed".to_string()]);
-        assert!(blocked_plan_message(&rollback_changed).contains("rollback material"));
-
-        let backup_occupied = std::collections::BTreeSet::from(["app_backup_occupied".to_string()]);
-        assert!(blocked_plan_message(&backup_occupied).contains("already exists"));
-
-        let receipt_conflict =
-            std::collections::BTreeSet::from(["app_recovery_receipt_conflict".to_string()]);
-        assert!(blocked_plan_message(&receipt_conflict).contains("ownership receipts"));
-
-        let backup_source =
-            std::collections::BTreeSet::from(["app_backup_source_not_regular".to_string()]);
-        assert!(blocked_plan_message(&backup_source).contains("regular file"));
-
-        let rollback_occupied =
-            std::collections::BTreeSet::from(["app_update_rollback_occupied".to_string()]);
-        assert!(blocked_plan_message(&rollback_occupied).contains("already exists"));
+        assert!(
+            blocked_message_for("app_recovery_user_modified")
+                .contains("operation journal were preserved")
+        );
+        assert!(blocked_message_for("app_recovery_backup_state_changed").contains("both paths"));
+        assert!(
+            blocked_message_for("app_recovery_rollback_state_changed")
+                .contains("rollback material")
+        );
+        assert!(blocked_message_for("app_backup_occupied").contains("already exists"));
+        assert!(
+            blocked_message_for("app_recovery_receipt_conflict").contains("ownership receipts")
+        );
+        assert!(blocked_message_for("app_backup_source_not_regular").contains("regular file"));
+        assert!(blocked_message_for("app_update_rollback_occupied").contains("already exists"));
     }
 
     #[test]
     fn blocked_plan_messages_point_to_explicit_shell_recovery() {
-        let required = std::collections::BTreeSet::from(["shell_recovery_required".to_string()]);
         assert_eq!(
-            blocked_plan_message(&required),
+            blocked_message_for("shell_recovery_required"),
             "security Plan is blocked by an interrupted Shell operation; run `shine shell recover` to review and resolve it"
         );
-
-        let changed =
-            std::collections::BTreeSet::from(["shell_recovery_launcher_changed".to_string()]);
-        assert!(blocked_plan_message(&changed).contains("launcher changed"));
-
-        let receipt =
-            std::collections::BTreeSet::from(["shell_recovery_receipt_conflict".to_string()]);
-        assert!(blocked_plan_message(&receipt).contains("ownership receipts"));
+        assert!(
+            blocked_message_for("shell_recovery_launcher_changed").contains("launcher changed")
+        );
+        assert!(
+            blocked_message_for("shell_recovery_receipt_conflict").contains("ownership receipts")
+        );
     }
 
     #[test]

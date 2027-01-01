@@ -367,43 +367,7 @@ impl PullSummary {
 async fn pull_ff_only(config: &Config, root: &Path, verbose: bool) -> Result<PullSummary> {
     let before = head_short(root).await?;
     check_pull_outputs(config, root).await?;
-    let mut command = git_command();
-    command
-        .args(["pull", "--ff-only"])
-        .current_dir(root)
-        .stdin(Stdio::inherit());
-    let failure_detail = if verbose {
-        let status = command
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .await
-            .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
-        if status.success() {
-            None
-        } else {
-            Some(format!("status {status}"))
-        }
-    } else {
-        let output = command
-            .output()
-            .await
-            .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
-        if output.status.success() {
-            None
-        } else {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Some(
-                [stdout.trim(), stderr.trim()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        }
-    };
-    if let Some(detail) = failure_detail {
+    if let Some(detail) = git_failure_detail(root, &["pull", "--ff-only"], verbose).await? {
         bail!(
             "Git pull failed in {}: {}\nResolve the Git error, then run 'shine preset pull' again.",
             root.display(),
@@ -411,6 +375,10 @@ async fn pull_ff_only(config: &Config, root: &Path, verbose: bool) -> Result<Pul
         );
     }
 
+    pull_summary(root, before).await
+}
+
+async fn pull_summary(root: &Path, before: String) -> Result<PullSummary> {
     let after = head_short(root).await?;
     let shortstat = if before == after {
         None
@@ -856,25 +824,7 @@ async fn mirror_managed_overlay(
     verify()?;
     binding::record(dir, url, branch, verify).await?;
 
-    let after = head_short(dir).await?;
-    let shortstat = if before == after {
-        None
-    } else {
-        let output = git_output(dir, &["diff", "--shortstat", &before, &after]).await?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-    .filter(|stat| !stat.is_empty());
-    print_pull_summary(
-        "overlay source",
-        &PullSummary {
-            before,
-            after,
-            shortstat,
-        },
-    );
+    print_pull_summary("overlay source", &pull_summary(dir, before).await?);
     Ok(())
 }
 
@@ -907,46 +857,43 @@ fn publish_clone(root: &Dir, source: &str, dest: &std::ffi::OsStr) -> std::io::R
     }
 }
 
-/// Run a git command, inheriting stdin and (when verbose) stdout/stderr, and
-/// bail with captured output on a non-zero exit.
 async fn run_git(cwd: &Path, args: &[&str], verbose: bool, action: &str) -> Result<()> {
+    if let Some(detail) = git_failure_detail(cwd, args, verbose).await? {
+        bail!("git {action} failed: {detail}");
+    }
+    Ok(())
+}
+
+/// Verbose Git already printed its diagnostics. Otherwise keep both captured streams.
+async fn git_failure_detail(cwd: &Path, args: &[&str], verbose: bool) -> Result<Option<String>> {
     let mut command = git_command();
     command.args(args).current_dir(cwd).stdin(Stdio::inherit());
-    let failure_detail = if verbose {
+    if verbose {
         let status = command
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
             .await
             .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
-        if status.success() {
-            None
-        } else {
-            Some(format!("status {status}"))
-        }
-    } else {
-        let output = command
-            .output()
-            .await
-            .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
-        if output.status.success() {
-            None
-        } else {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Some(
-                [stdout.trim(), stderr.trim()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        }
-    };
-    if let Some(detail) = failure_detail {
-        bail!("git {action} failed: {detail}");
+        return Ok((!status.success()).then(|| format!("status {status}")));
     }
-    Ok(())
+
+    let output = command
+        .output()
+        .await
+        .with_context(|| "failed to run git; install Git and ensure it is available in PATH")?;
+    if output.status.success() {
+        return Ok(None);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(Some(
+        [stdout.trim(), stderr.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
 }
 
 #[cfg(test)]

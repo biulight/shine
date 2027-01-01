@@ -14,7 +14,7 @@ fn snapshot() -> PresetSnapshot {
         .file("shell/tools/shine.toml", b"[[files]]\nsource = 'tool.sh'\ntarget = 'tool'\npermissions = { schema_version = 1 }\n".to_vec())
         .file("shell/tools/tool.sh", b"echo tool\n".to_vec())
         .file("sys/ubuntu/shine.toml", b"version = 2\n[[items]]\nid = 'managed'\nlabel = 'Managed'\nmode = 'managed'\ndriver = 'split-dns'\nrequires_admin = true\nrequired_env = ['DOMAIN', 'SERVERS']\npermissions = {schema_version=1, administrator=true, environment=[{name='DOMAIN',sensitivity='plain'},{name='SERVERS',sensitivity='plain'}],system=[{capability='split-dns',resource='private-domain'}]}\n[items.config]\ndomain_env = 'DOMAIN'\nservers_env = 'SERVERS'\n".to_vec())
-        .file("sys/ubuntu/managed.txt", b"managed\n".to_vec()).build()
+        .build()
 }
 impl RuntimeInteraction for Human {
     fn confirm(&mut self, _: &'static str, default: bool) -> anyhow::Result<bool> {

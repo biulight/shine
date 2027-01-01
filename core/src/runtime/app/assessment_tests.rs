@@ -1,7 +1,6 @@
 //! Consumer regressions for content assessment, inspection and lifecycle reports.
-use super::lifecycle_tests::Interaction;
 use super::*;
-use crate::runtime::tests::ObservationOnlyHost;
+use crate::runtime::tests::{AllowAdminInteraction, ObservationOnlyHost, only_reads};
 use crate::runtime::{
     AppApprovedUpgradeOptions, AppPlanRequest, FileSystemObservationHost, HostOperation,
     InMemoryHost, NullObserver, PlanningInputVersions, PresetSnapshot, PresetSourceKind,
@@ -193,11 +192,7 @@ async fn inspection_preserves_generator_states_content_and_execution_boundaries(
             (installed == "config").then_some(b"last-good".as_slice())
         );
         if !enabled {
-            assert!(
-                runtime.host().operations()[since..]
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
+            assert!(only_reads(&runtime.host().operations()[since..]));
             assert_eq!(inspection.changes.is_empty(), installed == "config");
         }
         assert_eq!(
@@ -299,7 +294,7 @@ async fn approved_upgrade_preserves_modified_generator_output_before_assessment(
             &approval,
             AppApprovedUpgradeOptions::default(),
             &mut NullObserver,
-            &mut Interaction,
+            &mut AllowAdminInteraction,
         )
         .await
         .unwrap();
@@ -363,7 +358,7 @@ async fn generator_failure_preserves_install_and_upgrade_report_semantics_and_re
             request.clone(),
             &approval,
             &mut NullObserver,
-            &mut Interaction,
+            &mut AllowAdminInteraction,
         )
         .await
         .unwrap();
@@ -380,7 +375,7 @@ async fn generator_failure_preserves_install_and_upgrade_report_semantics_and_re
             &approval,
             AppApprovedUpgradeOptions::default(),
             &mut NullObserver,
-            &mut Interaction,
+            &mut AllowAdminInteraction,
         )
         .await
         .unwrap();
@@ -413,11 +408,7 @@ async fn ordinary_app_inspection_needs_only_observation_and_defers_generators() 
     assert!(rows[0].desired_content.is_none());
     assert!(rows[0].assessment_error.is_none());
     assert_eq!(rows[0].destination.as_ref(), Some(&destination));
-    assert!(
-        runtime.host().operations()[before..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[before..]));
 }
 
 #[tokio::test]

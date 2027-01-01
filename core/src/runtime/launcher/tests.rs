@@ -1,10 +1,11 @@
 use super::*;
 use crate::runtime::RealHost;
+use crate::runtime::tests::only_reads;
 
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_protection() {
-    use crate::runtime::{HostOperation, InMemoryHost};
+    use crate::runtime::InMemoryHost;
     use std::os::windows::ffi::OsStringExt;
 
     for root in [
@@ -37,11 +38,7 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
                 .map(|r| r.destination())
                 .eq(resources.iter().map(|r| r.destination()))
         );
-        assert!(
-            host.operations()[before..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&host.operations()[before..]));
 
         assert!(matches!(
             snapshot_dependency(&host, &bin, &spec.link_name, root)
@@ -70,11 +67,7 @@ async fn windows_verbatim_roots_retain_launcher_ownership_and_foreign_pair_prote
                     .unwrap(),
                 Some(SnapshotDependency::Ambiguous)
             ));
-            assert!(
-                host.operations()[before..]
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
+            assert!(only_reads(&host.operations()[before..]));
             apply_prepared_launcher_resource(&host, resource)
                 .await
                 .unwrap();
@@ -872,7 +865,7 @@ async fn host_launchers_match_transaction_resources_and_capture_live_config() {
 
 #[tokio::test]
 async fn host_unlink_preserves_all_resources_when_any_launcher_is_foreign() {
-    use crate::runtime::{HostOperation, InMemoryHost};
+    use crate::runtime::InMemoryHost;
     let root = std::env::temp_dir().join("shine-launcher-pair-memory");
     let bin = root.join("bin");
     let managed = root.join("presets");
@@ -898,11 +891,7 @@ async fn host_unlink_preserves_all_resources_when_any_launcher_is_foreign() {
         .unwrap();
         assert!(report.removed.is_empty());
         assert_eq!(report.skipped, [foreign.destination()]);
-        assert!(
-            host.operations()[before..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&host.operations()[before..]));
         assert_eq!(
             host.read(foreign.destination()).await.unwrap(),
             b"user replacement"

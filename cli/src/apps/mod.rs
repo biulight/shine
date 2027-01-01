@@ -60,20 +60,7 @@ transforms = []
 "#;
 
 pub async fn handle_init_template(force: bool, unrestricted: bool) -> Result<()> {
-    let template = init_template(unrestricted);
-    let (path, overwritten) = crate::preset_commands::write_template(force, &template)?;
-    if overwritten {
-        println!(
-            "Updated app preset template: {}",
-            crate::output::escape_controls(&path.display().to_string())
-        );
-    } else {
-        println!(
-            "Created app preset template: {}",
-            crate::output::escape_controls(&path.display().to_string())
-        );
-    }
-    Ok(())
+    crate::preset_commands::write_template("app", force, &init_template(unrestricted))
 }
 
 fn init_template(unrestricted: bool) -> String {

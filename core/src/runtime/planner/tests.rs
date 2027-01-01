@@ -1,6 +1,8 @@
 use super::*;
 use crate::plan::OpaqueCodeScopeV1;
-use crate::runtime::tests::assert_only_reads_and_locks;
+use crate::runtime::tests::{
+    AllowAdminInteraction as Interaction, assert_only_reads_and_locks, only_reads,
+};
 use crate::runtime::{
     FileMetadata, HostError, HostOperation, InMemoryHost, PresetSnapshot, PresetSourceKind,
     RuntimeContext, RuntimePlatform, SplitDnsRequest, SplitDnsState, SysRunEntry,
@@ -19,11 +21,7 @@ async fn recovery_checks(runtime: &CoreRuntime<InMemoryHost>) -> RecoveryChecks 
         None,
     )
     .await;
-    assert!(
-        host.operations()[since..]
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()[since..]));
     checks
 }
 
@@ -151,30 +149,6 @@ async fn frontend_recover(
     assert!(!encoded.contains("approved_permissions"));
     assert!(!encoded.contains(runtime.context().home_dir.to_string_lossy().as_ref()));
     assert_eq!(events.len(), 2);
-}
-
-struct Interaction;
-
-impl RuntimeInteraction for Interaction {
-    fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
-        Ok(default)
-    }
-
-    fn authorize_admin<'a>(
-        &'a mut self,
-        _item_count: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-        Box::pin(async { Ok(true) })
-    }
-
-    fn select_many(
-        &mut self,
-        _code: &'static str,
-        _choices: &[String],
-        defaults: &[String],
-    ) -> Result<Vec<String>> {
-        Ok(defaults.to_vec())
-    }
 }
 
 struct NoAdminInteraction;

@@ -1,7 +1,7 @@
 use super::*;
+use crate::runtime::tests::only_reads;
 use crate::runtime::{
-    HostOperation, InMemoryHost, NullObserver, PresetSnapshot, PresetSourceKind, RuntimeContext,
-    RuntimePlatform,
+    InMemoryHost, NullObserver, PresetSnapshot, PresetSourceKind, RuntimeContext, RuntimePlatform,
 };
 use std::{future::Future, pin::Pin};
 
@@ -82,13 +82,7 @@ async fn batch_preflights_later_items_before_any_probe_install_or_admin_prompt()
         "{error:#}"
     );
     assert_eq!(interaction.admin_calls, 0);
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
 }
 #[tokio::test]
 async fn batch_stops_after_first_timeout_and_denied_authorization_never_runs_installer() {

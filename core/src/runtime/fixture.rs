@@ -773,6 +773,7 @@ fn invalid(code: &str) -> PresetTestReportV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::tests::only_reads;
 
     fn app_fixture(document: &str) -> InMemoryHost {
         let host = InMemoryHost::new();
@@ -819,11 +820,7 @@ mod tests {
                 let encoded = serde_json::to_string(&report).unwrap();
                 assert!(!encoded.contains("shine-author"));
                 assert!(!encoded.contains("value = true"));
-                assert!(
-                    host.operations()
-                        .iter()
-                        .all(|operation| matches!(operation, super::super::HostOperation::Read(_)))
-                );
+                assert!(only_reads(&host.operations()));
             }
         }
     }

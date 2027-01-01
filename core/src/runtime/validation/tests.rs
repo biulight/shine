@@ -2,6 +2,7 @@ use super::destinations::{is_portable_relative_path, validate_destination_path};
 use super::*;
 use crate::runtime::PresetSourceKind;
 use crate::runtime::tests::ObservationOnlyHost;
+use crate::runtime::tests::only_reads;
 
 fn demo_category(kind: &'static str) -> CategoryPath {
     CategoryPath {
@@ -214,11 +215,7 @@ async fn repository_category_and_manifest_inputs_share_read_only_snapshot_valida
         assert!(scope.snapshot.file("shell/tools/tool.sh").is_none());
     }
     assert!(!host.operations()[reads_before..].iter().any(|op| matches!(op, crate::runtime::HostOperation::Read(path) if path.starts_with(root.join("shell")))));
-    assert!(
-        host.operations()
-            .iter()
-            .all(|op| matches!(op, crate::runtime::HostOperation::Read(_)))
-    );
+    assert!(only_reads(&host.operations()));
 }
 
 #[tokio::test]

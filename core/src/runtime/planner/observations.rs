@@ -394,26 +394,31 @@ pub(super) fn operation_name(operation: PlanOperationV1) -> &'static str {
 #[cfg(test)]
 mod manifest_reader_tests {
     use super::*;
+    use crate::runtime::tests::only_reads;
     use crate::runtime::{HostOperation, InMemoryHost};
 
     #[tokio::test]
     async fn planned_manifest_reader_compatibility() {
-        for domain in ["app", "sys"] {
-            let legacy = if domain == "app" {
-                "[[entries]]\nsource = 'app/demo/config'\ndestination = '/old/config'\ncontent_hash = 7\n[[entries]]\nsource = 'app/demo/config'\ndestination = '/new/config'\ncontent_hash = 8\n"
-            } else {
-                "[[entries]]\nos_id = 'test'\nitem_id = 'demo'\nlabel = 'Demo'\nstatus = 'completed'\nupdated_at = 'old'\n[entries.receipt]\ndriver = 'script'\nversion = 99\n"
-            };
-            for input in [
-                None,
-                Some("# legacy\nentries = []\n"),
-                Some(legacy),
-                Some("schema_version = 0\n"),
-                Some("schema_version = 1\n"),
-                Some("schema_version = 2\n"),
-                Some("schema_version = -1\n"),
-                Some("["),
-            ] {
+        let sys_cases = [
+            None,
+            Some("# legacy\nentries = []\n"),
+            Some(
+                "[[entries]]\nos_id = 'test'\nitem_id = 'demo'\nlabel = 'Demo'\nstatus = 'completed'\nupdated_at = 'old'\n[entries.receipt]\ndriver = 'script'\nversion = 99\n",
+            ),
+            Some("schema_version = 0\n"),
+            Some("schema_version = 1\n"),
+            Some("schema_version = 2\n"),
+            Some("schema_version = -1\n"),
+            Some("["),
+        ];
+        for (domain, cases) in [
+            (
+                "app",
+                crate::install::manifest::APP_MANIFEST_COMPATIBILITY_CASES,
+            ),
+            ("sys", &sys_cases),
+        ] {
+            for &input in cases {
                 let host = InMemoryHost::new();
                 let root = Path::new("/state");
                 let path = root.join(format!("{domain}-manifest.toml"));
@@ -426,18 +431,22 @@ mod manifest_reader_tests {
                 if domain == "app" {
                     let planned = load_app_manifest(&host, root).await;
                     assert_eq!(host.operations(), expected_read);
-                    let parsed = toml::from_str::<AppManifest>(text);
                     match input {
+                        Some("schema_version = 4\n") => assert_eq!(
+                            planned.unwrap_err().to_string(),
+                            "app manifest schema version 4 is newer than this Shine supports (3)"
+                        ),
                         Some("schema_version = -1\n" | "[") => {
                             assert_eq!(
                                 planned.unwrap_err().to_string(),
-                                parsed.unwrap_err().to_string()
+                                toml::from_str::<AppManifest>(text).unwrap_err().to_string()
                             );
                         }
                         _ => {
-                            let expected = AppManifest {
-                                schema_version: 2,
-                                ..parsed.unwrap()
+                            let mut expected = toml::from_str::<AppManifest>(text).unwrap();
+                            expected.schema_version = match input {
+                                Some("schema_version = 3\n") => 3,
+                                _ => 2,
                             };
                             assert_eq!(planned.unwrap(), (expected, bytes));
                         }
@@ -473,11 +482,7 @@ mod manifest_reader_tests {
                         }
                     }
                 }
-                assert!(
-                    host.operations()
-                        .iter()
-                        .all(|op| matches!(op, HostOperation::Read(_)))
-                );
+                assert!(only_reads(&host.operations()));
                 assert_eq!(
                     host.read(&path).await.ok().as_deref(),
                     input.map(str::as_bytes)

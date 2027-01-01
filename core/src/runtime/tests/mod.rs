@@ -13,6 +13,36 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
+pub(super) struct AllowAdminInteraction;
+
+impl super::RuntimeInteraction for AllowAdminInteraction {
+    fn confirm(&mut self, _code: &'static str, default: bool) -> anyhow::Result<bool> {
+        Ok(default)
+    }
+
+    fn authorize_admin<'a>(
+        &'a mut self,
+        _item_count: usize,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn select_many(
+        &mut self,
+        _code: &'static str,
+        _choices: &[String],
+        defaults: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(defaults.to_vec())
+    }
+}
+
+pub(super) fn only_reads(operations: &[HostOperation]) -> bool {
+    operations
+        .iter()
+        .all(|op| matches!(op, HostOperation::Read(_)))
+}
+
 #[track_caller]
 pub(super) fn assert_only_reads_and_locks(operations: &[HostOperation]) {
     for operation in operations {

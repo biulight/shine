@@ -1,7 +1,7 @@
 use super::*;
 use crate::lifecycle::LifecycleOperation;
 use crate::plan::PlanApprovalV1;
-use crate::runtime::tests::poll_once;
+use crate::runtime::tests::{only_reads, poll_once};
 use crate::runtime::*;
 
 fn runtime(code: &str, permissions: &str, enabled: bool) -> CoreRuntime<InMemoryHost> {
@@ -78,12 +78,6 @@ fn generator_inspection_options() -> AppInspectionOptions {
 
 fn parsed_files(runtime: &CoreRuntime<InMemoryHost>) -> usize {
     runtime.analysis.0.lock().unwrap().sources.parsed_files()
-}
-
-fn only_reads(operations: &[HostOperation]) -> bool {
-    operations
-        .iter()
-        .all(|op| matches!(op, HostOperation::Read(_)))
 }
 
 #[tokio::test]
@@ -1269,6 +1263,7 @@ async fn lint_budget_failure_retains_completed_entry_differences() {
     )
     .await;
     assert!(!report.complete);
+    assert!(report.diagnostics.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(
         report
             .diagnostics

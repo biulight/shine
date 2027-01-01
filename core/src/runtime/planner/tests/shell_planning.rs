@@ -102,13 +102,7 @@ async fn missing_shell_template_inputs_block_approval_without_mutation() {
     let json = serde_json::to_string(&plan).unwrap();
     assert!(!json.contains("PRIVATE_INPUT"));
     assert!(!json.contains("undefined template"));
-    assert!(
-        missing
-            .host()
-            .operations()
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&missing.host().operations()));
 
     // Other rendering errors must not be mistaken for absent input.
     let mut invalid = runtime(transformed_shell_snapshot(&[0xff]));
@@ -988,11 +982,7 @@ mod self_uninstall {
             preview.profile.unwrap().managed_profiles,
             script_paths(&runtime)
         );
-        assert!(
-            runtime.host().operations()[start..]
-                .iter()
-                .all(|op| matches!(op, HostOperation::Read(_)))
-        );
+        assert!(only_reads(&runtime.host().operations()[start..]));
         assert!(
             runtime
                 .uninstall_shells_approved(remove, &approval)

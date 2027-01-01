@@ -1618,13 +1618,12 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> CoreRuntime<H> {
 mod lifecycle_tests {
     use super::generator::{generator_failure_detail, generator_failure_message};
     use super::*;
+    use crate::runtime::tests::AllowAdminInteraction;
     use crate::runtime::{
         FileSystemObservationHost, HostOperation, InMemoryHost, NullObserver, PresetSnapshot,
         PresetSourceKind, RuntimeContext, RuntimePlatform,
     };
-    use std::future::Future;
     use std::path::Path;
-    use std::pin::Pin;
 
     #[test]
     fn generator_failure_diagnostics_allow_only_safe_fixed_details() {
@@ -1696,27 +1695,6 @@ mod lifecycle_tests {
         );
         context.is_external_presets = true;
         CoreRuntime::new(InMemoryHost::new(), context, presets)
-    }
-
-    pub(super) struct Interaction;
-    impl RuntimeInteraction for Interaction {
-        fn confirm(&mut self, _code: &'static str, default: bool) -> Result<bool> {
-            Ok(default)
-        }
-        fn authorize_admin<'a>(
-            &'a mut self,
-            _count: usize,
-        ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
-            Box::pin(async { Ok(true) })
-        }
-        fn select_many(
-            &mut self,
-            _code: &'static str,
-            _choices: &[String],
-            defaults: &[String],
-        ) -> Result<Vec<String>> {
-            Ok(defaults.to_vec())
-        }
     }
 
     #[tokio::test]
@@ -1808,7 +1786,7 @@ mod lifecycle_tests {
         let runtime = runtime();
         let home_dir = runtime.context().home_dir.clone();
         let mut observer = NullObserver;
-        let mut interaction = Interaction;
+        let mut interaction = AllowAdminInteraction;
         let request = AppLifecycleRequest {
             target: Some("demo".into()),
             dry_run: false,
@@ -1903,11 +1881,6 @@ mod manifest_reader_tests {
                     assert_eq!(manifest.entries, parsed.entries);
                 }
             }
-            assert!(
-                host.operations()
-                    .iter()
-                    .all(|op| matches!(op, HostOperation::Read(_)))
-            );
             assert_eq!(
                 host.read(&path).await.ok().as_deref(),
                 input.map(str::as_bytes)

@@ -1,4 +1,5 @@
 //! Consumer regressions for read-only Shell inspection and its status precedence.
+use super::{assert_only_reads_and_locks, only_reads};
 use crate::runtime::*;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -159,22 +160,13 @@ async fn shell_install_rejects_conflicting_members_before_staging() {
             .to_string()
             .contains("also a directory")
     );
-    assert!(
-        runtime
-            .host()
-            .operations()
-            .iter()
-            .all(|op| matches!(op, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()));
     assert!(
         super::install_reviewed_shell(&runtime, "demo")
             .await
             .is_err()
     );
-    assert!(runtime.host().operations().iter().all(|op| matches!(
-        op,
-        HostOperation::Read(_) | HostOperation::AcquireOperationLock(_)
-    )));
+    assert_only_reads_and_locks(&runtime.host().operations());
 }
 
 async fn installed_runtime(transformed: bool) -> CoreRuntime<InMemoryHost> {
@@ -206,11 +198,7 @@ async fn inspect_read_only(runtime: &CoreRuntime<InMemoryHost>) -> Vec<ShellFile
         runtime.presets().clone(),
     );
     let rows = reader.inspect_shells().await.unwrap();
-    assert!(
-        runtime.host().operations()[before..]
-            .iter()
-            .all(|operation| matches!(operation, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&runtime.host().operations()[before..]));
     rows
 }
 
@@ -556,11 +544,7 @@ async fn shell_snapshot_diff_is_observation_only_and_rejects_links_and_read_fail
             .unwrap()
             .contains(&root.join("link"))
     );
-    assert!(
-        original.host().operations()[before..]
-            .iter()
-            .all(|operation| matches!(operation, HostOperation::Read(_)))
-    );
+    assert!(only_reads(&original.host().operations()[before..]));
 }
 
 #[tokio::test]
