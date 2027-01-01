@@ -438,8 +438,12 @@ observations still run at their respective query and display phases. Mutation pr
 a fresh snapshot after review. Simple Shell inventory projects only available/installed targets;
 a receipt can establish installation even when its launcher is missing.
 Managed Sys inventory uses the frontend's OS/managed receipt filter; its former test-only runtime
-query has been removed (ADR 0134). Update derives Shell display rows and lifecycle outcomes from one inspection, then queries
-App, Sys and missing sources before output; status prints its initial note and Shell
+query has been removed (ADR 0134). Update derives Shell display rows and lifecycle outcomes from one inspection.
+Pending rows retain deployment changes even when Live trust review takes precedence in the status.
+For a Live destination, show the recorded changes and direct the user to inspect the affected command.
+Withhold category and batch upgrade hints while keeping sibling updates visible. Switching to Snapshot
+keeps the category snapshot diff and normal upgrade guidance.
+Update queries App, Sys and missing sources before output. Status prints its initial note and Shell
 attention before loading App/Sys, then queries missing App sources through the existing read-only
 frontend. Installed App inventory reads receipts independently and checks source metadata only for
 receipt-owned categories, using the same logical source key as installation. Receipt-only App resources prevent an empty-status result and reuse the retained-content
@@ -1641,8 +1645,8 @@ otherwise any integration's `shells` may match. Explicit items bypass this proje
 profiles preserve order and source, including a valid empty result; filtering cannot hide missing
 default profiles or invalid names. The CLI retains the initial selection source for display while
 approved execution still receives only exact reviewed IDs (ADR 0173).
-Every nonempty bootstrap selection prepares a base profile, including software-only items.
-Planning checks the target after selection and recovery checks. Static authoring can still
+Bootstrap preview lists startup files from reviewed user-target writes, including retained loaders.
+Installer execution permissions appear separately in the command review. Static authoring can still
 describe a custom Sys category in memory without choosing a native startup file.
 
 `sys_bootstrap.rs` retains the batch/item coordinator. Private `selection.rs`, `provider.rs`,

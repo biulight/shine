@@ -137,7 +137,7 @@ impl UpdateDiffs {
         state: &mut ShellDiffState<'a>,
     ) -> Result<()> {
         for file in self.shell_files.iter().filter(|file| {
-            file.status == "update available"
+            file.row_status.pending()
                 && format!("{}/{}", file.category.name, file.file.command_name) == label
         }) {
             self.print_shell_update(config, file, state).await?;
@@ -151,6 +151,14 @@ impl UpdateDiffs {
         file: &'a collect::ShellInfoFile,
         state: &mut ShellDiffState<'a>,
     ) -> Result<()> {
+        if file
+            .row_status
+            .needs_development_trust(config.external_shell_mode)
+        {
+            // Show the inspected deployment changes without reading additional script bytes.
+            render::print_shell_trust_review(config, file);
+            return Ok(());
+        }
         let category = &file.category.name;
         if !state.snapshots.contains_key(category) {
             let files = self
@@ -390,7 +398,7 @@ pub(crate) async fn render_update_target(
                     .iter()
                     .filter(|file| {
                         &file.category.name == category
-                            && (file.status == "update available" || file.attention_required)
+                            && (file.row_status.pending() || file.attention_required)
                     })
                     .collect::<Vec<_>>();
                 files.sort_by_key(|file| file.file.command_name.clone());
@@ -410,7 +418,7 @@ pub(crate) async fn render_update_target(
                 if let Some(file) = diffs.shell_files.iter().find(|file| {
                     &file.category.name == category
                         && &file.file.command_name == command
-                        && (file.status == "update available" || file.attention_required)
+                        && (file.row_status.pending() || file.attention_required)
                 }) {
                     print_shell_update_row(file);
                     if !file.attention_required {

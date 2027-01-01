@@ -369,6 +369,7 @@ mod tests {
             desired_content: None,
             current_content: None,
             status: "up-to-date",
+            row_status: crate::status::ShellRowStatus::UpToDate,
             attention_required: false,
             changes: Vec::new(),
         }

@@ -2,6 +2,7 @@ use crate::colors;
 use crate::output::escape_controls;
 use crate::sys::{LoadedSysPreset, ResolvedSelection, SysDriverKind, SysItem, SysItemMode};
 use anyhow::Result;
+use shine_core::plan::{FilesystemAccessV1, FilesystemPurposeV1, PermissionV1};
 
 pub(crate) const PACMAN_PREPARATION: [&str; 3] = [
     "Arch package installation uses the existing pacman database.",
@@ -172,10 +173,21 @@ pub(in crate::sys) async fn print_dry_run(
             );
         }
     }
-    // Include loaders for integrations retained from earlier selections.
+    // Bootstrap writes startup files, including loaders retained from earlier
+    // selections. Installer scripts are also UserTarget entries, but execute only.
     if let Some(plan) = plan {
         for group in &plan.filesystem_review {
-            if group.purpose == shine_core::plan::FilesystemPurposeV1::UserTarget {
+            if group.purpose == FilesystemPurposeV1::UserTarget
+                && group.permissions.iter().any(|permission| {
+                    matches!(
+                        permission,
+                        PermissionV1::Filesystem {
+                            access: FilesystemAccessV1::Write,
+                            ..
+                        }
+                    )
+                })
+            {
                 println!(
                     "  Startup file: {}",
                     escape_controls(&crate::path_display::permission_path(&group.target))

@@ -480,6 +480,207 @@ fn shell_snapshot_diffs_follow_all_selected_commands_in_each_category() {
     );
 }
 
+fn revoked_live_shell() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    let state = f.0.join("state");
+    fs::write(
+        state.join("config.toml"),
+        "schema_version=3\nexternal_shell_mode='live'\n[env]\nTOKEN='private-test-value'\n",
+    )
+    .unwrap();
+    let preset = state.join("presets/shell/demo");
+    fs::create_dir_all(&preset).unwrap();
+    let metadata = preset.join("shine.toml");
+    fs::write(
+        &metadata,
+        r#"[permission_defaults]
+schema_version=2
+opaque_code='unrestricted'
+environment=[{name='TOKEN',sensitivity='plain'}]
+[[files]]
+source='tool.ts'
+target='tool'
+runtime='bun'
+env=[{source='TOKEN',target='ALIAS',sensitivity='plain'}]
+"#,
+    )
+    .unwrap();
+    fs::write(preset.join("tool.ts"), "// Never executed\n").unwrap();
+    let target = "shell/demo/tool";
+    success(&f.run(&["trust", "grant", target, "--development", "--yes"]));
+    success(&f.run(&["install", target, "--yes"]));
+    success(&f.run(&["trust", "revoke", target]));
+    (f, metadata)
+}
+
+#[test]
+fn live_shell_trust_review_does_not_suggest_an_empty_upgrade() {
+    let (f, _) = revoked_live_shell();
+    for args in [
+        &["shell", "info", "demo"][..],
+        &["shell", "info", "demo/tool"],
+        &["update"],
+        &["update", "--diff"],
+        &["update", "--verbose"],
+        &["update", "--verbose", "--diff"],
+        &["update", "shell/demo"],
+    ] {
+        let text = f.run_stdout(args);
+        assert!(
+            text.contains("development trust required"),
+            "{args:?}: {text}"
+        );
+        assert!(!text.contains("shine upgrade"), "{args:?}: {text}");
+        assert!(!text.contains("trust grant"), "{args:?}: {text}");
+    }
+    let info = f.run_stdout(&["shell", "info", "demo"]);
+    assert!(
+        info.contains("shine trust inspect shell/demo/tool"),
+        "{info}"
+    );
+    let result = f.run_stdout(&["upgrade", "shell/demo"]);
+    assert!(result.contains("Nothing to upgrade"), "{result}");
+    assert_eq!(info, f.run_stdout(&["shell", "info", "demo"]));
+}
+
+#[test]
+fn live_shell_trust_review_keeps_sibling_updates_and_independent_hints() {
+    let (f, metadata) = revoked_live_shell();
+    let mut spec = fs::read_to_string(&metadata).unwrap();
+    spec.push_str("[[files]]\nsource='second.ts'\ntarget='second'\nruntime='bun'\nenv=[{source='TOKEN',target='SECOND',sensitivity='plain'}]\n");
+    fs::write(metadata.with_file_name("second.ts"), "// Never executed\n").unwrap();
+    fs::write(&metadata, &spec).unwrap();
+    let sibling = "shell/demo/second";
+    success(&f.run(&["trust", "grant", sibling, "--development", "--yes"]));
+    success(&f.run(&["install", sibling, "--yes"]));
+    fs::write(
+        metadata,
+        spec.replace("target='SECOND'", "target='MOVED'")
+            .replace("target='ALIAS'", "target='CHANGED'"),
+    )
+    .unwrap();
+    f.app(false);
+    success(&f.run(&["install", "app/demo", "--yes"]));
+    fs::write(f.0.join("state/presets/app/demo/config.txt"), "new").unwrap();
+    for args in [
+        &["update"][..],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff"],
+    ] {
+        let text = f.run_stdout(args);
+        for expected in [
+            "demo/tool",
+            "development trust required",
+            "demo/second",
+            "update available",
+            "shine upgrade app/demo",
+        ] {
+            assert!(text.contains(expected), "{args:?}: {text}");
+        }
+        assert!(
+            !text.contains("shine upgrade shell/demo") && !text.contains("shine upgrade`"),
+            "{args:?}: {text}"
+        );
+    }
+    // The category summary must retain the trust review over a sibling's ordinary update.
+    let summary = f.run_stdout(&["update", "--verbose"]);
+    assert!(summary.contains("development trust required"), "{summary}");
+    assert!(!summary.contains("shine upgrade shell/demo"), "{summary}");
+    let text = f.run_stdout(&["shell", "info", "demo/second"]);
+    assert!(
+        text.contains("update available") && !text.contains("shine upgrade"),
+        "{text}"
+    );
+}
+
+#[test]
+fn live_shell_trust_review_distinguishes_snapshot_grants_and_mode_changes() {
+    let (f, _) = revoked_live_shell();
+    let target = "shell/demo/tool";
+    for granted in [false, true] {
+        if granted {
+            success(&f.run(&["trust", "grant", target, "--yes"]));
+        }
+        let text = f.run_stdout(&["trust", "inspect", target]);
+        assert!(
+            text.contains("--development") && text.contains("snapshot"),
+            "{text}"
+        );
+        assert!(!text.contains("All current external code"), "{text}");
+        assert!(
+            f.run_stdout(&["update", target])
+                .contains("development trust required")
+        );
+    }
+    fs::write(
+        f.0.join("state/config.toml"),
+        "schema_version=3\nexternal_shell_mode='snapshot'\n[env]\nTOKEN='private-test-value'\n",
+    )
+    .unwrap();
+    let preview = f.run_stdout(&["update", target]);
+    assert!(preview.contains("mode: live -> snapshot"), "{preview}");
+    assert!(
+        preview.contains("Category snapshot: shell/demo"),
+        "{preview}"
+    );
+    assert!(preview.contains("shell/demo/tool.ts: added"), "{preview}");
+    assert!(!preview.contains("trust: legacy"), "{preview}");
+    let hint = f.run_stdout(&["shell", "info", "demo"]);
+    assert!(hint.contains("shine upgrade shell/demo"), "{hint}");
+    success(&f.run(&["upgrade", target, "--yes"]));
+    let info = f.run_stdout(&["shell", "info", "demo"]);
+    assert!(!info.contains("development trust required"), "{info}");
+}
+
+#[test]
+fn live_shell_trust_review_keeps_pending_environment_mapping_visible() {
+    let (f, metadata) = revoked_live_shell();
+    let original = fs::read_to_string(&metadata).unwrap();
+    fs::write(
+        metadata,
+        original.replace("target='ALIAS'", "target='NEW_ALIAS'"),
+    )
+    .unwrap();
+    let target = "shell/demo/tool";
+    let receipt = f.0.join("state/shell-manifest.toml");
+    let before = fs::read(&receipt).unwrap();
+    let mapping = "TOKEN=ALIAS -> TOKEN=NEW_ALIAS";
+    for args in [
+        &["update", target][..],
+        &["update", target, "--diff"],
+        &["update", "shell/demo"],
+        &["update", "shell/demo", "--diff"],
+        &["update", "--diff"],
+        &["update", "--verbose", "--diff"],
+    ] {
+        let text = f.run_stdout(args);
+        assert!(
+            text.contains("development trust required"),
+            "{args:?}: {text}"
+        );
+        assert!(text.contains(mapping), "{args:?}: {text}");
+        assert!(!text.contains("private-test-value"), "{args:?}: {text}");
+        assert!(!text.contains("No update available"), "{args:?}: {text}");
+    }
+    let denied = f.run(&["upgrade", target, "--yes"]);
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    assert!(
+        stdout(&denied).contains("shell_live_requires_development_trust"),
+        "{denied:?}"
+    );
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+    success(&f.run(&["trust", "grant", target, "--development", "--yes"]));
+    let pending = f.run_stdout(&["update", target]);
+    assert!(pending.contains(mapping), "{pending}");
+    assert!(!pending.contains("development trust required"), "{pending}");
+    success(&f.run(&["upgrade", target, "--yes"]));
+    assert_ne!(fs::read(receipt).unwrap(), before);
+    assert!(
+        f.run_stdout(&["update", target])
+            .contains("No update available")
+    );
+}
+
 #[test]
 fn shell_update_diffs_explain_shared_snapshot_files_without_writing_state() {
     let fixture = Fixture::new();

@@ -287,7 +287,6 @@ pub(super) async fn update(
         .filter(|(_, state, _)| *state != InspectionStateV1::Current)
         .peekable();
     let destination_conflicts = blocked_app_categories(&app_inspections);
-    let targeted_only = sys.batch_blocked || !destination_conflicts.is_empty();
     let mut relocations = skipped_app_relocations(&app_inspections).peekable();
     let UpdateView {
         mut update_shell,
@@ -351,7 +350,20 @@ pub(super) async fn update(
         diff,
     );
 
-    let shell_names = shell_categories(&update_shell);
+    // A category upgrade can include siblings. Keep review-only targets out of both
+    // category and blanket upgrade suggestions, without hiding their changes.
+    let blocked_shell = update_shell
+        .iter()
+        .filter(|row| {
+            row.status()
+                .needs_development_trust(config.external_shell_mode)
+        })
+        .map(|row| row.category.as_str())
+        .collect::<BTreeSet<_>>();
+    let targeted_only =
+        sys.batch_blocked || !destination_conflicts.is_empty() || !blocked_shell.is_empty();
+    let mut shell_names = shell_categories(&update_shell);
+    shell_names.retain(|name| !blocked_shell.contains(name.as_str()));
     let upgrade_app_names = update_app
         .keys()
         .filter(|category| !destination_conflicts.contains(**category))
@@ -366,6 +378,27 @@ pub(super) async fn update(
             .collect::<Vec<_>>();
 
         let mut separator = output::SectionSeparator::new();
+        if !blocked_shell.is_empty() {
+            separator.begin();
+            println!("{}", colors::bold("Shell attention required"));
+            for row in update_shell
+                .iter()
+                .filter(|row| blocked_shell.contains(row.category.as_str()))
+            {
+                println!(
+                    "  {}  {}  {}",
+                    row.symbol,
+                    output::escape_controls(&row.label),
+                    row.status_text
+                );
+                if row.status() == ShellRowStatus::TrustRequired {
+                    println!(
+                        "     {}",
+                        colors::dim(&crate::trust::trust_command_hint("inspect", &row.target()))
+                    );
+                }
+            }
+        }
         print_name_section(&mut separator, "Shell Presets", &shell_names);
         print_name_section(&mut separator, "App Configs", &app_names);
         if sys.batch_blocked && !update_sys.is_empty() {
@@ -579,6 +612,11 @@ pub(super) async fn status(
         }
         .unwrap_or(0);
 
+        let batch_blocked = sys.batch_blocked
+            || installed_shell.iter().any(|row| {
+                row.status()
+                    .needs_development_trust(config.external_shell_mode)
+            });
         // Inspection appends receipt-only commands after active metadata. Keep those siblings
         // with their category so its shared diff cannot split the detailed status rows.
         shell_statuses.sort_by(|left, right| left.category.cmp(&right.category));
@@ -592,7 +630,7 @@ pub(super) async fn status(
                 let label = output::escape_controls(label);
                 let pad =
                     " ".repeat(label_width.saturating_sub(console::measure_text_width(&label)));
-                let run_hint = if row.status == ShellRowStatus::UpdateAvail && !sys.batch_blocked {
+                let run_hint = if row.status.pending() && !batch_blocked {
                     format!("  {}", colors::dim("run `shine upgrade`"))
                 } else {
                     String::new()
@@ -606,7 +644,7 @@ pub(super) async fn status(
                     run_hint,
                 );
                 if diff
-                    && row.status == ShellRowStatus::UpdateAvail
+                    && row.status.pending()
                     && let Some(diffs) = &update_diffs
                 {
                     diffs

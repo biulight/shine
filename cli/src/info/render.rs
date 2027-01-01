@@ -218,6 +218,15 @@ pub(crate) async fn print_app_expected_diff(config: &Config, item: &AppInfoFile)
     Ok(())
 }
 
+pub(super) fn print_shell_trust_review(config: &Config, item: &ShellInfoFile) {
+    print_update_changes(config, &item.changes);
+    let target = format!("shell/{}/{}", item.category.name, item.file.command_name);
+    println!(
+        "     {}",
+        colors::dim(&crate::trust::trust_command_hint("inspect", &target))
+    );
+}
+
 pub(super) async fn print_shell_update_diff(
     config: &Config,
     item: &ShellInfoFile,
@@ -311,6 +320,8 @@ fn print_update_changes(config: &Config, changes: &[UpdateChange]) {
                     ))
                 );
             }
+            // The Shell row reports missing trust. Upgrade cannot grant it.
+            UpdateChange::DeploymentChanged { field: "trust", .. } => {}
             UpdateChange::DeploymentChanged { field, from, to } => {
                 println!(
                     "     {}",

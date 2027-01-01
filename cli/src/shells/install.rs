@@ -552,7 +552,7 @@ pub(crate) fn shell_update_lifecycle_from_rows(
                 LifecycleStatus::Conflict
             } else if row.preset_missing {
                 LifecycleStatus::Preserved
-            } else if row.status() == crate::status::ShellRowStatus::UpdateAvail {
+            } else if row.status().pending() {
                 LifecycleStatus::Pending
             } else {
                 LifecycleStatus::Unchanged

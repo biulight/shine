@@ -376,10 +376,30 @@ pub async fn handle_inspect(config: &Config, target: &str) -> Result<()> {
         render_requirements(target, &report.requirements, &decisions)
     );
     println!();
-    println!(
-        "{}",
-        render_inspect_guidance(target, &report.requirements, &decisions)
-    );
+    if config.external_shell_mode == crate::config::ExternalShellMode::Live
+        && report
+            .requirements
+            .iter()
+            .zip(&decisions)
+            .any(|(requirement, decision)| {
+                requirement.target == target
+                    && requirement.capability == TrustCapabilityV1::ShellCommand
+                    && *decision != TrustDecisionV1::DevelopmentTrusted
+            })
+    {
+        println!("{}", crate::colors::cyan("Next"));
+        println!(
+            "  Live Shell deployment requires development trust. Use snapshot mode to review each update."
+        );
+        println!(
+            "  Only use --development for an individual Shell command if you also trust future code changes from its source."
+        );
+    } else {
+        println!(
+            "{}",
+            render_inspect_guidance(target, &report.requirements, &decisions)
+        );
+    }
     Ok(())
 }
 

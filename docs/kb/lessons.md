@@ -1,5 +1,19 @@
 # Lessons Learned
 
+## Keep review notices separate from the actions they describe
+
+The [bootstrap preview](../../cli/src/sys/render.rs) labelled an installer as a startup
+file because both shared the same filesystem purpose. Check the operation too.
+The [dispatch regression](../../tests/cli_dispatch.rs) checks script execution permissions
+and startup writes before and after authorization. It also covers a retained login integration.
+
+Revoking Live development trust hid environment mapping changes from targeted updates.
+The [CLI](../../cli/src/info/mod.rs) filtered by an English label while upgrade hints
+treated every pending row as actionable. Use the [typed status](../../cli/src/status/shell.rs)
+to retain changes and check the requested deployment mode before suggesting an upgrade.
+The [process tests](../../tests/list_views.rs) cover trust alone, changed mappings,
+installed siblings and a return to Snapshot.
+
 ## Confirm administrator lock contention before editing an upgrade target
 
 The [two-file upgrade](../../tests/cli_dispatch/cross_project_upgrade.rs) can hold

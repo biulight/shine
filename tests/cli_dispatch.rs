@@ -8120,6 +8120,95 @@ async fn sys_shell_selection_fixture() -> (Fixture, String) {
     (fixture, os)
 }
 
+#[tokio::test]
+async fn sys_bootstrap_preview_lists_only_reviewed_startup_files() {
+    let (fixture, os) = sys_shell_selection_fixture().await;
+    let dir = fixture.0.join("state/presets/sys").join(&os);
+    let script = if cfg!(windows) {
+        "setup.ps1"
+    } else {
+        "setup.sh"
+    };
+    fs::write(dir.join(script), "exit 93\n").unwrap();
+    let mut metadata = String::from("version=2\n");
+    for id in ["software", "integrated"] {
+        metadata.push_str(&format!(
+            r#"[[items]]
+id='{id}'
+label='{id}'
+detect={{kind='path',path='~/.missing'}}
+install={{kind='script',path='{script}'}}
+"#
+        ));
+    }
+    metadata.push_str(
+        r#"[[items.shell]]
+shells=['zsh','powershell']
+phase='post'
+path='$HOME/tools/bin'
+"#,
+    );
+    if os == "macos" {
+        metadata.push_str(
+            r#"[[items]]
+id='retained'
+label='retained'
+detect={kind='path',path='~/.present'}
+install={kind='package',provider='homebrew',package='unused'}
+[[items.shell]]
+shells=['zsh']
+phase='login'
+path='$HOME/login/bin'
+"#,
+        );
+    }
+    fs::write(dir.join("shine.toml"), metadata).unwrap();
+    let preview = |id: &str, trusted: bool, expected: Option<&[&str]>| {
+        let before = upgrade_tree_state(&fixture.0);
+        let out = fixture
+            .command()
+            .env("SHELL", if cfg!(windows) { "powershell" } else { "zsh" })
+            .env("NO_COLOR", "1")
+            .args(["sys", "bootstrap", id, "--dry-run"])
+            .output()
+            .unwrap();
+        assert_eq!(upgrade_tree_state(&fixture.0), before);
+        let Some(expected) = expected else {
+            assert_failed_with(&out, "unsupported Sys profile target");
+            return;
+        };
+        assert_eq!(out.status.code(), Some(i32::from(!trusted)), "{out:?}");
+        if !trusted {
+            assert_stderr_contains(&out, "not trusted");
+        }
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(script), "{text}");
+        let paths = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Startup file: "))
+            .collect::<Vec<_>>();
+        assert_eq!(paths, expected, "{text}");
+    };
+    let startup: Option<&[&str]> = match os.as_str() {
+        "macos" => Some(&["~/.zshrc"]),
+        "ubuntu" | "arch" => Some(&["~/.bashrc", "~/.zshrc"]),
+        "windows" => Some(&[
+            "~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            "~/Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+        ]),
+        _ => None,
+    };
+    for (id, expected) in [("software", Some(&[][..])), ("integrated", startup)] {
+        preview(id, false, expected);
+        fixture.run_expect_code(&["trust", "grant", &format!("sys/{id}"), "--yes"], 0);
+        preview(id, true, expected);
+    }
+    if os == "macos" {
+        fixture.run_expect_code(&["sys", "enable", "retained", "--yes"], 0);
+        preview("integrated", true, Some(&["~/.zprofile", "~/.zshrc"]));
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn sys_refresh_diff_and_upgrade_respect_account_attachment_and_private_lines() {

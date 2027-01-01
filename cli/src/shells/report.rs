@@ -325,6 +325,11 @@ pub(crate) async fn print_info(
     let mut needs_upgrade = false;
     let mut needs_review = false;
     let mut has_blocker = false;
+    // Even a command-scoped upgrade applies to the entire installed category.
+    let upgrade_blocked = rows.iter().any(|row| {
+        row.status()
+            .needs_development_trust(runtime.context().external_shell_mode)
+    });
     for file in files {
         let row = rows
             .iter()
@@ -332,7 +337,7 @@ pub(crate) async fn print_info(
         let status = row.map_or(ShellRowStatus::NotInstalled, ShellRow::status);
         match status {
             ShellRowStatus::NotInstalled => needs_install = true,
-            ShellRowStatus::UpdateAvail => needs_upgrade = true,
+            ShellRowStatus::UpdateAvail | ShellRowStatus::TrustRequired => needs_upgrade = true,
             ShellRowStatus::Attention | ShellRowStatus::Partial => needs_review = true,
             ShellRowStatus::UpToDate => {}
         }
@@ -348,6 +353,13 @@ pub(crate) async fn print_info(
         );
         for line in &file.description {
             println!("{detail_indent}{}", colors::dim(&escape_controls(line)));
+        }
+        if status.needs_development_trust(runtime.context().external_shell_mode) {
+            let target = format!("shell/{}/{}", category.name, file.command_name);
+            println!(
+                "{detail_indent}{}",
+                colors::dim(&crate::trust::trust_command_hint("inspect", &target))
+            );
         }
         if command.is_some() {
             let source = escape_controls(&crate::path_display::format(&file.source_rel));
@@ -382,6 +394,7 @@ pub(crate) async fn print_info(
         }
     }
 
+    needs_upgrade &= !upgrade_blocked;
     if !needs_install && !needs_upgrade && !needs_review {
         return Ok(());
     }

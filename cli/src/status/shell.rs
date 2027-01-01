@@ -29,19 +29,43 @@ pub(crate) enum ShellRowStatus {
     NotInstalled,
     UpToDate,
     UpdateAvail,
+    TrustRequired,
     Partial,
     Attention,
 }
 
 impl ShellRowStatus {
-    fn for_file(status: FileStatus, link_conflict: bool, preset_missing: bool) -> Self {
+    pub(crate) fn from_inspection(file: &ShellFileInspection) -> Self {
+        Self::for_file(
+            file.status,
+            file.link_conflict,
+            file.preset_missing,
+            &file.changes,
+        )
+    }
+
+    fn for_file(
+        status: FileStatus,
+        link_conflict: bool,
+        preset_missing: bool,
+        changes: &[UpdateChange],
+    ) -> Self {
         if link_conflict || preset_missing {
             return Self::Attention;
         }
         match status {
             FileStatus::NotInstalled => Self::NotInstalled,
             FileStatus::UpToDate => Self::UpToDate,
-            FileStatus::UpdateAvail => Self::UpdateAvail,
+            FileStatus::UpdateAvail => {
+                if changes
+                    .iter()
+                    .any(|c| matches!(c, UpdateChange::DeploymentChanged { field: "trust", .. }))
+                {
+                    Self::TrustRequired
+                } else {
+                    Self::UpdateAvail
+                }
+            }
             FileStatus::DestinationConflict | FileStatus::Missing => Self::Attention,
             FileStatus::Partial
             | FileStatus::UserModified
@@ -51,11 +75,20 @@ impl ShellRowStatus {
         }
     }
 
+    pub(crate) fn pending(self) -> bool {
+        matches!(self, Self::UpdateAvail | Self::TrustRequired)
+    }
+
+    // The row describes the installed Live command. A move to Snapshot uses snapshot review.
+    pub(crate) fn needs_development_trust(self, mode: crate::config::ExternalShellMode) -> bool {
+        self == Self::TrustRequired && mode == crate::config::ExternalShellMode::Live
+    }
+
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::NotInstalled => "✗",
             Self::UpToDate => "✓",
-            Self::UpdateAvail => "↑",
+            Self::UpdateAvail | Self::TrustRequired => "↑",
             Self::Partial => "~",
             Self::Attention => "!",
         }
@@ -66,8 +99,9 @@ impl ShellRowStatus {
             Self::NotInstalled => 0,
             Self::UpToDate => 1,
             Self::UpdateAvail => 2,
-            Self::Partial => 3,
-            Self::Attention => 4,
+            Self::TrustRequired => 3,
+            Self::Partial => 4,
+            Self::Attention => 5,
         }
     }
 }
@@ -89,14 +123,18 @@ impl ShellRow {
     }
 
     pub(crate) fn status(&self) -> ShellRowStatus {
-        ShellRowStatus::for_file(self.file_status, self.link_conflict, self.preset_missing)
+        ShellRowStatus::for_file(
+            self.file_status,
+            self.link_conflict,
+            self.preset_missing,
+            &self.changes,
+        )
     }
 }
 
 impl From<ShellFileInspection> for ShellRow {
     fn from(file: ShellFileInspection) -> Self {
-        let status_sym =
-            ShellRowStatus::for_file(file.status, file.link_conflict, file.preset_missing).symbol();
+        let status_sym = ShellRowStatus::from_inspection(&file).symbol();
         Self {
             category: file.category.name.clone(),
             command_name: file.file.command_name.clone(),

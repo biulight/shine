@@ -38,6 +38,7 @@ pub(super) struct ShellInfoFile {
     pub(super) desired_content: Option<Vec<u8>>,
     pub(super) current_content: Option<Vec<u8>>,
     pub(super) status: &'static str,
+    pub(super) row_status: crate::status::ShellRowStatus,
     pub(super) attention_required: bool,
     pub(super) changes: Vec<UpdateChange>,
 }
@@ -116,6 +117,7 @@ pub(super) fn shell_info_files_from_inspections(
         .into_iter()
         .filter(|file| file.installed)
         .map(|file| ShellInfoFile {
+            row_status: crate::status::ShellRowStatus::from_inspection(&file),
             category: file.category,
             file: file.file,
             source_path: file.source_path,
