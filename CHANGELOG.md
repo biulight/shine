@@ -7,7 +7,7 @@ See [Conventional Commits](https://www.conventionalcommits.org/) for commit guid
 
 ## [Unreleased]
 
-## [3.0.0-rc.2] — 2026-12-30
+## [3.0.0-rc.2] — 2027-01-02
 
 This prerelease builds on RC.1. If you are upgrading from 2.x, read the
 [migration guide](docs/manual/guides/upgrading.md) and the RC.1 breaking changes
@@ -21,9 +21,12 @@ below before replacing Shine. The stable updater skips release candidates.
   `shine state migrate` checks pending operations. Use the indicated recovery command
   in the same runtime if migration stops, including `shine sys recover` for old file transactions.
 
-- Run `shine state migrate` once for existing runtimes, including RC.1. Schema 3
-  preserves changed generated scripts in backups. Move personal changes into an
-  overlay or outside managed startup blocks before relying on them again.
+- Before upgrading from RC.1, back up your runtime, external presets, startup files
+  and recovery materials together. RC.1 supports runtime schema 2 and cannot
+  migrate a schema 3 runtime back to schema 2.
+- Run `shine state migrate` once per existing runtime. Schema 3 preserves changed
+  generated scripts in backups. Move personal changes into an overlay or outside
+  managed startup blocks before relying on them again.
 - Use `sys list` for status, `sys enable` and `sys disable` for individual items,
   and `sys refresh` for startup integration and enabled settings. The old commands
   and forced profile replacement option have been removed. Run `sys detach` from
@@ -33,12 +36,15 @@ below before replacing Shine. The stable updater skips release candidates.
   reject `phase = "login"` even though the preset format still says `version = 2`.
   Confirm `shine --version` reports `3.0.0-rc.2` before using the new preset.
   Older binaries also cannot recognize the new login entry in `~/.zprofile`.
-  Before downgrading, finish pending recovery with the version that wrote the
-  changes and restore matching presets and startup files.
-- Before downgrading to RC.1, run `shine state check` and finish any pending
-  [App recovery](docs/manual/guides/app-presets.md#recover-an-interrupted-app-operation)
-  with `shine app recover` on the version that wrote the journal. RC.1 cannot
-  read the new rollback records.
+- Before downgrading, run `shine state check` and finish pending recovery with
+  the version that wrote the changes. For an interrupted App operation, use
+  [`shine app recover`](docs/manual/guides/app-presets.md#recover-an-interrupted-app-operation).
+  RC.1 cannot read the new rollback records. Restore the matching runtime,
+  presets, original startup files and recovery materials together.
+- When Shine uses `sudo` to update an App `copy` file that is not world-readable,
+  it preserves the existing group and mode. Before moving the original, Shine
+  checks that the group can read the file and that you belong to that group.
+  It refuses the update if either set-user-ID or set-group-ID is set.
 - On Windows, each App generator, script hook or artifact can run up to 32 processes
   at once, including the script and its descendants. Reduce parallel workers if needed.
 - `shine-core` callers matching `SysProfilePhase` exhaustively must handle `Login`.
@@ -48,6 +54,14 @@ below before replacing Shine. The stable updater skips release candidates.
   `SysBootstrapPlanRequest`, `SysBootstrapBatchRequest` and `SysInitPlanRequest`.
   Supply `migrate` and `attached_only` on `SysInitPlanRequest` and `skip_admin` on
   `SysManagedPlanRequest`.
+- If you use the internal `shine-core` runtime, update struct literals for
+  `FileMetadata::unix_gid` and `SysManifest::removed_files`. Custom hosts supporting
+  App file replacement, recreation or JSON merges must implement
+  `PrivilegedFileSystemHost::create_app_file_in_state`. Create the file exclusively
+  and honor the requested mode and group when supplied.
+- For account-wide Sys detachment, replace `detach_account_sys_loaders` with
+  `CoreRuntime<RealHost>::review_sys_detach`. Review the returned plan before
+  passing it to `detach_sys_approved`.
 - Update exhaustive matches and strict decoders for the new App variants.
   `PlanStepKindV1` adds `AppPersonalReceiptUpdate`, `AppMatchingReceiptUpdate`,
   `AppGeneratedFileUpdate` and `AppFileRecreation`. `RollbackSupportV1` adds
@@ -80,6 +94,11 @@ below before replacing Shine. The stable updater skips release candidates.
 
 ### Bug Fixes
 
+- On Windows PowerShell 5.1, Shine could report failure after applying an NRPT
+  split-DNS rule. If `shine state check` reports a pending Sys operation,
+  review it with `shine sys recover` in the same runtime before retrying.
+- `shine sys info <ITEM>` and `shine info sys/<ITEM>` now omit the domain and
+  DNS servers from saved split-DNS details.
 - `env run` and `env secret seal` now reject `--dry-run` without `--file-group`.
   Previously, some argument combinations could run a command or replace an environment file.
 - `shine update` now reports missing installed App files even when the preset has not changed.

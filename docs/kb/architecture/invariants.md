@@ -706,8 +706,11 @@ bugs. Check this list before changing the modules named in each entry.
 - **Transaction recovery and temporary file cleanup have separate lifetimes.**
   [`AdminTemp`](../../../core/src/runtime/host.rs) checks file identity on drop before
   attempting removal. `SIGKILL` skips that cleanup. A successful App or Sys rollback
-  can leave a caller-owned staging copy behind. Never infer ownership from a
-  `shine-system-*` name or remove matching files in bulk.
+  can leave a caller-owned `0600` copy behind. Privileged Unix App publication
+  can also leave a `.shine-write-*` sibling with the intended destination mode,
+  even before the destination exists. After linking, both names can refer to
+  the same inode. Never infer ownership from a `shine-system-*` or `.shine-write-*`
+  name or remove matching files in bulk.
 - **Starting and finishing a transaction have different approval checks.** Use `action_io()`
   for the privileged lock at the start of a new operation. A wait requires fresh CLI source
   and trust observations before journal publication. Use `io()` for commit and rollback so
