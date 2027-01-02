@@ -188,7 +188,14 @@ shine env broker describe --mode development \
 文件策略允许本机为 macOS/Linux（POSIX）远端解密指定文件。每个 SSH 目标的每种操作都需要单独授权，
 环境变量策略不能授权文件访问。开始前请核对[本机 Broker 终端要求](#broker-client)。
 
-下面以可信本地 overlay 中的 App 安装为例。授权升级时，请另取策略名并使用 `--operation upgrade`。
+下面的示例假设当前启用的预设源或 overlay 已包含 `~/overlay/app/example` 中的可信 App 预设。
+仅指定 `--workspace` 路径不会启用该预设。授权升级时，请另取策略名并使用 `--operation upgrade`。
+
+首次添加文件策略时，即使 `~/.shine/ssh-secret-broker.toml` 尚不存在，也要保留
+`--migrate-file-policy`。策略文件已是第 2 版时，可以省略这个参数。
+
+> 如果已有第 1 版策略文件，请先将它备份到私密位置。迁移会保留原有环境变量策略。
+> 降级 Shine 不会恢复旧格式。
 
 在本机执行：
 
@@ -196,12 +203,10 @@ shine env broker describe --mode development \
 shine env broker policy add --name service-install --ssh-target server \
   --workspace ~/overlay/app/example/shine.workspace.toml \
   --remote-workspace /srv/example-service/shine.workspace.toml \
-  --mode production --file-group credentials --app example --operation install
+  --mode production --file-group credentials --app example --operation install \
+  --migrate-file-policy
 shine ssh --secret-broker server
 ```
-
-> **升级 2.8 之前的旧策略文件？** 如果本机已有旧版 `~/.shine/ssh-secret-broker.toml`（仅支持环境变量策略），
-> 请先私密备份该文件，并在首次执行上述 `policy add` 时加上 `--migrate-file-policy`。迁移会保留原有环境变量策略，但降级 Shine 不会恢复旧格式。
 
 在远端 Shell 中执行：
 
@@ -229,7 +234,9 @@ shine env broker describe --app example --operation install \
 在远端运行相同的 describe 命令并在本机确认，然后重新以 `--secret-broker` 连接。
 `--update-policy NAME` 用于指定要替换的已有文件策略。检查和录入会话从不返回明文。
 
-手动文件导出应省略 `--app`，为安装后的工作区单独授权 export 操作，然后在远端执行：
+手动导出文件时，请在本机为安装后的工作区单独创建策略。使用上面的 `policy add` 示例时，
+另取策略名，去掉 `--app example`，并将 `--operation install` 改为 `--operation export`。
+用 `shine ssh --secret-broker server` 新建会话以加载这条策略，再在远端执行导出命令。
 
 ```bash
 shine env workspace export --format files --workspace /srv/example-service/shine.workspace.toml \

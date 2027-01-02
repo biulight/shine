@@ -303,6 +303,40 @@ fn surviving_copy_keeps_scripts_loaders_and_receipts() {
 }
 
 #[test]
+fn uninstall_rechecks_both_build_digest_and_file_identity_after_preview() {
+    let install = Installation::new();
+    let receipt = install.state.join("self-installed.json");
+    let original = fs::read(&receipt).unwrap();
+    let preview = || install.run(FISH.0, &["self", "uninstall", "--dry-run"]);
+    let refused = |reason| {
+        let before = upgrade_tree_state(&install.state);
+        let out = install
+            .command(&install.copy, FISH.0)
+            .args(["self", "uninstall", "--yes"])
+            .output()
+            .unwrap();
+        assert_uninstall_error(&out, reason);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(install.copy.is_file());
+        assert_eq!(upgrade_tree_state(&install.state), before);
+    };
+
+    preview();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["copies"][0]["digest"] = "0".repeat(64).into();
+    fs::write(&receipt, serde_json::to_vec(&changed).unwrap()).unwrap();
+    refused("differs from this Shine build");
+    fs::write(&receipt, original).unwrap();
+
+    preview();
+    // Keep the original inode live so the byte-identical replacement cannot reuse it.
+    let saved = install.fixture.0.join("original");
+    fs::rename(&install.copy, &saved).unwrap();
+    fs::copy(&saved, &install.copy).unwrap();
+    refused("installed program changed; preserving");
+}
+
+#[test]
 fn stage46_final_uninstall_rechecks_earlier_domain_locks() {
     for (blocked, earlier) in [
         ("trust.lock", "sys-lifecycle.lock"),
@@ -332,8 +366,8 @@ fn stage46_final_uninstall_rechecks_earlier_domain_locks() {
         replacement.try_lock().unwrap();
         drop(blocker);
         let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success() && install.copy.is_file(), "{out:?}");
-        assert_stderr_contains(&out, "retry");
+        assert_uninstall_error(&out, "lifecycle lock changed; retry");
+        assert!(install.copy.is_file(), "{out:?}");
         assert_eq!(runtime_swap::files(state), before);
     }
 }
@@ -387,13 +421,12 @@ fn rechecks_scripts_and_programs_after_waiting_for_locks() {
         let receipts = fs::read(state.join("self-installed.json")).unwrap();
         drop(blocker);
         let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success(), "{out:?}");
         let expected = match change {
             Change::EditScript => "differs from the generated script",
             Change::RecordedCopy => "configuration changed",
             Change::PathCopy => "shared Shell installation changed during review",
         };
-        assert_stderr_contains(&out, expected);
+        assert_uninstall_error(&out, expected);
         assert!(
             script.is_file(),
             "script removed during stale uninstall: {out:?}"

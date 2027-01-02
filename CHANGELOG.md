@@ -35,9 +35,23 @@ below before replacing Shine. The stable updater skips release candidates.
   Older binaries also cannot recognize the new login entry in `~/.zprofile`.
   Before downgrading, finish pending recovery with the version that wrote the
   changes and restore matching presets and startup files.
+- Before downgrading to RC.1, run `shine state check` and finish any pending
+  [App recovery](docs/manual/guides/app-presets.md#recover-an-interrupted-app-operation)
+  with `shine app recover` on the version that wrote the journal. RC.1 cannot
+  read the new rollback records.
+- On Windows, each App generator, script hook or artifact can run up to 32 processes
+  at once, including the script and its descendants. Reduce parallel workers if needed.
 - `shine-core` callers matching `SysProfilePhase` exhaustively must handle `Login`.
   `SYS_PROFILE_PHASES` now contains three entries. Callers constructing
   `SysRecoveryReportV1` must supply `review_profile_scripts`.
+- Update `shine-core` request initializers. Drop `force_profile` from
+  `SysBootstrapPlanRequest`, `SysBootstrapBatchRequest` and `SysInitPlanRequest`.
+  Supply `migrate` and `attached_only` on `SysInitPlanRequest` and `skip_admin` on
+  `SysManagedPlanRequest`.
+- Update exhaustive matches and strict decoders for the new App variants.
+  `PlanStepKindV1` adds `AppPersonalReceiptUpdate`, `AppMatchingReceiptUpdate`,
+  `AppGeneratedFileUpdate` and `AppFileRecreation`. `RollbackSupportV1` adds
+  `RemoveRecreatedIfUnchanged`, `RestoreAppStrategy` and `RestoreEditedCopy`.
 
 ### Features
 
@@ -70,6 +84,9 @@ below before replacing Shine. The stable updater skips release candidates.
   Previously, some argument combinations could run a command or replace an environment file.
 - `shine update` now reports missing installed App files even when the preset has not changed.
   Recovery commands no longer suggest migrating before recovery.
+- App reinstalls, upgrades and stale-file pruning now refuse to write or remove a
+  symbolic link at the destination, including broken links and JSON merge targets.
+  Inspect the link before retrying. `--replace-managed` cannot override this check.
 
 - After rolling back a shell integration change, `shine sys recover` now recommends
   previewing `shine sys refresh --dry-run`. Generated scripts can still reflect the

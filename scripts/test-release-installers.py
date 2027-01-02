@@ -112,6 +112,7 @@ class ReleaseInstallers(unittest.TestCase):
                 wrapper.write_text(
                     """
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 function Invoke-RestMethod {
     param($Uri, $Headers)
     Add-Content -LiteralPath $env:TEST_REQUESTS -Value $Uri
@@ -120,13 +121,14 @@ function Invoke-RestMethod {
 function Invoke-WebRequest {
     param($Uri, $OutFile, $Headers)
     Add-Content -LiteralPath $env:TEST_REQUESTS -Value $Uri
-    if ($env:TEST_FAILURE -eq 'download') { throw 'simulated download failure' }
+    if ($env:TEST_FAILURE -eq 'download') { throw '模拟下载失败' }
     Copy-Item -LiteralPath $env:TEST_ARCHIVE -Destination $OutFile
 }
 $previousVersion = $env:SHINE_VERSION
 Get-Content -Raw -LiteralPath $env:TEST_INSTALLER | Invoke-Expression
 if ($env:SHINE_VERSION -cne $previousVersion) { throw 'installer changed SHINE_VERSION' }
-"""
+""",
+                    encoding="utf-8",
                 )
                 argv = ["pwsh", "-NoProfile", "-File", str(wrapper)]
                 asset_target = "windows-" + target
@@ -220,6 +222,7 @@ cp "$TEST_ARCHIVE" "$2"
                     stdout=slave if terminal == "stdout" else subprocess.PIPE,
                     stderr=slave if terminal == "stderr" else subprocess.PIPE,
                     text=True,
+                    encoding="utf-8" if WINDOWS else None,
                     timeout=30,
                 )
             if terminal:
@@ -243,9 +246,12 @@ cp "$TEST_ARCHIVE" "$2"
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(binary.read_bytes(), b"previous")
                 self.assertNotIn("Installed shine", result.stdout)
-                if not WINDOWS and failure == "download":
-                    self.assertEqual(result.returncode, 22, result.stderr)
-                    self.assertIn("simulated download failure", result.stderr)
+                if failure == "download":
+                    self.assertEqual(
+                        result.returncode, 1 if WINDOWS else 22, result.stderr
+                    )
+                    message = "模拟下载失败" if WINDOWS else "simulated download failure"
+                    self.assertIn(message, result.stderr)
             else:
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(binary.read_bytes(), b"replacement")

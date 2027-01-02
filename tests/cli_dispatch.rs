@@ -17989,6 +17989,12 @@ fn invalid_trust_store_notices_encode_paths_without_repairing_state() {
     }
 }
 
+#[track_caller]
+fn assert_uninstall_error(output: &Output, reason: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_stderr_contains(output, reason);
+}
+
 #[test]
 fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
     let fixture = Fixture::new();
@@ -17999,8 +18005,7 @@ fn self_uninstall_pending_recovery_never_approves_or_removes_state() {
     fs::write(&journal, "incomplete action").unwrap();
     for flag in ["--dry-run", "--yes"] {
         let result = fixture.run(&["self", "uninstall", flag]);
-        assert!(!result.status.success(), "{result:?}");
-        assert_stderr_contains(&result, "shine app recover");
+        assert_uninstall_error(&result, "shine app recover");
         assert_eq!(fs::read(&journal).unwrap(), b"incomplete action");
         assert!(!state.join("config.toml").exists());
     }
@@ -18027,7 +18032,11 @@ fn self_uninstall_preserves_a_shell_loader_owned_by_another_configuration() {
             .args(["self", "uninstall", flag])
             .output()
             .unwrap();
-        assert_eq!(result.status.success(), flag == "--dry-run", "{result:?}");
+        if flag == "--dry-run" {
+            assert!(result.status.success(), "{result:?}");
+        } else {
+            assert_uninstall_error(&result, "managed cleanup complete");
+        }
         assert_stdout_contains(&result, "Retain shared startup");
         assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
         assert!(!state.join("shell-operation-journal.toml").exists());
@@ -18119,7 +18128,7 @@ fn f16_manual_overlay_switch_during_final_uninstall_keeps_recovery_inputs() {
     fs::write(&journal, "interrupted").unwrap();
     drop(blocker);
     let result = child.wait_with_output().unwrap();
-    assert_failed_with(&result, "shine preset pull");
+    assert_uninstall_error(&result, "shine preset pull");
     assert_eq!(fs::read(&user).unwrap(), original);
     assert_eq!(fs::read(&receipt).unwrap(), recorded);
     assert_eq!(fs::read(&marker).unwrap(), [9; 32]);
@@ -18367,7 +18376,7 @@ fn self_uninstall_preserves_linked_startup_file_and_cleans_owned_state() {
             assert!(result.status.success(), "{result:?}");
         } else {
             // The invoking test binary has no self-install receipt.
-            assert_stderr_contains(&result, "managed cleanup complete");
+            assert_uninstall_error(&result, "managed cleanup complete");
         }
         assert_stdout_contains(&result, "Retain shared startup");
         assert_eq!(fs::read_link(&link).unwrap(), personal);
@@ -18406,7 +18415,7 @@ fn self_uninstall_hands_off_protected_program_before_cleanup() {
     let apply = run(&["self", "uninstall", "--yes"]);
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(preview.status.success(), "{preview:?}");
-    assert!(!apply.status.success(), "{apply:?}");
+    assert_uninstall_error(&apply, "protected program requires manual removal");
     for result in [preview, apply] {
         let stdout = String::from_utf8_lossy(&result.stdout);
         assert!(
@@ -18551,17 +18560,17 @@ fn self_uninstall_reviews_owned_copy_and_stops_before_final_cleanup_on_conflict(
     fs::write(&owned, "edit").unwrap();
     fs::write(state.join("tasks.toml"), "personal tasks").unwrap();
     let result = run(&copy, &["self", "uninstall", "--yes"]);
-    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_stdout_contains(&result, "app_user_modified");
+    assert_stdout_contains(&result, "Uninstall incomplete");
     assert_eq!(fs::read(&owned).unwrap(), b"edit");
     assert!(copy.is_file() && state.join("app-manifest.toml").is_file());
     fs::write(&owned, "original").unwrap();
     let preview = run(&copy, &["self", "uninstall", "--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
     let denied = run(&copy, &["self", "uninstall"]);
-    assert!(
-        !denied.status.success() && owned.exists() && copy.exists(),
-        "{denied:?}"
-    );
+    assert_uninstall_error(&denied, "approval requires an interactive terminal");
+    assert!(owned.exists() && copy.exists(), "{denied:?}");
     let result = run(&copy, &["self", "uninstall", "--yes"]);
     assert!(result.status.success(), "{result:?}");
     assert_eq!(fs::read(&legacy).unwrap(), b"personal");
@@ -18948,7 +18957,8 @@ env = { LOGIN_TOOL = "1" }
                 .args(["self", "uninstall", "--yes"])
                 .output()
                 .unwrap();
-            assert!(!blocked.status.success() && exe.is_file() && alias.is_file());
+            assert_uninstall_error(&blocked, "Startup blocks and program retained");
+            assert!(exe.is_file() && alias.is_file());
             assert_eq!(fs::read(&managed).unwrap(), original_script);
             fs::remove_file(&alias).unwrap();
             // Discovery must not run the other program, even to ask for its version.

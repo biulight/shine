@@ -211,8 +211,16 @@ File policies let the local machine decrypt selected files for a macOS/Linux (PO
 Create a separate policy for each SSH target and operation. Environment policies alone
 cannot authorize files. Check the [local broker terminal requirements](#broker-client) first.
 
-The example below authorizes installation from a trusted local overlay. For upgrades,
-use a different policy name and `--operation upgrade`.
+The example assumes your active preset source or overlay includes the trusted App preset
+at `~/overlay/app/example`. The `--workspace` path alone does not enable it.
+For upgrades, use a different policy name and `--operation upgrade`.
+
+Keep `--migrate-file-policy` when adding your first file policy, even if
+`~/.shine/ssh-secret-broker.toml` does not exist yet. You can omit the flag once the
+policy file is at version 2.
+
+> If you have a version 1 policy file, back it up privately before running the command.
+> Migration preserves your environment policies. Downgrading Shine does not restore the old format.
 
 On the local machine:
 
@@ -220,14 +228,10 @@ On the local machine:
 shine env broker policy add --name service-install --ssh-target server \
   --workspace ~/overlay/app/example/shine.workspace.toml \
   --remote-workspace /srv/example-service/shine.workspace.toml \
-  --mode production --file-group credentials --app example --operation install
+  --mode production --file-group credentials --app example --operation install \
+  --migrate-file-policy
 shine ssh --secret-broker server
 ```
-
-> **Upgrading a pre-2.8 policy file?** If you already have an older `~/.shine/ssh-secret-broker.toml`
-> that only supports environment policies, back it up privately and add `--migrate-file-policy` to
-> the first `policy add` command. Migration preserves environment policies, and downgrading Shine
-> does not restore the earlier format.
 
 In the remote shell:
 
@@ -257,8 +261,10 @@ remote description. Run the same describe command and confirm locally; reconnect
 `--secret-broker` afterward. `--update-policy NAME` selects an existing file policy to replace.
 Inspect and enrollment sessions never return plaintext.
 
-For manual file export, omit `--app`, authorize the installed workspace with a separate export
-policy, and run on the remote:
+For manual file export, create a separate local policy for the installed workspace.
+In the `policy add` example above, choose a new name, remove `--app example` and change
+`--operation install` to `--operation export`. Start a new session with
+`shine ssh --secret-broker server` to load the policy, then run the export on the remote.
 
 ```bash
 shine env workspace export --format files --workspace /srv/example-service/shine.workspace.toml \
