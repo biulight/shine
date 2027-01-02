@@ -3407,6 +3407,73 @@ fn global_manual_refresh_hints_preserve_source_identity_without_copying_controls
 }
 
 #[tokio::test]
+async fn sys_info_hides_split_dns_receipt_detail_and_keeps_status() {
+    let fixture = Fixture::new();
+    let os = cli::sys::detect_os_id().await.unwrap();
+    let state = fixture.0.join("state");
+    let preset = state.join("presets/sys").join(&os);
+    fs::create_dir_all(&preset).unwrap();
+    fs::write(
+        preset.join("shine.toml"),
+        "version=2\n[[items]]\nid='demo'\nlabel='DNS demo'\nmode='managed'\ndriver='split-dns'\nrequires_admin=true\nrequired_env=['DOMAIN','SERVERS']\n[items.config]\ndomain_env='DOMAIN'\nservers_env='SERVERS'\n",
+    )
+    .unwrap();
+    fs::write(
+        state.join("shine.env.toml"),
+        "DOMAIN='new.invalid'\nSERVERS='127.0.0.2'\n",
+    )
+    .unwrap();
+    let receipt = format!(
+        r#"schema_version=1
+[[entries]]
+os_id={os:?}
+item_id='demo'
+label='DNS demo'
+status='updated'
+detail='old.invalid -> 127.0.0.1'
+updated_at='1'
+managed=true
+profile_enabled=false
+[entries.receipt]
+driver='split-dns'
+version=1
+os_id={os:?}
+item_id='demo'
+domain='old.invalid'
+servers=['127.0.0.1']
+resource='.old.invalid'
+"#
+    );
+    let manifest = state.join("sys-manifest.toml");
+    fs::write(&manifest, &receipt).unwrap();
+    for args in [
+        &["sys", "info", "demo"][..],
+        &["sys", "info", "demo", "--diff"],
+        &["info", "sys/demo", "--diff"],
+    ] {
+        let output = fixture.run(args);
+        success(&output);
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = stdout(&output);
+        assert!(
+            text.contains("Last Status    updated") && text.contains("Resource"),
+            "{text}"
+        );
+        for value in ["old.invalid", "new.invalid", "127.0.0.1", "127.0.0.2"] {
+            assert!(!text.contains(value), "{args:?}: {text}");
+        }
+        if args.contains(&"--diff") && text.contains("Resource missing") {
+            assert!(
+                text.contains("domain changed") && text.contains("server list changed"),
+                "{text}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), receipt);
+        assert!(!state.join("sys-operation-journal.toml").exists());
+    }
+}
+
+#[tokio::test]
 async fn global_sys_change_details_escape_recorded_values_without_touching_resources() {
     let fixture = Fixture::new();
     let os_id = cli::sys::detect_os_id().await.unwrap();

@@ -7,7 +7,7 @@ use crate::output::escape_controls;
 
 use super::detect::detect_os_id;
 use super::inspection::{ManagedCheck, ProfileStatus, profile_update, show_profile_diff};
-use shine_core::runtime::SysRunEntry;
+use shine_core::runtime::{SysRunEntry, SystemReceipt};
 
 use super::execution::{
     bootstrap_outcome_lines, item_install_start_line, print_run_header, print_sys_summary,
@@ -441,6 +441,7 @@ pub async fn handle_info(config: &Config, item_id: &str, diff: bool) -> Result<(
     );
     if let Some(entry) = entry
         && !entry.detail.is_empty()
+        && !matches!(entry.receipt, Some(SystemReceipt::SplitDns(_)))
     {
         println!(
             "  {:<14} {}",

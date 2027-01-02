@@ -161,7 +161,9 @@ bugs. Check this list before changing the modules named in each entry.
   characters in Sys labels before rendering or measuring columns, sharing the broker list rule.
   Catalog list/info also encode manifest/item descriptions before styling;
   metadata, receipts, process argv, approval and exit policies retain their original values.
-  `sys info` also encodes recorded status detail, without treating a recorded failure as query failure.
+  Both Sys item info routes omit recorded detail for split-DNS receipts. Show the
+  resource state and summarize changes by field without printing DNS values.
+  Encode other recorded status detail without treating a recorded failure as query failure.
 - **Identifiers and diagnostics do not determine execution intent.** App code boundaries come
   from actual generator/hook/artifact assessment, never static resource-name prefixes. Optional
   `PlanStepV1.kind` binds relocation, stale pruning, forced removal and shared Shell delivery

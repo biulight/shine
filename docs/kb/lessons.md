@@ -1,5 +1,27 @@
 # Lessons Learned
 
+## 2027-01-02 — Include saved detail in split-DNS display tests
+
+An enabled split-DNS entry stores the domain and servers in `detail` as well
+as in its typed receipt. A fixture without that field missed the raw values
+printed below the field-only diff, even when live observation failed.
+The [item info regression](../../tests/list_views.rs) supplies both fields,
+checks both command routes and verifies that inspection preserves the receipt.
+
+## 2027-01-02 — Keep the Windows NRPT result file open across the action
+
+Windows PowerShell 5.1 `Set-Content` fails with a sharing violation while
+[`AdminTemp`](../../core/src/runtime/host.rs) holds its read handle. Even a
+successful NRPT change could therefore exit with an error and leave a
+`prepared` journal without a receipt. Closing the handle hides the failure
+and loses the file identity check.
+
+Open the existing result for writing with read sharing before changing NRPT.
+Keep the writer through success or error reporting. The Windows regression
+`nrpt_script_reports_through_held_admin_result_without_elevation` runs the
+generated script with ordinary file operations and checks that a missing
+result prevents the action.
+
 ## Keep review notices separate from the actions they describe
 
 The [bootstrap preview](../../cli/src/sys/render.rs) labelled an installer as a startup

@@ -1669,6 +1669,32 @@ impl Drop for AdminTemp {
     }
 }
 
+fn admin_powershell_script(script: &str, result_path: &Path) -> String {
+    // Windows PowerShell 5.1 Set-Content conflicts with AdminTemp's read handle.
+    // Open the existing file before touching NRPT and allow that reader throughout.
+    format!(
+        r#"$ErrorActionPreference='Stop'
+$resultFile = [IO.File]::Open('{path}', 'Open', 'Write', 'Read')
+try {{
+    try {{
+        {script}
+        $message = 'ok'
+        $code = 0
+    }} catch {{
+        $message = $_.Exception.Message
+        $code = 1
+    }}
+    $bytes = [Text.Encoding]::UTF8.GetBytes($message)
+    $resultFile.Write($bytes, 0, $bytes.Length)
+}} finally {{
+    $resultFile.Dispose()
+}}
+exit $code
+"#,
+        path = powershell_quote(&result_path.display().to_string()),
+    )
+}
+
 async fn elevated_powershell(state: Option<&Path>, script: &str) -> anyhow::Result<()> {
     let id = uuid::Uuid::new_v4();
     let result_file = AdminTemp::stage(
@@ -1678,11 +1704,7 @@ async fn elevated_powershell(state: Option<&Path>, script: &str) -> anyhow::Resu
     )
     .await?;
     let result_path = &result_file.path;
-    let body = format!(
-        "$ErrorActionPreference='Stop'\ntry {{\n{script}\nSet-Content -LiteralPath '{}' -Value 'ok'\nexit 0\n}} catch {{\nSet-Content -LiteralPath '{}' -Value $_.Exception.Message\nexit 1\n}}\n",
-        powershell_quote(&result_path.display().to_string()),
-        powershell_quote(&result_path.display().to_string())
-    );
+    let body = admin_powershell_script(script, result_path);
     let script_file = AdminTemp::stage(
         state,
         std::env::temp_dir().join(format!("shine-system-{id}.ps1")),
@@ -1841,6 +1863,54 @@ async fn restart_systemd_resolved() -> anyhow::Result<()> {
 #[cfg(test)]
 mod atomic_write_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nrpt_script_reports_through_held_admin_result_without_elevation() {
+        async fn run(action: &str, path: &Path) -> std::process::Output {
+            let body = admin_powershell_script(action, path);
+            let script = AdminTemp::stage(None, path.with_extension("ps1"), body.as_bytes())
+                .await
+                .unwrap();
+            let output = nrpt_query_command()
+                .unwrap()
+                .args([
+                    "-NonInteractive",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script.path)
+                .output()
+                .await
+                .unwrap();
+            script.verify().unwrap();
+            output
+        }
+
+        let path = std::env::temp_dir().join(format!("shine test-{}.result", uuid::Uuid::new_v4()));
+        let action = "[Console]::WriteLine('done')";
+        let missing = run(action, &path).await;
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
+        assert!(!path.exists());
+
+        for (script, code, message) in [
+            (action, 0, "ok"),
+            ("throw 'fixture failure'", 1, "fixture failure"),
+        ] {
+            let result = AdminTemp::stage(None, path.clone(), b"").await.unwrap();
+            let output = run(script, &path).await;
+            result.verify().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert_eq!(output.stdout == b"done\r\n", code == 0);
+            assert_eq!(
+                std::fs::read_to_string(&result.path).unwrap().trim(),
+                message
+            );
+        }
+    }
 
     #[tokio::test]
     async fn mirror_admin_staging_checks_location_and_retains_replacements() {
