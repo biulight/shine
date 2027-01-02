@@ -182,6 +182,7 @@ where
         approval: &PlanApprovalV1,
         action_ir: ActionIrV1,
         content: &[u8],
+        reviewed_targets: &BTreeMap<String, Vec<u8>>,
     ) -> Result<AppOperationExecutionV1> {
         if !matches!(
             plan.operation,
@@ -265,6 +266,15 @@ where
         if metadata.unix_mode != original_mode {
             bail!("managed App destination mode changed after Plan approval");
         }
+        let group = if requires_admin {
+            let entry = manifest
+                .find_by_source(&action_source_identity(action))
+                .context("missing managed App update receipt")?;
+            let key = format!("group:{}", entry.logical_source());
+            metadata.approved_app_group(reviewed_targets.get(&key).map(Vec::as_slice))?
+        } else {
+            None
+        };
         let original = read_optional(self.host(), &destination)
             .await?
             .context("managed-file update requires an existing destination")?;
@@ -286,7 +296,7 @@ where
         )
         .await?;
         self.io()
-            .create_app_file(&destination, content, requires_admin, original_mode)
+            .publish_app_file(&destination, content, requires_admin, original_mode, group)
             .await
             .context("failed to update managed App file")?;
         journal.mark_applied(&action_id)?;

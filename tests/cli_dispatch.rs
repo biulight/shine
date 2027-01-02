@@ -10860,6 +10860,10 @@ fn app_receipts(f: &Fixture) -> shine_core::install::AppManifest {
 const ADMIN_FILE: &str =
     "requires_admin=true\n[permissions]\nschema_version=1\nadministrator=true\n";
 
+#[cfg(unix)]
+#[path = "cli_dispatch/privileged_copy.rs"]
+mod privileged_copy;
+
 fn assert_app_receipt_kept(
     before: &shine_core::install::AppManifest,
     after: &shine_core::install::AppManifest,

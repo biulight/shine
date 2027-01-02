@@ -19,6 +19,67 @@ pub struct FileMetadata {
     pub kind: FileKind,
     pub len: u64,
     pub unix_mode: Option<u32>,
+    pub unix_gid: Option<u32>,
+}
+
+impl FileMetadata {
+    /// A root-owned replacement with no public read bit must retain the reviewed group.
+    /// Include mode here too: a generated update can build its action after approval.
+    pub(super) fn restricted_app_access(&self) -> Option<String> {
+        let mode = self.unix_mode? & 0o7777;
+        if self.kind != FileKind::File || mode & 0o004 != 0 {
+            return None;
+        }
+        Some(format!("{mode:o}:{}", self.unix_gid?))
+    }
+
+    pub(super) fn approved_app_group(
+        &self,
+        reviewed: Option<&[u8]>,
+    ) -> anyhow::Result<Option<u32>> {
+        let current = self.restricted_app_access();
+        anyhow::ensure!(
+            current.as_ref().map(String::as_bytes) == reviewed,
+            "managed App destination group or mode changed after Plan approval"
+        );
+        #[cfg(unix)]
+        if let Some(gid) = self.unix_gid
+            && current.is_some()
+            && RealHost::needs_unix_elevation()
+        {
+            // Never grant a newly selected group set-ID execution on a root-owned copy.
+            anyhow::ensure!(
+                self.unix_mode.is_some_and(|mode| mode & 0o6000 == 0),
+                "cannot preserve set-ID bits on a privileged App group replacement"
+            );
+            anyhow::ensure!(
+                self.unix_mode.is_some_and(|mode| mode & 0o040 != 0) && in_group(gid)?,
+                "privileged App update requires group read access to the replacement file"
+            );
+            return Ok(Some(gid));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+fn in_group(gid: libc::gid_t) -> std::io::Result<bool> {
+    // SAFETY: getegid takes no arguments. A zero-length getgroups query reads no buffer.
+    if gid == unsafe { libc::getegid() } {
+        return Ok(true);
+    }
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut groups = vec![0; count as usize];
+    // SAFETY: the buffer has space for count group IDs.
+    let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    if actual < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    groups.truncate(actual as usize);
+    Ok(groups.contains(&gid))
 }
 
 #[derive(Debug)]
@@ -330,6 +391,7 @@ pub trait PrivilegedFileSystemHost {
         _bytes: &'a [u8],
         _requires_admin: bool,
         _unix_mode: Option<u32>,
+        _unix_gid: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async { anyhow::bail!("host does not support exclusive App publication") })
     }
@@ -716,6 +778,10 @@ impl FileSystemObservationHost for RealHost {
                 kind,
                 len: metadata.len(),
                 unix_mode,
+                #[cfg(unix)]
+                unix_gid: Some(std::os::unix::fs::MetadataExt::gid(&metadata)),
+                #[cfg(not(unix))]
+                unix_gid: None,
             })
         })
     }
@@ -1284,7 +1350,7 @@ impl PrivilegedFileSystemHost for RealHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(privileged_write(None, path, bytes, 0o644))
+        Box::pin(privileged_write(None, path, bytes, 0o644, None))
     }
 
     fn write_privileged_in_state<'a>(
@@ -1293,7 +1359,7 @@ impl PrivilegedFileSystemHost for RealHost {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(privileged_write(Some(state), path, bytes, 0o644))
+        Box::pin(privileged_write(Some(state), path, bytes, 0o644, None))
     }
 
     fn create_app_file_in_state<'a>(
@@ -1303,6 +1369,7 @@ impl PrivilegedFileSystemHost for RealHost {
         bytes: &'a [u8],
         requires_admin: bool,
         unix_mode: Option<u32>,
+        unix_gid: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let output = crate::persist::OutputPath::external(state, path)?;
@@ -1321,10 +1388,23 @@ impl PrivilegedFileSystemHost for RealHost {
                 &staged.resolved,
                 bytes,
                 unix_mode.unwrap_or(0o644),
+                unix_gid,
             )
             .await?;
             let file = std::fs::File::open(&staged.resolved)?;
             let linked = async {
+                #[cfg(unix)]
+                if let Some(gid) = unix_gid {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = file.metadata()?;
+                    anyhow::ensure!(
+                        meta.is_file()
+                            && meta.nlink() == 1
+                            && meta.gid() == gid
+                            && Some(meta.mode() & 0o7777) == unix_mode.map(|mode| mode & 0o7777),
+                        "privileged App staging file group or mode changed"
+                    );
+                }
                 file.sync_all()?;
                 staged.verify()?;
                 output.verify()?;
@@ -1468,7 +1548,7 @@ async fn change_split_dns(
     if remove {
         privileged_remove(&request.resource).await?;
     } else {
-        privileged_write(state, &request.resource, &request.content, 0o644).await?;
+        privileged_write(state, &request.resource, &request.content, 0o644, None).await?;
     }
     if request.os_id == "ubuntu" {
         restart_systemd_resolved()
@@ -1740,6 +1820,7 @@ async fn privileged_write(
     path: &Path,
     content: &[u8],
     mode: u32,
+    group: Option<u32>,
 ) -> anyhow::Result<()> {
     let output = state
         .map(|root| crate::persist::OutputPath::external(root, path))
@@ -1778,14 +1859,14 @@ async fn privileged_write(
     }
     temp.verify()?;
     verify()?;
-    let install = tokio::process::Command::new("sudo")
+    let mut install = tokio::process::Command::new("sudo");
+    install
         .args(["-n", "install", "-m"])
-        .arg(format!("{:04o}", mode & 0o7777))
-        .arg("--")
-        .arg(&temp.path)
-        .arg(path)
-        .status()
-        .await?;
+        .arg(format!("{:04o}", mode & 0o7777));
+    if let Some(gid) = group {
+        install.arg("-g").arg(gid.to_string());
+    }
+    let install = install.arg("--").arg(&temp.path).arg(path).status().await?;
     if !install.success() {
         anyhow::bail!("failed to install privileged split DNS resource");
     }
@@ -1978,6 +2059,35 @@ mod atomic_write_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn restricted_app_update_rechecks_both_group_and_mode() {
+        let mut meta = super::FileMetadata {
+            kind: super::FileKind::File,
+            len: 12,
+            unix_mode: Some(0o100640),
+            unix_gid: Some(42),
+        };
+        let reviewed = meta.restricted_app_access().unwrap();
+        let reviewed = Some(reviewed.as_bytes());
+        assert!(meta.approved_app_group(None).is_err());
+        meta.unix_gid = Some(43);
+        assert!(meta.approved_app_group(reviewed).is_err());
+        meta.unix_gid = Some(42);
+        for mode in [0o100660, 0o100644] {
+            meta.unix_mode = Some(mode);
+            assert!(meta.approved_app_group(reviewed).is_err());
+        }
+        assert_eq!(meta.approved_app_group(None).unwrap(), None);
+        if super::RealHost::needs_unix_elevation() {
+            for mode in [0o104750, 0o102750] {
+                meta.unix_mode = Some(mode);
+                let same = meta.restricted_app_access().unwrap();
+                let error = meta.approved_app_group(Some(same.as_bytes())).unwrap_err();
+                assert!(error.to_string().contains("set-ID"));
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn special_entries_fail_snapshot_capture_without_opening_them() {

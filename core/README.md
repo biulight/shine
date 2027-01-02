@@ -29,6 +29,12 @@ with `format: LauncherFormat` in place of `native_cmd_literal_path` and
 its inputs after lock waits. `ShellManifestEntry` gains the same two fields as
 the launcher receipt.
 
+For custom hosts, populate `FileMetadata::unix_gid` with the observed numeric group
+on Unix and `None` when unavailable. Implementations of
+`PrivilegedFileSystemHost::create_app_file_in_state` now receive a final
+`unix_gid: Option<u32>` argument. When supplied, preserve that group and the
+reviewed mode on the replacement before publication.
+
 Starting with 3.0.0-rc.2, callers of `runtime` must handle `SysProfilePhase::Login`
 in exhaustive matches. `SYS_PROFILE_PHASES` now contains `Login`, `Pre` and `Post`,
 in that order. Select phases by name instead of assuming a two-element array.

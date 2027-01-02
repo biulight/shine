@@ -475,16 +475,19 @@ impl FileSystemObservationHost for InMemoryHost {
             let state = self.state.lock().expect("in-memory host lock");
             match state.nodes.get(path) {
                 Some(MemoryNode::Directory) => Ok(FileMetadata {
+                    unix_gid: None,
                     kind: FileKind::Directory,
                     len: 0,
                     unix_mode: state.modes.get(path).copied(),
                 }),
                 Some(MemoryNode::File(bytes)) => Ok(FileMetadata {
+                    unix_gid: None,
                     kind: FileKind::File,
                     len: bytes.len() as u64,
                     unix_mode: state.modes.get(path).copied(),
                 }),
                 Some(MemoryNode::Symlink(target)) => Ok(FileMetadata {
+                    unix_gid: None,
                     kind: FileKind::Symlink,
                     len: target.as_os_str().len() as u64,
                     unix_mode: None,
@@ -902,6 +905,7 @@ impl PrivilegedFileSystemHost for InMemoryHost {
         bytes: &'a [u8],
         requires_admin: bool,
         unix_mode: Option<u32>,
+        _unix_gid: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             self.store_file(path, bytes, true, unix_mode)

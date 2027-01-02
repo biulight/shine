@@ -607,8 +607,14 @@ where
                     .await
             }
             ActionKindV1::UpdateManagedFile { .. } => {
-                self.execute_app_managed_file_update_approved(plan, approval, ir, content)
-                    .await
+                self.execute_app_managed_file_update_approved(
+                    plan,
+                    approval,
+                    ir,
+                    content,
+                    approved.reviewed_targets,
+                )
+                .await
             }
             ActionKindV1::CreateManagedFile { .. }
             | ActionKindV1::CreateManagedFileWithBackup { .. } => {

@@ -280,6 +280,18 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> GuardedIo<'_, H> {
         requires_admin: bool,
         unix_mode: Option<u32>,
     ) -> anyhow::Result<()> {
+        self.publish_app_file(path, bytes, requires_admin, unix_mode, None)
+            .await
+    }
+
+    pub(super) async fn publish_app_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        requires_admin: bool,
+        unix_mode: Option<u32>,
+        unix_gid: Option<u32>,
+    ) -> anyhow::Result<()> {
         self.check(&[path], Mutation::File(self.home)).await?;
         match self.host.metadata(path).await {
             Err(error) if error.is_not_found() => {}
@@ -287,7 +299,7 @@ impl<H: FileSystemHost + PrivilegedFileSystemHost> GuardedIo<'_, H> {
             Ok(_) => anyhow::bail!("App recreation requires an absent destination"),
         }
         self.host
-            .create_app_file_in_state(self.state, path, bytes, requires_admin, unix_mode)
+            .create_app_file_in_state(self.state, path, bytes, requires_admin, unix_mode, unix_gid)
             .await
     }
 }
@@ -413,8 +425,9 @@ mod tests {
         }
         assert_eq!(std::fs::read(&receipt).unwrap(), b"owned");
         let file = root.join("app/missing");
-        let create =
-            |bytes| RealHost.create_app_file_in_state(&root, &file, bytes, false, Some(0o600));
+        let create = |bytes| {
+            RealHost.create_app_file_in_state(&root, &file, bytes, false, Some(0o600), None)
+        };
         create(b"first").await.unwrap();
         assert!(create(b"late").await.is_err());
         #[cfg(unix)]

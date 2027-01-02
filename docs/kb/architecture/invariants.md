@@ -946,7 +946,11 @@ bugs. Check this list before changing the modules named in each entry.
   write/move/remove/mode operations for destination, persistent backup, and transaction rollback
   paths. A freshly reviewed recovery Plan requests Administrator only when its exact safe state
   changes one of those paths; receipt-only repair and journal cleanup do not. CLI recovery obtains
-  authorization after Plan approval and before mutation. A missing Copy destination at
+  authorization after Plan approval and before mutation. For Unix administrator updates without
+  an other-read bit, bind the existing group and mode to review and recheck both under the lock.
+  Before moving the original, require group read access for the caller to reopen the root-owned
+  replacement. Install with that group and mode and verify them before linking. Never widen the
+  mode to let the caller read the file. A missing Copy destination at
   locked review cannot authorize removing a file that appears before execution, even
   when its bytes match the installation. Recheck the affected paths after restoring
   the previous receipt. Preserve any intervening save, rollback material and journal.

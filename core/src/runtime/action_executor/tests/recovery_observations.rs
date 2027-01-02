@@ -96,7 +96,13 @@ async fn recovery_revalidates_observations_after_each_lock_wait() {
             runtime.host().fail_write_after(&journal, 1);
             assert!(
                 runtime
-                    .execute_app_managed_file_update_approved(&plan, &approval, ir, DESIRED,)
+                    .execute_app_managed_file_update_approved(
+                        &plan,
+                        &approval,
+                        ir,
+                        DESIRED,
+                        &BTreeMap::new()
+                    )
                     .await
                     .is_err()
             );

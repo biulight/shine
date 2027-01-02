@@ -416,13 +416,21 @@ impl<H: FileSystemObservationHost> CoreRuntime<H> {
         let direct = manifest.find_by_dest(&destination);
         let entry = manifest.find_by_source(&source);
 
-        let kind = capture_path_state(
+        let metadata = capture_path_state_checked(
             self.host(),
             state,
             format!("resource:{source}"),
             &destination,
+            |_| Ok(()),
         )
         .await?;
+        // The resource namespace is also retained for revalidation under the admin lock.
+        if file.requires_admin
+            && let Some(access) = metadata.as_ref().and_then(|m| m.restricted_app_access())
+        {
+            state.public(format!("resource:group:{source}"), access)?;
+        }
+        let kind = metadata.map(|m| m.kind);
         if let Some(entry) = entry.filter(|entry| entry.destination != destination) {
             if request.operation == LifecycleOperation::Install {
                 return Ok(AppFileAssessment::Stop {

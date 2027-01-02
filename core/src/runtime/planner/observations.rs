@@ -177,7 +177,9 @@ pub(super) async fn capture_path_state(
     label: String,
     path: &Path,
 ) -> Result<Option<FileKind>> {
-    capture_path_state_checked(host, state, label, path, |_| Ok(())).await
+    capture_path_state_checked(host, state, label, path, |_| Ok(()))
+        .await
+        .map(|meta| meta.map(|m| m.kind))
 }
 
 pub(super) async fn capture_path_state_checked(
@@ -186,7 +188,7 @@ pub(super) async fn capture_path_state_checked(
     label: String,
     path: &Path,
     check: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<Option<FileKind>> {
+) -> Result<Option<crate::runtime::FileMetadata>> {
     match host.metadata(path).await {
         Ok(metadata) => {
             let fingerprint = match metadata.kind {
@@ -206,7 +208,7 @@ pub(super) async fn capture_path_state_checked(
             };
             let value = path_observation(metadata.kind, metadata.unix_mode, &fingerprint);
             state.public(label, value)?;
-            Ok(Some(metadata.kind))
+            Ok(Some(metadata))
         }
         Err(error) if error.is_not_found() => {
             state.public(label, "missing")?;

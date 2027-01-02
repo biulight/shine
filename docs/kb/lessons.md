@@ -1,5 +1,17 @@
 # Lessons Learned
 
+## 2027-01-02 — Preserve the group when reopening a restricted App replacement
+
+On macOS a caller could read a root-owned `0640` file through `staff`. After the file moved
+to its rollback path, `sudo install -m 0640` created a sibling owned by `root:wheel`.
+The caller could no longer open it for sync and exclusive publication. Recovery restored
+the original but left the unreadable sibling behind.
+
+The [Unix publisher](../../core/src/runtime/host.rs) must use the reviewed file's group
+when group read access is required. A same-user stand-in for sudo can otherwise mask this
+failure. The [CLI regression](../../tests/cli_dispatch/privileged_copy.rs) models loss of
+read access and checks refusal before moving the original and recovery after a staging error.
+
 ## 2027-01-02 — Include saved detail in split-DNS display tests
 
 An enabled split-DNS entry stores the domain and servers in `detail` as well

@@ -1221,7 +1221,7 @@ async fn managed_update_retains_previous_bytes_until_receipt_commit() {
     let (plan, approval) = approved_update_plan(&runtime, &ir);
 
     let execution = runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, content, &BTreeMap::new())
         .await
         .unwrap();
     assert_eq!(runtime.host().read(&destination).await.unwrap(), content);
@@ -1246,7 +1246,7 @@ async fn committed_update_keeps_rollback_claimed_by_another_receipt() {
     let ir = update_action_ir(&runtime, b"old", b"new");
     let (plan, approval) = approved_update_plan(&runtime, &ir);
     let execution = runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, b"new")
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, b"new", &BTreeMap::new())
         .await
         .unwrap();
     save_matching_receipt(&runtime, b"new").await;
@@ -1300,7 +1300,7 @@ async fn privileged_update_uses_locked_privileged_move_write_mode_and_cleanup() 
     let (plan, approval) = approved_update_plan(&runtime, &ir);
 
     let execution = runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, content, &BTreeMap::new())
         .await
         .unwrap();
     assert!(execution.privileged_operation.is_some());
@@ -1327,7 +1327,13 @@ async fn interrupted_managed_update_restores_previous_receipt_bytes() {
     fail_journal_write_after(&runtime, 1);
     assert!(
         runtime
-            .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+            .execute_app_managed_file_update_approved(
+                &plan,
+                &approval,
+                ir,
+                content,
+                &BTreeMap::new()
+            )
             .await
             .is_err()
     );
@@ -1354,7 +1360,7 @@ async fn managed_update_recovery_blocks_changed_rollback_material() {
     let (plan, approval) = approved_update_plan(&runtime, &ir);
     fail_journal_write_after(&runtime, 1);
     let _ = runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, content, &BTreeMap::new())
         .await;
     runtime.host().put_file(&rollback, b"user-change".to_vec());
 
@@ -1382,7 +1388,7 @@ async fn managed_update_recovery_blocks_a_rollback_mode_change() {
     let (plan, approval) = approved_update_plan(&runtime, &ir);
     fail_journal_write_after(&runtime, 1);
     let _ = runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, content, &BTreeMap::new())
         .await;
     runtime.host().set_mode(&rollback, 0o100600).await.unwrap();
 
@@ -1406,7 +1412,7 @@ async fn recovery_after_update_receipt_commit_cleans_only_rollback_material() {
     let ir = update_action_ir(&runtime, original, content);
     let (plan, approval) = approved_update_plan(&runtime, &ir);
     runtime
-        .execute_app_managed_file_update_approved(&plan, &approval, ir, content)
+        .execute_app_managed_file_update_approved(&plan, &approval, ir, content, &BTreeMap::new())
         .await
         .unwrap();
     save_matching_receipt(&runtime, content).await;
